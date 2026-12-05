@@ -102,6 +102,7 @@ vi.mock('../../../data/actions', () => ({
       replaced: 0,
       duplicates: 0,
       skipped: [],
+      skippedCount: 0,
       withoutRoute: 0,
       cancelled: false,
     };

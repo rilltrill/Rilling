@@ -744,9 +744,9 @@ export function summaryText(summary: ImportSummary): string {
   if (summary.duplicates) parts.push(`${summary.duplicates.toLocaleString()} already here`);
   if (summary.withoutRoute)
     parts.push(`${summary.withoutRoute.toLocaleString()} without a GPS route`);
-  if (summary.skipped.length) {
+  if (summary.skippedCount) {
     parts.push(
-      `${summary.skipped.length.toLocaleString()} file${summary.skipped.length === 1 ? '' : 's'} skipped`,
+      `${summary.skippedCount.toLocaleString()} file${summary.skippedCount === 1 ? '' : 's'} skipped`,
     );
   }
   if (summary.cancelled) parts.push('stopped early');
@@ -777,7 +777,7 @@ export async function importFiles(files: readonly File[]): Promise<void> {
   const nothing = summary.added + summary.replaced === 0;
   toast(
     summaryText(summary),
-    nothing && (summary.skipped.length || summary.withoutRoute) ? 'error' : 'success',
+    nothing && (summary.skippedCount || summary.withoutRoute) ? 'error' : 'success',
   );
 }
 

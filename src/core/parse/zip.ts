@@ -108,6 +108,8 @@ interface Member {
   headerOffset: number;
   /** Estimated size of the local header (fixed part + name + extra field), from the directory. */
   headerSizeGuess: number;
+  /** CRC-32 of the unpacked data according to the index; 0 when the writer left it out. */
+  crc: number;
 }
 
 function viewOf(bytes: Uint8Array): DataView {
@@ -233,6 +235,7 @@ function parseDirectory(directory: Uint8Array, shift: number): Member[] {
   ) {
     const flags = view.getUint16(pos + 8, true);
     const method = view.getUint16(pos + 10, true);
+    const crc = view.getUint32(pos + 16, true);
     let compressedSize = view.getUint32(pos + 20, true);
     let uncompressedSize = view.getUint32(pos + 24, true);
     const nameLength = view.getUint16(pos + 28, true);
@@ -285,10 +288,72 @@ function parseDirectory(directory: Uint8Array, shift: number): Member[] {
       encrypted: (flags & FLAG_ENCRYPTED) !== 0,
       headerOffset: headerOffset + shift,
       headerSizeGuess: LOCAL_HEADER_SIZE + nameLength + extraLength,
+      crc,
     });
     pos = next;
   }
   return members;
+}
+
+/*
+ * CRC-32, the checksum every member carries in the index. Deflate has none of its own: damaged
+ * compressed data very often still unpacks, to different text, and without this check a flipped
+ * bit in a table of activities would quietly become another file name, another id or another
+ * coordinate. Four table look-ups per four bytes ("slicing by four") keep the cost of checking a
+ * multi-gigabyte member to a few seconds.
+ */
+let crcTables: readonly Uint32Array[] | undefined;
+
+function crcTable(): readonly Uint32Array[] {
+  if (crcTables) return crcTables;
+  const tables = [0, 1, 2, 3].map(() => new Uint32Array(256));
+  const [t0, t1, t2, t3] = tables as [Uint32Array, Uint32Array, Uint32Array, Uint32Array];
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    t0[n] = c;
+  }
+  for (let n = 0; n < 256; n++) {
+    const a = t0[n] as number;
+    const b = (t0[a & 0xff] as number) ^ (a >>> 8);
+    const c = (t0[b & 0xff] as number) ^ (b >>> 8);
+    t1[n] = b;
+    t2[n] = c;
+    t3[n] = (t0[c & 0xff] as number) ^ (c >>> 8);
+  }
+  crcTables = tables;
+  return tables;
+}
+
+/** Carries a CRC-32 on over `bytes`. Start with 0xffffffff; the checksum is the result, inverted. */
+function crcUpdate(state: number, bytes: Uint8Array): number {
+  const [t0, t1, t2, t3] = crcTable() as [Uint32Array, Uint32Array, Uint32Array, Uint32Array];
+  let c = state;
+  let i = 0;
+  for (const end = bytes.length - 3; i < end; i += 4) {
+    c ^=
+      (bytes[i] as number) |
+      ((bytes[i + 1] as number) << 8) |
+      ((bytes[i + 2] as number) << 16) |
+      ((bytes[i + 3] as number) << 24);
+    c =
+      (t3[c & 0xff] as number) ^
+      (t2[(c >>> 8) & 0xff] as number) ^
+      (t1[(c >>> 16) & 0xff] as number) ^
+      (t0[c >>> 24] as number);
+  }
+  for (; i < bytes.length; i++) c = (t0[(c ^ (bytes[i] as number)) & 0xff] as number) ^ (c >>> 8);
+  return c;
+}
+
+const CRC_START = 0xffffffff;
+
+/**
+ * Does the unpacked data have the checksum the index states? A stated checksum of zero is taken
+ * as "not filled in" (some tools that write archives on the fly leave it so) and passes.
+ */
+function crcMatches(state: number, stated: number): boolean {
+  return stated === 0 || (state ^ 0xffffffff) >>> 0 === stated;
 }
 
 /**
@@ -380,7 +445,10 @@ class BlobZipArchive implements ZipArchive {
     }
     if (data.length !== compressedSize) throw new ZipError(cutOff(name));
 
-    if (member.method === METHOD_STORED) return data;
+    if (member.method === METHOD_STORED) {
+      if (!crcMatches(crcUpdate(CRC_START, data), member.crc)) throw new ZipError(altered(name));
+      return data;
+    }
     let unpacked: Uint8Array | undefined;
     try {
       unpacked = inflateWhole(data, uncompressedSize);
@@ -392,6 +460,7 @@ class BlobZipArchive implements ZipArchive {
         `${quoted(name)} unpacks to far more than the ZIP index says (damaged or unsafe archive)`,
       );
     }
+    if (!crcMatches(crcUpdate(CRC_START, unpacked), member.crc)) throw new ZipError(altered(name));
     return unpacked;
   }
 
@@ -413,11 +482,16 @@ class BlobZipArchive implements ZipArchive {
     if (dataEnd > this.blob.size) throw new ZipError(cutOff(name));
 
     let stopped = false;
+    // The checksum is carried along and compared once the whole member has gone past. By then the
+    // consumer has seen the data, which cannot be helped without holding the member whole; what
+    // it gets is the certainty, at the end, that what it saw was or was not what was written.
+    let crc = CRC_START;
     // An exception from the consumer must reach the caller as it is, not dressed up as "damaged
     // archive" by the error handling around the inflater it travels through.
     let consumerFailed = false;
     let consumerError: unknown;
     const emit = (chunk: Uint8Array): void => {
+      if (!stopped) crc = crcUpdate(crc, chunk);
       // Portioned, so that no consumer is ever handed more than STREAM_CHUNK_MAX at once: a piece
       // of extremely repetitive data can inflate to tens of megabytes.
       for (let at = 0; at < chunk.length && !stopped; at += STREAM_CHUNK_MAX) {
@@ -458,6 +532,8 @@ class BlobZipArchive implements ZipArchive {
       }
     }
     if (consumerFailed) throw consumerError;
+    // A consumer that stopped early has not seen the whole member, so there is nothing to compare.
+    if (!stopped && !crcMatches(crc, member.crc)) throw new ZipError(altered(name));
   }
 
   /** Finds our record for an entry and refuses members we have no way of decoding. */
@@ -514,6 +590,10 @@ function cutOff(name: string): string {
 
 function damaged(name: string): string {
   return `${quoted(name)} is damaged and could not be unpacked`;
+}
+
+function altered(name: string): string {
+  return `${quoted(name)} is damaged: its contents do not match the checksum in the ZIP archive`;
 }
 
 /**

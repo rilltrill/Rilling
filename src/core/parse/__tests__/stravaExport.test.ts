@@ -355,12 +355,22 @@ describe('isStravaExport', () => {
     expect(isStravaExport(await names('readme.txt'))).toBe(false);
   });
 
-  it('wants them next to each other, no more than one folder deep', async () => {
+  it('wants them next to each other, however many folders they were wrapped in', async () => {
     expect(isStravaExport(await names('a/activities.csv', 'b/activities/1.gpx'))).toBe(false);
     expect(isStravaExport(await names('activities.csv', 'old/activities/1.gpx'))).toBe(false);
-    expect(isStravaExport(await names('a/b/activities.csv', 'a/b/activities/1.gpx'))).toBe(false);
     expect(isStravaExport(await names('deep/er/activities.csv', 'activities/1.gpx'))).toBe(false);
+    expect(isStravaExport(await names('a/activities.csv', 'a/b/activities/1.gpx'))).toBe(false);
     expect(isStravaExport(await names('my-activities.csv', 'activities/1.gpx'))).toBe(false);
+    // Unpacked, moved into a folder, and that folder's parent zipped again.
+    expect(isStravaExport(await names('a/b/activities.csv', 'a/b/activities/1.gpx'))).toBe(true);
+    expect(
+      isStravaExport(
+        await names(
+          'Downloads/Strava/export_1/Activities.csv',
+          'downloads/strava/EXPORT_1/activities/1.gpx',
+        ),
+      ),
+    ).toBe(true);
   });
 
   it('is not fooled by what macOS adds to a hand-made archive', async () => {
@@ -748,6 +758,9 @@ describe('importStravaExport: rows without a usable file', () => {
     expect(rec.activities.map((a) => [a.sourceId, a.name])).toEqual([
       ['1', 'Kept'],
       ['2', 'Short row'],
+      // The recording no row names comes along as a loose file (see "recordings the table does
+      // not mention" below).
+      [undefined, 'x'],
     ]);
   });
 
@@ -796,6 +809,8 @@ describe('importStravaExport: rows without a usable file', () => {
       ['5', 6],
       ['6', 7],
       ['7', 7],
+      // "5.gpx", which row 5 did not mean: a recording no row names, imported as a loose file.
+      [undefined, 9],
     ]);
   });
 
@@ -1088,7 +1103,10 @@ describe('importStravaExport: other account languages', () => {
       // ...and "mrt" is not, so a recording without times leaves the start unknown.
       { id: '3', name: 'Rit', sport: 'ride', points: 4 },
       { id: '4', name: 'Rit 2', sport: 'ride', start: utc('2025-01-08T18:30:01Z'), points: 4 },
+      // The file row 2 only mentions in its description: not that row's, but not lost either.
+      { start: utc('2025-01-06T18:30:00Z'), points: 4 },
     ]);
+    expect(rec.sources).toEqual(['strava', 'strava', 'strava', 'strava', 'file']);
   });
 
   it('reads the short table with lower-case titles that early exports had', async () => {
@@ -1119,7 +1137,12 @@ describe('importStravaExport: other account languages', () => {
     ]);
   });
 
-  it('gives one clear reason when the table is not a list of activities', async () => {
+  /** What is left of an export whose table is of no use: its one recording, as a loose file. */
+  const looseRecording = (rec: Recorder) =>
+    rec.activities.map((a, i) => [rec.sources[i], a.sourceId, a.externalUrl, pointCount(a)]);
+  const ONE_LOOSE = [['file', undefined, undefined, 4]];
+
+  it('gives one clear reason when the table is not a list of activities, and keeps the recordings', async () => {
     const noIds = await run({
       'activities.csv': csvText([
         ['Name', 'Date', 'Comment'],
@@ -1128,7 +1151,7 @@ describe('importStravaExport: other account languages', () => {
       ]),
       'activities/1.gpx': gpx({ start: '2025-01-06T18:30:00Z' }),
     });
-    expect(noIds.activities).toEqual([]);
+    expect(looseRecording(noIds)).toEqual(ONE_LOOSE);
     expect(noIds.skips).toEqual([
       {
         name: 'activities.csv',
@@ -1143,7 +1166,7 @@ describe('importStravaExport: other account languages', () => {
       ]),
       'activities/1.gpx': gpx({ start: '2025-01-06T18:30:00Z' }),
     });
-    expect(noFiles.activities).toEqual([]);
+    expect(looseRecording(noFiles)).toEqual(ONE_LOOSE);
     expect(noFiles.skips).toHaveLength(1);
     expect(noFiles.skips[0]?.reason).toMatch(/^Unexpected layout/);
 
@@ -1152,14 +1175,14 @@ describe('importStravaExport: other account languages', () => {
       'activities.csv': '"Activity ID,Activity Name,Filename"\n"1,Run,activities/1.gpx"\n',
       'activities/1.gpx': gpx({ start: '2025-01-06T18:30:00Z' }),
     });
-    expect(oneColumn.activities).toEqual([]);
+    expect(looseRecording(oneColumn)).toEqual(ONE_LOOSE);
     expect(oneColumn.skips).toHaveLength(1);
   });
 
   it('says so when the table lists nothing', async () => {
     for (const table of ['', '﻿', '\n\n', csvText([ENGLISH_HEADER])]) {
       const rec = await run({ 'activities.csv': table, 'activities/1.gpx': gpx() });
-      expect(rec.activities).toEqual([]);
+      expect(looseRecording(rec)).toEqual(ONE_LOOSE);
       expect(rec.skips).toEqual([
         { name: 'activities.csv', reason: 'Lists no activities, so there was nothing to import' },
       ]);
@@ -1249,28 +1272,98 @@ describe('importStravaExport: the archive around the table', () => {
     expect(rec.progress).toEqual([]);
   });
 
-  it('reports an unreadable table once and stops', async () => {
+  it('reports an unreadable table once, and imports the recordings without it', async () => {
     const real = await archive({
-      'activities.csv': englishCsv({ id: '1', file: 'activities/1.gpx' }),
+      'activities.csv': englishCsv({
+        id: '1',
+        name: 'Named in the table',
+        file: 'activities/1.gpx',
+      }),
       'activities/1.gpx': gpx(),
+      'activities/2.fit.gz': gzipSync(fit({ start: '2025-01-07T18:30:00Z' })),
+      'activities/notes.txt': 'not a recording',
+      'activities/older/3.gpx': gpx(),
+      'routes/9.gpx': gpx({ name: 'Planned' }),
     });
     const rec = recorder();
+    const opened: string[] = [];
     await importStravaExport(
       {
         entries: real.entries,
-        read: async () => {
-          throw new ZipError('"activities.csv" is password-protected and cannot be read');
+        read: async (entry) => {
+          opened.push(entry.name);
+          if (entry.name === 'activities.csv') {
+            throw new ZipError('"activities.csv" is password-protected and cannot be read');
+          }
+          return real.read(entry);
         },
         stream: (entry, onChunk) => real.stream(entry, onChunk),
       },
       rec.sink,
     );
-    expect(rec.activities).toEqual([]);
+    // Only what lies directly in activities/, where Strava puts every recording.
+    expect(opened).toEqual([
+      'activities.csv',
+      'activities/1.gpx',
+      'activities/2.fit.gz',
+      'activities/notes.txt',
+    ]);
+    // Loose files: no Strava id, no link, and not the name only the table knew.
+    expect(
+      rec.activities.map((a, i) => [rec.sources[i], a.sourceId, a.externalUrl, pointCount(a)]),
+    ).toEqual([
+      ['file', undefined, undefined, 4],
+      ['file', undefined, undefined, 4],
+    ]);
+    expect(rec.activities.map((a) => a.name)).not.toContain('Named in the table');
     expect(rec.skips).toEqual([
       {
         name: 'activities.csv',
         reason: '"activities.csv" is password-protected and cannot be read',
       },
+      { name: 'activities/notes.txt', reason: expect.any(String) as string },
+    ]);
+  });
+
+  it('imports the recording of a row that lost its file name, as a loose file next to the row', async () => {
+    // Strava has shipped exports whose Filename cell says "#error#" although the file is there.
+    const rec = await run({
+      'activities.csv': englishCsv(
+        { id: '1', name: 'Intact', type: 'Run', file: 'activities/1.gpx' },
+        { id: '2', name: 'Hit by the bug', type: 'Run', file: '#error#' },
+      ),
+      'activities/1.gpx': gpx({ start: '2025-01-06T18:30:00Z' }),
+      'activities/2.gpx': gpx({ start: '2025-01-07T18:30:00Z', points: 6 }),
+    });
+    expect(rec.skips).toEqual([]);
+    expect(
+      rec.activities.map((a, i) => [rec.sources[i], a.sourceId, a.name, pointCount(a)]),
+    ).toEqual([
+      ['strava', '1', 'Intact', 4],
+      ['strava', '2', 'Hit by the bug', 0], // counted as "had no GPS route"...
+      ['file', undefined, undefined, 6], // ...while its route still claims its ground
+    ]);
+  });
+
+  it('asks for nothing twice: a file that a row names is not a loose file as well', async () => {
+    const real = await archive({
+      'activities.csv': englishCsv(
+        { id: '1', name: 'A', file: 'activities/1.gpx' },
+        { id: '2', name: 'B', file: 'ACTIVITIES/2.GPX.gz' },
+        { id: '3', name: 'Same file again', file: 'activities/1.gpx' },
+      ),
+      'activities/1.gpx': gpx({ start: '2025-01-06T18:30:00Z' }),
+      'activities/2.gpx': gpx({ start: '2025-01-07T18:30:00Z' }),
+    });
+    const { zip, opened } = watched(real);
+    const rec = recorder();
+    await importStravaExport(zip, rec.sink);
+    expect(rec.sources).toEqual(['strava', 'strava', 'strava']);
+    expect(opened).toEqual([
+      'activities.csv',
+      'activities/1.gpx',
+      'activities/2.gpx',
+      'activities/1.gpx',
     ]);
   });
 });
@@ -1295,9 +1388,11 @@ describe('importStravaExport: progress, order and cancelling', () => {
       { label, done: 0, total: 120 },
       { label, done: 50, total: 120 },
       { label, done: 100, total: 120 },
-      { label, done: 120, total: 120 },
+      // Then the one recording no row asked for, which only now is known to be one.
+      { label, done: 120, total: 121 },
+      { label, done: 121, total: 121 },
     ]);
-    expect(rec.activities).toHaveLength(120);
+    expect(rec.activities).toHaveLength(121);
   });
 
   it('waits for a sink that works asynchronously, one activity at a time and in order', async () => {
@@ -1386,8 +1481,8 @@ describe('importStravaExport: progress, order and cancelling', () => {
     await importStravaExport(zip, rec.sink);
     const elapsedMs = performance.now() - started;
 
-    expect(rec.activities).toHaveLength(20_000);
-    expect(rec.activities.at(-1)).toEqual({
+    expect(rec.activities).toHaveLength(20_000 + 1); // and the one loose recording
+    expect(rec.activities.at(-2)).toEqual({
       sourceId: '10000019999',
       externalUrl: 'https://www.strava.com/activities/10000019999',
       name: 'Run number 19999',
@@ -1398,7 +1493,7 @@ describe('importStravaExport: progress, order and cancelling', () => {
       segments: [],
       detail: 'full',
     });
-    expect(rec.progress).toHaveLength(2 + 20_000 / 50);
+    expect(rec.progress).toHaveLength(2 + 20_000 / 50 + 1);
     // Generous: it takes a fraction of a second; a mistake that makes the work grow with the
     // square of the table would take minutes.
     expect(elapsedMs).toBeLessThan(5000);

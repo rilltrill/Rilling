@@ -254,15 +254,15 @@ describe('parseGpx: Apple Health workout route', () => {
           { lat: 37.3302, lon: -122.0302, hAcc: '4.4' },
           { lat: 37.3303, lon: -122.0303, hAcc: '' }, // not a number: nothing to judge by
           { lat: 37.3304, lon: -122.0304, hAcc: 'n/a' },
-          { lat: 37.3305, lon: -122.0305, hAcc: '-1.0' },
+          { lat: 37.9, lon: -122.9, hAcc: '-1.0' }, // negative: no valid position at all
         ]),
       ),
     );
     const seg = a.segments[0]!;
-    expect(seg.lat).toEqual([37.33, 37.3301, 37.3302, 37.3303, 37.3304, 37.3305]);
-    expect(seg.lng).toEqual([-122.03, -122.0301, -122.0302, -122.0303, -122.0304, -122.0305]);
+    expect(seg.lat).toEqual([37.33, 37.3301, 37.3302, 37.3303, 37.3304]);
+    expect(seg.lng).toEqual([-122.03, -122.0301, -122.0302, -122.0303, -122.0304]);
     // Times stay parallel to the kept points, and the start is the first KEPT point.
-    expect(seg.time).toEqual([2, 3, 5, 6, 7, 8].map((i) => utcS(2023, 4, 1, 14, 1, 2) + i));
+    expect(seg.time).toEqual([2, 3, 5, 6, 7].map((i) => utcS(2023, 4, 1, 14, 1, 2) + i));
     expect(a.startTime).toBe((utcS(2023, 4, 1, 14, 1, 2) + 2) * 1000);
   });
 
@@ -335,12 +335,29 @@ describe('parseGpx: planned routes', () => {
     expect(a.sport).toBe('run');
   });
 
-  it('falls back to the metadata time for the start time', () => {
+  const RECORDED_WITH_METADATA = `<?xml version="1.0"?>
+<gpx version="1.1" creator="t">
+  <metadata><time>2024-06-02T09:00:00Z</time></metadata>
+  <trk><trkseg>
+    <trkpt lat="52.1" lon="4.3"><time>2024-06-01T06:30:00Z</time></trkpt>
+    <trkpt lat="52.1001" lon="4.3001"><time>2024-06-01T06:30:05Z</time></trkpt>
+  </trkseg></trk>
+</gpx>`;
+
+  it('falls back to the metadata time for the start time, and says that it is only the file date', () => {
     const xml = PLANNED_TRACK.replace(
       '<metadata>',
       '<metadata>\n  <time>2024-02-29T08:00:00+01:00</time>',
     );
-    expect(only(parseGpx(xml)).startTime).toBe(Date.UTC(2024, 1, 29, 7, 0, 0));
+    const a = only(parseGpx(xml));
+    expect(a.startTime).toBe(Date.UTC(2024, 1, 29, 7, 0, 0));
+    expect(a.startApprox).toBe(true);
+  });
+
+  it('does not call a recorded start approximate, whatever the metadata says', () => {
+    const a = only(parseGpx(RECORDED_WITH_METADATA));
+    expect(a.startTime).toBe(Date.UTC(2024, 5, 1, 6, 30, 0));
+    expect(a).not.toHaveProperty('startApprox');
   });
 
   const ROUTE_ONLY = `<?xml version="1.0"?>

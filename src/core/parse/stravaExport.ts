@@ -93,17 +93,17 @@ function isSystemClutter(parts: readonly string[]): boolean {
 interface ExportLocation {
   csv: ZipEntry;
   /**
-   * '' when activities.csv is at the top of the archive (as Strava makes it), otherwise the
-   * lower-cased name of the one folder everything sits in (people unpack the export and zip the
-   * resulting folder again, which adds that level).
+   * The lower-cased folders activities.csv sits in: none when it is at the top of the archive (as
+   * Strava makes it), otherwise the folders everything was wrapped in on the way here (people
+   * unpack the export and zip the resulting folder again, sometimes from a folder further up).
    */
-  folder: string;
+  folders: readonly string[];
 }
 
 /** Looks through the member names for activities.csv with an activities/ folder next to it. */
 function locateExport(zip: ZipArchive): ExportLocation | undefined {
-  // Both keyed like ExportLocation.folder.
-  const csvIn = new Map<string, ZipEntry>();
+  // Both keyed by the folders joined with '/', which no folder name can contain.
+  const csvIn = new Map<string, ExportLocation>();
   const hasActivityFiles = new Set<string>();
 
   for (const entry of zip.entries) {
@@ -112,26 +112,26 @@ function locateExport(zip: ZipArchive): ExportLocation | undefined {
     if (isSystemClutter(parts)) continue;
     const lower = parts.map((part) => part.toLowerCase());
 
-    if (lower[lower.length - 1] === CSV_NAME && parts.length <= 2) {
-      const folder = parts.length === 2 ? (lower[0] as string) : '';
-      if (!csvIn.has(folder)) csvIn.set(folder, entry);
+    if (lower[lower.length - 1] === CSV_NAME) {
+      const folders = lower.slice(0, -1);
+      const key = folders.join('/');
+      if (!csvIn.has(key)) csvIn.set(key, { csv: entry, folders });
     }
-    // Two separate questions (the one folder around an export may itself be called "activities").
-    if (parts.length >= 2 && lower[0] === ACTIVITIES_FOLDER) {
-      hasActivityFiles.add('');
-    }
-    if (parts.length >= 3 && lower[1] === ACTIVITIES_FOLDER) {
-      hasActivityFiles.add(lower[0] as string);
+    // Every folder called "activities" with something in it counts, at whatever depth: the
+    // folders around an export may themselves be called "activities".
+    for (let i = 0; i < lower.length - 1; i++) {
+      if (lower[i] === ACTIVITIES_FOLDER) hasActivityFiles.add(lower.slice(0, i).join('/'));
     }
   }
 
-  // An export at the top of the archive wins over one that merely happens to be in a subfolder.
-  const atTop = csvIn.get('');
-  if (atTop && hasActivityFiles.has('')) return { csv: atTop, folder: '' };
-  for (const [folder, csv] of csvIn) {
-    if (folder !== '' && hasActivityFiles.has(folder)) return { csv, folder };
+  // The export nearest the top of the archive wins over one that merely happens to lie deeper in
+  // it (a backup copy, say); among equals, the one listed first.
+  let found: ExportLocation | undefined;
+  for (const [key, location] of csvIn) {
+    if (!hasActivityFiles.has(key)) continue;
+    if (!found || location.folders.length < found.folders.length) found = location;
   }
-  return undefined;
+  return found;
 }
 
 /**
@@ -145,21 +145,31 @@ class ActivityFiles {
   private readonly exact = new Map<string, ZipEntry>();
   /** The same, lower-cased. */
   private readonly folded = new Map<string, ZipEntry>();
+  /** The files directly in activities/ (where Strava puts every recording), in archive order. */
+  private readonly direct: ZipEntry[] = [];
+  /** What `find` has handed out. */
+  private readonly asked = new Set<ZipEntry>();
 
-  constructor(zip: ZipArchive, folder: string) {
-    const depth = folder === '' ? 0 : 1;
+  constructor(zip: ZipArchive, folders: readonly string[]) {
+    const depth = folders.length;
     for (const entry of zip.entries) {
       if (entry.isDirectory) continue;
       const parts = pathParts(entry.name);
       if (isSystemClutter(parts)) continue;
-      if (depth === 1 && parts[0]?.toLowerCase() !== folder) continue;
       if (parts.length < depth + 2 || parts[depth]?.toLowerCase() !== ACTIVITIES_FOLDER) continue;
+      if (folders.some((folder, i) => parts[i]?.toLowerCase() !== folder)) continue;
 
       const path = parts.slice(depth).join('/');
       const lower = path.toLowerCase();
       if (!this.exact.has(path)) this.exact.set(path, entry);
       if (!this.folded.has(lower)) this.folded.set(lower, entry);
+      if (parts.length === depth + 2) this.direct.push(entry);
     }
+  }
+
+  /** The recordings no row of the table has asked for (so far). */
+  unlisted(): ZipEntry[] {
+    return this.direct.filter((entry) => !this.asked.has(entry));
   }
 
   /**
@@ -172,7 +182,10 @@ class ActivityFiles {
     const otherSuffix = /\.gz$/i.test(fileName) ? fileName.slice(0, -3) : `${fileName}.gz`;
     for (const candidate of [fileName, otherSuffix]) {
       const entry = this.exact.get(candidate) ?? this.folded.get(candidate.toLowerCase());
-      if (entry) return entry;
+      if (entry) {
+        this.asked.add(entry);
+        return entry;
+      }
     }
     return undefined;
   }
@@ -827,6 +840,8 @@ export function isStravaExport(zip: ZipArchive): boolean {
  * Rows are handled strictly one after the other, and only the table plus one recording are in
  * memory at any time. A row that cannot be imported is reported through `sink.skip` and the rest
  * carries on; rows without a route are handed on with no segments so that they are counted.
+ * Recordings the table does not mention (all of them, when the table cannot be read) are imported
+ * afterwards as loose files, source 'file'.
  */
 export async function importStravaExport(zip: ZipArchive, sink: ImportSink): Promise<void> {
   if (isCancelled(sink)) return;
@@ -835,34 +850,52 @@ export async function importStravaExport(zip: ZipArchive, sink: ImportSink): Pro
     sink.skip({ name: CSV_NAME, reason: 'No Strava activity list was found in this archive' });
     return;
   }
-  const csvName = tableLabel(location.csv);
+  const files = new ActivityFiles(zip, location.folders);
   // The table has to be read before the number of rows is known.
   sink.progress({ label: PROGRESS_LABEL, done: 0, total: 0 });
 
-  const text = await readTable(zip, location.csv, sink);
-  if (text === undefined) return;
+  const rowCount = await importTable(zip, location.csv, files, sink);
+  if (isCancelled(sink)) return;
+  const fileCount = await importUnlisted(zip, files, rowCount, sink);
+  if (isCancelled(sink)) return;
+  const total = rowCount + fileCount;
+  sink.progress({ label: PROGRESS_LABEL, done: total, total });
+}
+
+/**
+ * The part of the import that goes by activities.csv. Returns the number of rows gone through:
+ * none when the table could not be used, which has then been reported.
+ */
+async function importTable(
+  zip: ZipArchive,
+  csv: ZipEntry,
+  files: ActivityFiles,
+  sink: ImportSink,
+): Promise<number> {
+  const csvName = tableLabel(csv);
+  const text = await readTable(zip, csv, sink);
+  if (text === undefined) return 0;
   // The table is gone through twice: once to count the rows and settle the columns, then row by
   // row for the import itself. That is cheaper than it sounds, and it means the rows never have
   // to be kept.
   const { rowCount, hasTitles, columns } = readTableLayout(text);
   if (rowCount === 0) {
     sink.skip({ name: csvName, reason: 'Lists no activities, so there was nothing to import' });
-    return;
+    return 0;
   }
   if (!columns) {
     sink.skip({
       name: csvName,
       reason: 'Unexpected layout: no activity ID or file name column was found',
     });
-    return;
+    return 0;
   }
 
-  const files = new ActivityFiles(zip, location.folder);
   const reader = new CsvReader(text, MAX_ROW_CELLS);
   if (hasTitles) reader.next();
   let done = 0;
   for (let row = reader.next(); row !== undefined; row = reader.next(), done += 1) {
-    if (isCancelled(sink)) return;
+    if (isCancelled(sink)) return done;
     if (done % PROGRESS_EVERY_ROWS === 0) {
       sink.progress({ label: PROGRESS_LABEL, done, total: rowCount });
     }
@@ -874,6 +907,59 @@ export async function importStravaExport(zip: ZipArchive, sink: ImportSink): Pro
       sink.skip({ name: rowLabel(row, columns), reason: failureReason(err) });
     }
   }
-  if (isCancelled(sink)) return;
-  sink.progress({ label: PROGRESS_LABEL, done: rowCount, total: rowCount });
+  return rowCount;
+}
+
+/**
+ * Recordings in activities/ that no row of the table asked for. An intact export has none. They
+ * are what is left of the runs when the table is damaged, was re-saved by a spreadsheet program
+ * into something unreadable, or lost the file name of a row (Strava has shipped exports saying
+ * "#error#" there): the routes are all still in the archive, and it is the routes that claim
+ * territory. They are imported like loose files, without the name, type and id only the table
+ * could have given them. Returns how many files that was.
+ */
+async function importUnlisted(
+  zip: ZipArchive,
+  files: ActivityFiles,
+  rowCount: number,
+  sink: ImportSink,
+): Promise<number> {
+  const unlisted = files.unlisted();
+  const total = rowCount + unlisted.length;
+  for (let i = 0; i < unlisted.length; i++) {
+    if (isCancelled(sink)) return unlisted.length;
+    if (i % PROGRESS_EVERY_ROWS === 0) {
+      sink.progress({ label: PROGRESS_LABEL, done: rowCount + i, total });
+    }
+    const entry = unlisted[i] as ZipEntry;
+    const label = tidy(entry.name, MAX_SHOWN_PATH_LENGTH);
+    try {
+      if (entry.uncompressedSize > MAX_MEMBER_BYTES) {
+        sink.skip({
+          name: label,
+          reason: tooLargeReason(entry.uncompressedSize, MAX_MEMBER_BYTES),
+        });
+        continue;
+      }
+      const bytes = await zip.read(entry);
+      const parsed = parseActivityBytes(bytes, entry.name);
+      if (parsed.activities.length === 0) {
+        // As for a row's file: a recording without positions is nothing to report.
+        if (!isActivityFile(bytes)) {
+          sink.skip({ name: label, reason: parsed.reason ?? 'Not a GPX, TCX or FIT file' });
+        }
+        continue;
+      }
+      for (const activity of parsed.activities) {
+        // The name is the file's own, or made from the member's name: tidied like a table cell.
+        const name = activity.name === undefined ? '' : tidy(activity.name, MAX_NAME_LENGTH);
+        if (name === '') delete activity.name;
+        else activity.name = name;
+        await sink.activity(activity, 'file');
+      }
+    } catch (err) {
+      sink.skip({ name: label, reason: failureReason(err) });
+    }
+  }
+  return unlisted.length;
 }

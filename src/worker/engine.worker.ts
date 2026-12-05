@@ -13,6 +13,7 @@ import type {
   WorkerRequest,
   WorkerResult,
 } from './protocol';
+import { MAX_SKIPS_KEPT } from './protocol';
 import { TerritorySession } from './territorySession';
 
 /**
@@ -58,7 +59,9 @@ async function handle(id: number, request: WorkerRequest): Promise<WorkerResult>
       const sink: ImportSink = {
         activity: (parsed, source) => ingestor.take(parsed, source),
         skip: (skip) => {
-          ingestor.summary.skipped.push(skip);
+          const { summary } = ingestor;
+          summary.skippedCount++;
+          if (summary.skipped.length < MAX_SKIPS_KEPT) summary.skipped.push(skip);
         },
         progress: (p) => post({ id, type: 'progress', ...p }),
         cancelled: () => cancelled.has(id),
@@ -108,6 +111,9 @@ async function handle(id: number, request: WorkerRequest): Promise<WorkerResult>
   }
 }
 
+/** How long the worker goes on at most before it lets waiting messages in. */
+const BREATHE_EVERY_MS = 100;
+
 /** Shared by every way activities arrive: clean, de-duplicate, find loops, send back in batches. */
 class Ingestor {
   readonly summary: ImportSummary = {
@@ -115,12 +121,14 @@ class Ingestor {
     replaced: 0,
     duplicates: 0,
     skipped: [],
+    skippedCount: 0,
     withoutRoute: 0,
     cancelled: false,
   };
   private readonly known: ExistingActivity[];
   private batch: IngestedActivity[] = [];
   private lastFlush = performance.now();
+  private lastBreath = performance.now();
 
   constructor(
     private readonly id: number,
@@ -142,6 +150,13 @@ class Ingestor {
   }
 
   async take(parsed: ParsedActivity, source: SourceKind): Promise<void> {
+    // On the clock, not per stored run: a table of ten thousand treadmill sessions, or an export
+    // imported for the second time, stores nothing for minutes on end, and a request to stop has
+    // to get through all the same.
+    if (performance.now() - this.lastBreath > BREATHE_EVERY_MS) {
+      await breathe();
+      this.lastBreath = performance.now();
+    }
     const activity = ingestActivity(parsed, source, Date.now());
     if (!activity) {
       this.summary.withoutRoute++;
@@ -209,6 +224,7 @@ class Ingestor {
       this.flush();
       // Yield so a cancel request can get through between activities.
       await breathe();
+      this.lastBreath = performance.now();
     }
   }
 

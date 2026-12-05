@@ -114,11 +114,12 @@ type PointKind = '' | 'track' | 'route';
  *   namespace declarations, no closing tags at the end of a recording that was cut off.
  * - Times without a zone designator are read as UTC.
  * - Points with unparsable coordinates are skipped, as are Apple Health samples whose `<hAcc>`
- *   says the fix was poor. Range checks and GPS-glitch removal are NOT done here: that is the job
+ *   says the fix was poor or (a negative value) no fix at all. Range checks and GPS-glitch removal are NOT done here: that is the job
  *   of `cleanTrack`, which sees the output of every parser.
  * - `<wpt>` (waypoints, i.e. places of interest) are ignored.
  * - name: first `<trk><name>`, else `<metadata><name>` (GPX 1.0: `<gpx><name>`), else a meaningful
- *   file name. sport: `<trk><type>`. startTime: first point time, else the metadata time.
+ *   file name. sport: `<trk><type>`. startTime: first point time, else the metadata time, which
+ *   is then marked `startApprox`.
  * - `sourceId` is never set: GPX has no activity id, and the engine derives one from the content.
  */
 export function parseGpx(text: string, fileName?: string): ParsedActivity[] {
@@ -168,7 +169,8 @@ export function parseGpx(text: string, fileName?: string): ParsedActivity[] {
     if (kind === '') return;
     pointKind = '';
     if (Number.isNaN(pointLat) || Number.isNaN(pointLng)) return;
-    if (pointHAcc > MAX_H_ACC_M) return;
+    // A negative accuracy is Core Location's way of saying the position is not valid at all.
+    if (pointHAcc > MAX_H_ACC_M || pointHAcc < 0) return;
     if (kind === 'track') {
       (track ??= new SegmentBuilder()).add(pointLat, pointLng, pointTimeS);
       if (Number.isNaN(trackStartS)) trackStartS = pointTimeS;
@@ -337,8 +339,15 @@ export function parseGpx(text: string, fileName?: string): ParsedActivity[] {
   if (sport !== undefined) activity.sport = sport;
 
   const pointStartS = useRoute ? routeStartS : trackStartS;
-  const startS = Number.isNaN(pointStartS) ? metadataTimeS : pointStartS;
-  if (!Number.isNaN(startS)) activity.startTime = Math.round(startS * 1000);
+  if (!Number.isNaN(pointStartS)) {
+    activity.startTime = Math.round(pointStartS * 1000);
+  } else if (!Number.isNaN(metadataTimeS)) {
+    // No sample carries a time: this is a drawn route or a recording stripped of its times, and
+    // the one date in the file says when the file was written. Good enough to put the route in
+    // order among the others, not to say when it was run or to recognise it by.
+    activity.startTime = Math.round(metadataTimeS * 1000);
+    activity.startApprox = true;
+  }
 
   return [activity];
 }

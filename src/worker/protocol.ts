@@ -93,13 +93,22 @@ export interface IngestedActivity {
   replaces?: string;
 }
 
+/** How many skipped files an import report lists by name. */
+export const MAX_SKIPS_KEPT = 100;
+
 export interface ImportSummary {
   added: number;
   /** Stored runs superseded by a better copy, or refreshed from the source. */
   replaced: number;
   duplicates: number;
-  /** Files or archive members that could not be used, with the reason. */
+  /**
+   * Files or archive members that could not be used, with the reason: the first MAX_SKIPS_KEPT of
+   * them. A damaged table can name a million files that are not there; nobody reads that list,
+   * and it would be copied between worker and page whole.
+   */
   skipped: ImportSkip[];
+  /** How many could not be used in all, including those `skipped` no longer lists. */
+  skippedCount: number;
   /** Activities that had no usable GPS route (treadmill runs and the like). */
   withoutRoute: number;
   cancelled: boolean;

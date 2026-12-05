@@ -531,6 +531,32 @@ describe('scanXml: speed', () => {
 });
 
 describe('walkXml', () => {
+  it('stops keeping track of elements nested a million deep, and still ends cleanly', () => {
+    const depth = 1_000_000;
+    let entered = 0;
+    let left = 0;
+    let deepest = 0;
+    let open = 0;
+    const count = {
+      enter: () => {
+        entered++;
+        deepest = Math.max(deepest, ++open);
+      },
+      leave: () => {
+        left++;
+        open--;
+      },
+    };
+    // Three million unclosed elements, then a sibling of the root's first child, then the end.
+    walkXml('<r>' + '<x>'.repeat(3 * depth) + '</x>'.repeat(3 * depth) + '<y/></r>', count);
+    expect(deepest).toBe(depth);
+    // Everything that was reported as entered is also left, and the element after the pile is
+    // seen at the depth it really has.
+    expect(entered).toBe(depth + 1);
+    expect(left).toBe(entered);
+    expect(open).toBe(0);
+  });
+
   /** "+name(parent)" for enter, "-name" for leave, quoted text. */
   function walk(xml: string): string[] {
     const out: string[] = [];

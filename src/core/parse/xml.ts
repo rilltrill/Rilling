@@ -263,14 +263,25 @@ export interface XmlElementHandler {
   text?(text: string): void;
 }
 
+/** walkXml: how many elements may be open inside one another before deeper ones are passed over. */
+const MAX_DEPTH = 1_000_000;
+
 /**
  * `scanXml` plus bookkeeping of the open elements: every element gets one `enter` and (unless the
  * input ends inside it) one `leave`, properly nested, whatever the markup looks like.
- * An end tag that matches nothing open (a typo, a leftover) is ignored.
+ * An end tag that matches nothing open (a typo, a leftover) is ignored. Elements nested more than
+ * MAX_DEPTH deep are passed over without a word.
  */
 export function walkXml(text: string, handler: XmlElementHandler): void {
   /** Local names of the elements we are inside of, outermost first. */
   const stack: string[] = [];
+  /**
+   * Elements opened beyond MAX_DEPTH and not yet closed. They are not reported and not kept. The
+   * formats read here nest a dozen levels at most; the limit is as generous as it is because a
+   * sloppily written file may leave every point unclosed, which reads as nesting. What it stops is
+   * a file of tens of millions of unclosed elements having every one remembered until the end.
+   */
+  let tooDeep = 0;
   // Looking for the element a mismatched end tag belongs to walks the stack, and finding nothing
   // walks all of it. This allowance for such fruitless searches keeps a file made of thousands of
   // unclosed elements followed by thousands of stray end tags from taking quadratic time; real
@@ -278,11 +289,20 @@ export function walkXml(text: string, handler: XmlElementHandler): void {
   let fruitlessSearchBudget = 4 * text.length + 1024;
   const scanHandler: XmlHandler = {
     open(name, attrs, selfClosing) {
+      if (stack.length >= MAX_DEPTH) {
+        if (!selfClosing) tooDeep++;
+        return;
+      }
       handler.enter(name, attrs, stack[stack.length - 1]);
       if (selfClosing) handler.leave(name);
       else stack.push(name);
     },
     close(name) {
+      // Whatever closes while unreported elements are open is taken to close one of those.
+      if (tooDeep > 0) {
+        tooDeep--;
+        return;
+      }
       // Normally the innermost element; otherwise the nearest open element of that name, and
       // everything opened inside it and never closed ends with it.
       let index = stack.length - 1;

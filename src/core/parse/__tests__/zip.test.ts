@@ -121,6 +121,8 @@ interface RawMember {
   breakLocalHeader?: boolean;
   /** Replace the compressed bytes (to plant damaged data). */
   payload?: Uint8Array;
+  /** The CRC-32 the index states (default 0: "not filled in", which the reader lets pass). */
+  crc?: number;
 }
 
 interface RawZipOptions {
@@ -150,7 +152,7 @@ function buildZip(members: RawMember[], opts: RawZipOptions = {}): Uint8Array<Ar
       .u16(method)
       .u16(0)
       .u16(0x21)
-      .u32(0) // crc-32: not verified by the reader
+      .u32(0) // crc-32: the reader goes by the copy in the directory
       .u32(m.dataDescriptor ? 0 : payload.length)
       .u32(m.dataDescriptor ? 0 : m.data.length)
       .u16(name.length)
@@ -178,7 +180,7 @@ function buildZip(members: RawMember[], opts: RawZipOptions = {}): Uint8Array<Ar
       .u16(method)
       .u16(0)
       .u16(0x21)
-      .u32(0)
+      .u32(m.crc ?? 0)
       .u32(m.zip64 ? 0xffffffff : payload.length)
       .u32(m.zip64 ? 0xffffffff : uncompressedSize)
       .u16(name.length)
@@ -838,4 +840,114 @@ describe('openZip on things that are not (whole) ZIP archives', () => {
     expect(zip.entries.map((e) => e.name)).toEqual(['a.txt']);
     expect(text(await zip.read(zip.entries[0]!))).toBe('hello, territory');
   });
+});
+
+// ---------------------------------------------------------------------------------------------
+// Checksums
+// ---------------------------------------------------------------------------------------------
+
+/** CRC-32 the slow, obviously right way: one bit at a time. */
+function crc32(bytes: Uint8Array): number {
+  let c = 0xffffffff;
+  for (const b of bytes) {
+    c ^= b;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+describe('checksums', () => {
+  const data = compressibleBytes(300_000, 7);
+
+  it('agrees with the bit-by-bit definition for every length up to a few words and for odd ends', async () => {
+    expect(crc32(strToU8('123456789'))).toBe(0xcbf43926); // the standard check value
+    for (const length of [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 1023, 65_537]) {
+      const bytes = compressibleBytes(length, length + 3);
+      for (const method of [0, 8] as const) {
+        const zip = await openZip(
+          blobOf(buildZip([{ name: 'a', data: bytes, method, crc: crc32(bytes) }])),
+        );
+        expect(sameBytes(await zip.read(entryNamed(zip, 'a')), bytes), `${method}/${length}`).toBe(
+          true,
+        );
+        // A checksum that is off by one bit is refused (an empty member has nothing to check).
+        if (length === 0) continue;
+        const wrong = await openZip(
+          blobOf(buildZip([{ name: 'a', data: bytes, method, crc: (crc32(bytes) ^ 1) >>> 0 }])),
+        );
+        await expect(wrong.read(entryNamed(wrong, 'a'))).rejects.toThrow(/checksum/);
+      }
+    }
+  });
+
+  it('refuses a stored member with one byte changed, from read() and at the end of stream()', async () => {
+    const changed = data.slice();
+    changed[123_456] = (changed[123_456] as number) ^ 0x20;
+    const zip = await openZip(
+      blobOf(buildZip([{ name: 'runs.csv', data, payload: changed, crc: crc32(data) }])),
+    );
+    const entry = entryNamed(zip, 'runs.csv');
+    await expect(zip.read(entry)).rejects.toThrow(ZipError);
+    await expect(zip.read(entry)).rejects.toThrow(/"runs.csv" is damaged: .*checksum/);
+    let seen = 0;
+    await expect(
+      zip.stream(entry, (chunk) => {
+        seen += chunk.length;
+      }),
+    ).rejects.toThrow(/checksum/);
+    expect(seen).toBe(data.length); // everything was handed over before the verdict
+  });
+
+  it('refuses deflated data that still unpacks, but to something else', async () => {
+    // Damage that deflate itself cannot notice: the data of another member, the right length.
+    const other = compressibleBytes(data.length, 8);
+    const zip = await openZip(
+      blobOf(
+        buildZip([
+          { name: 'a.gpx', data, method: 8, payload: deflateSync(other), crc: crc32(data) },
+        ]),
+      ),
+    );
+    const entry = entryNamed(zip, 'a.gpx');
+    await expect(zip.read(entry)).rejects.toThrow(/checksum/);
+    await expect(streamAll(zip, entry)).rejects.toThrow(/checksum/);
+  });
+
+  it('finds the flipped bit that fflate-written archives would otherwise hide', async () => {
+    const archive = zipSync({ 'activities.csv': [data, { level: 0 }] });
+    const at = archive.indexOf(data[1000] as number, 2000);
+    const damagedArchive = archive.slice();
+    damagedArchive[at] = (damagedArchive[at] as number) ^ 0x01;
+    const good = await openZip(blobOf(archive));
+    expect(sameBytes(await good.read(entryNamed(good, 'activities.csv')), data)).toBe(true);
+    const bad = await openZip(blobOf(damagedArchive));
+    await expect(bad.read(entryNamed(bad, 'activities.csv'))).rejects.toThrow(/checksum/);
+  });
+
+  it('does not judge a stream the consumer stopped early', async () => {
+    const zip = await openZip(
+      blobOf(buildZip([{ name: 'a', data, method: 8, crc: (crc32(data) ^ 0xff) >>> 0 }])),
+    );
+    let chunks = 0;
+    await zip.stream(entryNamed(zip, 'a'), () => {
+      chunks++;
+      return false;
+    });
+    expect(chunks).toBe(1);
+  });
+
+  it('lets a checksum of zero pass, as written by tools that do not fill it in', async () => {
+    const zip = await openZip(blobOf(buildZip([{ name: 'a', data, method: 8, crc: 0 }])));
+    expect(sameBytes(await zip.read(entryNamed(zip, 'a')), data)).toBe(true);
+    expect(sameBytes(concat(...(await streamAll(zip, entryNamed(zip, 'a')))), data)).toBe(true);
+  });
+
+  it('checks a 64 MB member in well under a second or two', async () => {
+    const big = compressibleBytes(64 * 1024 * 1024, 5);
+    const zip = await openZip(blobOf(buildZip([{ name: 'big', data: big, crc: 0x12345678 }])));
+    const started = performance.now();
+    await expect(zip.read(entryNamed(zip, 'big'))).rejects.toThrow(/checksum/);
+    // Generous: about 0.1 s on an idle machine. Bit-at-a-time would take several seconds.
+    expect(performance.now() - started).toBeLessThan(5000);
+  }, 60_000);
 });

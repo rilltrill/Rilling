@@ -37,22 +37,24 @@ function ImportReport() {
           territory and are left out.
         </p>
       )}
-      {summary.skipped.length > 0 && (
+      {summary.skippedCount > 0 && (
         <details className="more">
           <summary>
-            {summary.skipped.length.toLocaleString()} file{summary.skipped.length === 1 ? '' : 's'}{' '}
+            {summary.skippedCount.toLocaleString()} file{summary.skippedCount === 1 ? '' : 's'}{' '}
             could not be used
           </summary>
           <ul className="skipped">
-            {summary.skipped.slice(0, 100).map((skip, i) => (
+            {summary.skipped.map((skip, i) => (
               <li key={i}>
                 <span className="skipped-name">{skip.name}</span>
                 <span>{skip.reason}</span>
               </li>
             ))}
           </ul>
-          {summary.skipped.length > 100 && (
-            <p className="fineprint">…and {summary.skipped.length - 100} more.</p>
+          {summary.skippedCount > summary.skipped.length && (
+            <p className="fineprint">
+              …and {(summary.skippedCount - summary.skipped.length).toLocaleString()} more.
+            </p>
           )}
         </details>
       )}

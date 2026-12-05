@@ -800,6 +800,8 @@ interface ExpectedActivity {
   name?: string;
   sport?: Sport;
   startTime?: number;
+  /** The start is only the date of the file: no kept point carries a time. */
+  startApprox?: boolean;
   distanceM?: number;
   durationS?: number;
 }
@@ -836,6 +838,7 @@ function expectActivity(actual: ParsedActivity, expected: ExpectedActivity, cont
   expect(actual.name, context).toBe(expected.name);
   expect(actual.sport, context).toBe(expected.sport);
   expect(actual.startTime, context).toBe(expected.startTime);
+  expect(actual.startApprox, context).toBe(expected.startApprox);
   for (const key of ['distanceM', 'durationS'] as const) {
     if (expected[key] === undefined) expect(actual[key], context).toBeUndefined();
     else expect(actual[key], context).toBeCloseTo(expected[key], 6);
@@ -1003,7 +1006,8 @@ function randomGpx(seed: number): { xml: string; expected: ExpectedActivity | nu
           ['0', false],
           ['', false],
           ['abc', false],
-          ['-1', false],
+          ['-1', true], // Core Location: no valid position at all
+          ['-0.5', true],
         ]);
         tooInaccurate = drop;
         children.push(
@@ -1174,6 +1178,7 @@ function randomGpx(seed: number): { xml: string; expected: ExpectedActivity | nu
     .find((p) => p.kept && !Number.isNaN(p.time));
   const startS = firstTimed ? firstTimed.time : metadataTime;
   if (!Number.isNaN(startS)) expected.startTime = Math.round(startS * 1000);
+  if (!firstTimed && !Number.isNaN(metadataTime)) expected.startApprox = true;
   return { xml, expected };
 }
 

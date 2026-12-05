@@ -239,7 +239,13 @@ const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
 function expectSaneOutput(rec: Recorder, what: string): void {
   for (const [index, activity] of rec.activities.entries()) {
     const where = `${what}, activity ${index}`;
-    expect(rec.sources[index], where).toBe('strava');
+    // 'file' for a recording that no row of the table named: it comes along as a loose file,
+    // and then nothing of the table (id, link) may be attached to it.
+    expect(['strava', 'file'], where).toContain(rec.sources[index]);
+    if (rec.sources[index] === 'file') {
+      expect(activity.sourceId, where).toBeUndefined();
+      expect(pointCount(activity), where).toBeGreaterThan(0);
+    }
     expect(activity.detail, where).toBe('full');
     expect(Array.isArray(activity.segments), where).toBe(true);
     if (activity.sourceId === undefined) {
@@ -767,8 +773,18 @@ describe('importStravaExport: a table damaged in hundreds of ways', () => {
       const what = `${language}, variant ${variant}: ${JSON.stringify(text).slice(0, 400)}`;
       const rec = await run({ 'activities.csv': text, ...MARKED_FILES });
       expectSaneOutput(rec, what);
-      for (const activity of rec.activities) {
+      const markedLats = Object.values(MARKED_LAT_BY_ID);
+      for (const [index, activity] of rec.activities.entries()) {
         const lat = firstLat(activity);
+        if (rec.sources[index] === 'file') {
+          // A recording whose row was dropped or mangled: it comes along as a loose file, with
+          // its own route and nothing of any row.
+          expect(
+            markedLats.some((marked) => Math.abs(marked - (lat as number)) < 0.001),
+            `${what}: a loose file with a route that is no recording's`,
+          ).toBe(true);
+          continue;
+        }
         const expected = MARKED_LAT_BY_ID[activity.sourceId ?? ''];
         if (lat === undefined) {
           // No route: fine for the rows that have none, never for one whose file is there.
@@ -1213,7 +1229,8 @@ describe('importStravaExport: damaged archives', () => {
     expect(isStravaExport(zip)).toBe(true);
     const rec = recorder();
     await importStravaExport(zip, rec.sink);
-    expect(rec.activities).toEqual([]);
+    // The table is of no use; the recording next to it is imported as a loose file.
+    expect(rec.sources).toEqual(['file']);
     expect(rec.skips).toHaveLength(1);
     expectSaneOutput(rec, 'long folder name');
     // Still recognisable as being about the table.
@@ -1245,9 +1262,12 @@ describe('importStravaExport: the right route for the right row', () => {
       ['1001', 12],
       ['1002', 11],
       ['1003', 13],
+      [undefined, 14],
     ]);
+    expect(rec.sources.at(-1)).toBe('file');
     // Row D names a file that is not there. The file that carries D's id belongs to no row and
-    // must not be handed to D on the strength of its name.
+    // must not be handed to D on the strength of its name: it is imported as a loose file, with
+    // no id at all.
     expect(rec.skips).toEqual([
       { name: 'D', reason: 'activities/1003.gpx: Not found in the export' },
     ]);
@@ -1465,16 +1485,25 @@ describe('importStravaExport: tables that people opened and saved again', () => 
     table[table.indexOf(0x5f)] = 0xe9; // "é" in Windows-1252, not valid UTF-8 on its own
     const rec = await run({ 'activities.csv': table, ...FILES });
     expect(rec.skips).toEqual([]);
-    expect(rec.activities.map((a) => [a.sourceId, pointCount(a)])).toEqual([['1', 4]]);
+    expect(rec.activities.map((a) => [a.sourceId, pointCount(a)])).toEqual([
+      ['1', 4],
+      [undefined, 4], // the recording this table does not mention, as a loose file
+    ]);
     expect(rec.activities[0]?.name).toMatch(/^Caf. au lait$/u);
   });
 
-  it('says once that it cannot read a table saved with semicolons, and imports nothing from it', async () => {
+  it('says once that it cannot read a table saved with semicolons, and imports the recordings without it', async () => {
     const table = [HEADER, cells({ id: '1', name: 'Eins', type: 'Lauf', file: 'activities/1.gpx' })]
       .map((line) => line.join(';'))
       .join('\r\n');
     const rec = await run({ 'activities.csv': table, ...FILES });
-    expect(rec.activities).toEqual([]);
+    // (A FIT file keeps positions in its own unit, so the second comes back a hair off 12.)
+    expect(
+      rec.activities.map((a, i) => [rec.sources[i], a.sourceId, Math.round(firstLat(a) ?? 0)]),
+    ).toEqual([
+      ['file', undefined, 11],
+      ['file', undefined, 12],
+    ]);
     expect(rec.skips).toEqual([
       {
         name: 'activities.csv',
@@ -1562,6 +1591,7 @@ describe('importStravaExport: tables that people opened and saved again', () => 
       ['Decimal', undefined, undefined],
       ['Leading zero', '0110', 'https://www.strava.com/activities/0110'],
       ['Too long to be an id', undefined, undefined],
+      [undefined, undefined, undefined], // the second recording, which no row names
     ]);
     for (const activity of rec.activities) expect(pointCount(activity)).toBe(4);
   });
@@ -1867,18 +1897,19 @@ describe('importStravaExport: enormous and absurd tables', () => {
     const rec = await run({ 'activities.csv': `${lines.join('\n')}\n`, ...ONE_FILE });
     expect(performance.now() - started).toBeLessThan(20_000);
 
-    expect(rec.activities).toHaveLength(100_000);
+    expect(rec.activities).toHaveLength(100_000 + 1); // and the one recording, as a loose file
     expect(rec.skips).toHaveLength(50_000);
     expect(rec.skips[0]).toEqual({
       name: 'Lost 1',
       reason: 'activities/gone-1.fit.gz: Not found in the export',
     });
-    // One report per 50 rows, plus the one before the table is read and the final one.
-    expect(rec.progress).toHaveLength(150_000 / 50 + 2);
+    // One report per 50 rows, plus the one before the table is read, one for the loose file and
+    // the final one.
+    expect(rec.progress).toHaveLength(150_000 / 50 + 3);
     expect(rec.progress.at(-1)).toEqual({
       label: 'Reading Strava export',
-      done: 150_000,
-      total: 150_000,
+      done: 150_001,
+      total: 150_001,
     });
   }, 60_000);
 
