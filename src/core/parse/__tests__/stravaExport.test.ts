@@ -337,6 +337,9 @@ describe('isStravaExport', () => {
     ).toBe(true);
     expect(isStravaExport(await names('Activities.CSV', 'ACTIVITIES/1.fit.gz'))).toBe(true);
     expect(
+      isStravaExport(await names('activities/activities.csv', 'activities/activities/1.gpx')),
+    ).toBe(true);
+    expect(
       isStravaExport(await names('My Export/Activities.csv', 'my export/Activities/1.gpx')),
     ).toBe(true);
   });
@@ -356,6 +359,7 @@ describe('isStravaExport', () => {
     expect(isStravaExport(await names('a/activities.csv', 'b/activities/1.gpx'))).toBe(false);
     expect(isStravaExport(await names('activities.csv', 'old/activities/1.gpx'))).toBe(false);
     expect(isStravaExport(await names('a/b/activities.csv', 'a/b/activities/1.gpx'))).toBe(false);
+    expect(isStravaExport(await names('deep/er/activities.csv', 'activities/1.gpx'))).toBe(false);
     expect(isStravaExport(await names('my-activities.csv', 'activities/1.gpx'))).toBe(false);
   });
 
@@ -857,6 +861,27 @@ describe('importStravaExport: rows without a usable file', () => {
     expect(rec.skips[3]?.reason).toBe('activities/7.fit: The file is empty');
   });
 
+  it('recognises a long indoor recording from the beginning of its gzipped file', async () => {
+    const indoor = gzipSync(
+      fit({ start: '2025-06-01T06:00:00Z', points: 120_000, positions: false }),
+    );
+    // Large enough that only part of it is unpacked to see what it is.
+    expect(indoor.length).toBeGreaterThan(64 * 1024);
+    const rec = await run({
+      'activities.csv': englishCsv({
+        id: '1',
+        name: 'Long spin',
+        type: 'Ride',
+        file: 'activities/1.fit.gz',
+      }),
+      'activities/1.fit.gz': indoor,
+    });
+    expect(rec.skips).toEqual([]);
+    expect(rec.activities.map(brief)).toEqual([
+      { id: '1', name: 'Long spin', sport: 'ride', points: 0 },
+    ]);
+  });
+
   it('keeps the largest activity of a file that holds several', async () => {
     const rec = await run({
       'activities.csv': englishCsv(
@@ -1063,6 +1088,34 @@ describe('importStravaExport: other account languages', () => {
       // ...and "mrt" is not, so a recording without times leaves the start unknown.
       { id: '3', name: 'Rit', sport: 'ride', points: 4 },
       { id: '4', name: 'Rit 2', sport: 'ride', start: utc('2025-01-08T18:30:01Z'), points: 4 },
+    ]);
+  });
+
+  it('reads the short table with lower-case titles that early exports had', async () => {
+    const rec = await run({
+      'activities.csv':
+        'id,date,name,type,description,elapsed_time,distance,commute,gear,filename\n' +
+        '1234567,2018-03-11 09:15:27,Morning Ride,Ride,,3600,25000.0,false,,activities/1234567.gpx\n' +
+        '1234568,2018-03-12 18:00:00,"Evening Run, short",Run,"said ""hi""",1800,5000.0,false,,\n',
+      'activities/1234567.gpx': gpx({ points: 6 }),
+    });
+    expect(rec.skips).toEqual([]);
+    // The units of this table's distance column are not known for certain, so it is not used.
+    expect(rec.activities.map(brief)).toEqual([
+      {
+        id: '1234567',
+        name: 'Morning Ride',
+        sport: 'ride',
+        start: utc('2018-03-11T09:15:27Z'),
+        points: 6,
+      },
+      {
+        id: '1234568',
+        name: 'Evening Run, short',
+        sport: 'run',
+        start: utc('2018-03-12T18:00:00Z'),
+        points: 0,
+      },
     ]);
   });
 
@@ -1298,6 +1351,13 @@ describe('importStravaExport: progress, order and cancelling', () => {
     expect(rec.skips).toEqual([]);
     // No "all done" at the end.
     expect(rec.progress.at(-1)).toEqual({ label: 'Reading Strava export', done: 0, total: 200 });
+  });
+
+  it('does not announce the end when cancelled during the very last row', async () => {
+    const rec: Recorder = recorder({ cancelled: () => rec.activities.length >= 5 });
+    await importStravaExport(await archive(manyRows(5)), rec.sink);
+    expect(rec.activities).toHaveLength(5);
+    expect(rec.progress.at(-1)).toEqual({ label: 'Reading Strava export', done: 0, total: 5 });
   });
 
   it('does nothing at all when cancelled before it starts', async () => {

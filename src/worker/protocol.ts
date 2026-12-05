@@ -3,6 +3,7 @@ import type {
   ActivityLite,
   ActivityLoops,
   LoopParams,
+  MultiPolygon,
   ParsedActivity,
   SourceKind,
   Sport,
@@ -27,10 +28,22 @@ export type ExistingActivity = ActivityLite & {
 /** A territory input plus the cache key of its loops, so the worker can tell what changed. */
 export type KeyedTerritoryInput = TerritoryInput & { key: string };
 
+/**
+ * An input as it is sent to the worker. The loops may be left out when the worker was sent them
+ * before for the same run and loop key: it remembers them for as long as they are part of the
+ * territory, which saves copying every loop of every run across with each build.
+ */
+export type TerritoryInputRef = Omit<KeyedTerritoryInput, 'polygons'> & {
+  polygons?: MultiPolygon;
+};
+
 /** What identifies one input of a territory build: the run and the exact loops used for it. */
-export function inputSignature(input: KeyedTerritoryInput): string {
+export function inputSignature(input: { activityId: string; key: string }): string {
   return `${input.activityId}|${input.key}`;
 }
+
+/** The error a build ends with when loops were left out that the worker does not have. */
+export const MISSING_INPUT = 'missing-input';
 
 /**
  * A territory built earlier together with the inputs it was built from, in order. When a build
@@ -65,7 +78,7 @@ export type WorkerRequest =
   | { kind: 'computeLoops'; activities: Activity[]; params: LoopParams }
   | {
       kind: 'buildTerritory';
-      inputs: KeyedTerritoryInput[];
+      inputs: TerritoryInputRef[];
       /** Gaps narrower than this between loops are sealed, metres (the "near misses" setting). */
       gapM: number;
       /** Sent when the worker may not remember the last build (it has just been started). */

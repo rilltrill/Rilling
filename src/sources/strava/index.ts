@@ -1,4 +1,5 @@
 import {
+  abandonJob,
   beginJob,
   endJob,
   ingestParsed,
@@ -6,6 +7,7 @@ import {
   purgeExpiredStrava,
   removeActivities,
   summaryText,
+  territorySettled,
   updateJob,
 } from '../../data/actions';
 import { getState, setState, toast, type StravaStatus } from '../../data/store';
@@ -117,6 +119,9 @@ export async function initStrava(): Promise<void> {
     await purgeExpiredStrava();
     return;
   }
+  // The stored runs may still be having their loops worked out (after an update that changes how
+  // loops are found, for minutes): the status above did not wait for that, the sync does.
+  await territorySettled();
   await autoSync();
 }
 
@@ -200,6 +205,9 @@ async function completeSignIn(code: string, scope: string | null): Promise<void>
     toast(text(err), 'error');
     return;
   }
+  // The first sync waits for a territory rebuild that may be going on (after an update, say)
+  // rather than giving up on finding the progress bar taken.
+  await territorySettled();
   await syncStrava();
 }
 
@@ -352,7 +360,12 @@ export async function syncStrava(options: { quiet?: boolean } = {}): Promise<voi
       cachedAt: now,
     });
     if (!summary) {
-      publish({ syncing: false, error: 'The sync did not finish.', errorKind: null });
+      // Signed out in the meantime: there is nothing left to report an error on.
+      if (isConnected(loadSession())) {
+        publish({ syncing: false, error: 'The sync did not finish.', errorKind: null });
+      } else {
+        publish({ syncing: false });
+      }
       return;
     }
     if (summary.cancelled) {
@@ -420,6 +433,8 @@ export async function forgetStrava(): Promise<void> {
 async function signOut(forgetKeys: boolean): Promise<void> {
   const session = loadSession();
   if (!session) return;
+  // A sync that is still running must not put runs back after they were removed here.
+  if (transient.syncing) abandonJob();
   patchSession({
     accessToken: undefined,
     refreshToken: undefined,

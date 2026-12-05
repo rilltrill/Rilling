@@ -171,6 +171,78 @@ describe('TerritoryBuilder', () => {
     }
   });
 
+  describe('checkpoints', () => {
+    const scattered = (count: number, seed: number, gapM = 25): TerritoryInput[] => {
+      const r = rng(seed);
+      const inputs: TerritoryInput[] = [];
+      for (let i = 0; i < count; i++) {
+        const shape = jitter(
+          densify(rect(150 + r() * 300, 120 + r() * 300, r() * 1200, r() * 1200)),
+          3,
+          i,
+        );
+        const loops = findLoops([place(shape, NYC)], { ...P, gapM }).polygons;
+        inputs.push(input(`r${String(i).padStart(3, '0')}`, i, loops));
+      }
+      return inputs;
+    };
+
+    it('carries on from a checkpoint exactly as the original would have', () => {
+      const inputs = scattered(40, 77);
+      const original = new TerritoryBuilder(25);
+      for (const inp of inputs.slice(0, 25)) original.add(inp);
+      const checkpoint = original.checkpoint();
+      expect(checkpoint.size).toBe(25);
+      for (const inp of inputs.slice(25)) original.add(inp);
+
+      const restored = TerritoryBuilder.restore(checkpoint);
+      expect(restored.size).toBe(25);
+      expect(restored.canAppend(inputs[25]!)).toBe(true);
+      expect(restored.canAppend(inputs[10]!)).toBe(false);
+      for (const inp of inputs.slice(25)) restored.add(inp);
+      // The very same result, block for block: not merely the same area.
+      expect(restored.snapshot()).toEqual(original.snapshot());
+      expect(restored.snapshot()).toEqual(buildTerritory(inputs, undefined, 25));
+    });
+
+    it('is not changed by what the builder does afterwards, nor by what is built from it', () => {
+      const inputs = scattered(30, 5);
+      const builder = new TerritoryBuilder(25);
+      for (const inp of inputs.slice(0, 12)) builder.add(inp);
+      const checkpoint = builder.checkpoint();
+      const then = TerritoryBuilder.restore(checkpoint).snapshot();
+      // The builder moves on over the same ground (merging into blocks the checkpoint shares).
+      for (const inp of inputs.slice(12)) builder.add(inp);
+      const branch = TerritoryBuilder.restore(checkpoint);
+      for (const inp of inputs.slice(20)) branch.add(inp);
+      expect(TerritoryBuilder.restore(checkpoint).snapshot()).toEqual(then);
+      expect(then).toEqual(buildTerritory(inputs.slice(0, 12), undefined, 25));
+      // And taking a run out in the middle is replaying from the checkpoint before it.
+      const without = TerritoryBuilder.restore(checkpoint);
+      const rest = inputs.slice(13);
+      for (const inp of rest) without.add(inp);
+      expect(without.snapshot()).toEqual(
+        buildTerritory([...inputs.slice(0, 12), ...rest], undefined, 25),
+      );
+    });
+
+    it('works from an empty builder and keeps the sealing distance', () => {
+      const empty = new TerritoryBuilder(40).checkpoint();
+      expect(empty.size).toBe(0);
+      const a = block(200, 200, 0, 0);
+      const b = block(200, 200, 230, 0); // 30 m of street between them: sealed at 40, not at 0
+      const sealed = TerritoryBuilder.restore(empty);
+      sealed.add(input('a', 1, a));
+      sealed.add(input('b', 2, b));
+      const plain = new TerritoryBuilder(0);
+      plain.add(input('a', 1, a));
+      plain.add(input('b', 2, b));
+      expect(sealed.snapshot().regionCount).toBe(1);
+      expect(plain.snapshot().regionCount).toBe(2);
+      expect(sealed.snapshot().areaM2).toBeGreaterThan(plain.snapshot().areaM2 + 4000);
+    });
+  });
+
   it('gives the same total whatever the order of equal-time inputs', () => {
     const a = block(300, 200, 0, 0);
     const b = block(300, 200, 150, 100);

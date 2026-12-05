@@ -26,9 +26,12 @@ const DB_VERSION = 1;
 
 let dbPromise: Promise<IDBPDatabase<Schema>> | null = null;
 
+/** How long the browser gets to open the database before the app carries on without it. */
+const OPEN_TIMEOUT_MS = 10_000;
+
 function db(): Promise<IDBPDatabase<Schema>> {
   if (!dbPromise) {
-    dbPromise = openDB<Schema>(DB_NAME, DB_VERSION, {
+    const opening = openDB<Schema>(DB_NAME, DB_VERSION, {
       upgrade(database) {
         if (!database.objectStoreNames.contains('activities')) {
           database.createObjectStore('activities', { keyPath: 'id' });
@@ -43,30 +46,87 @@ function db(): Promise<IDBPDatabase<Schema>> {
       },
       blocking() {
         // A newer version of the app wants to upgrade: let it.
-        void dbPromise?.then((d) => d.close());
+        void dbPromise?.then((d) => d.close()).catch(() => undefined);
         dbPromise = null;
       },
       terminated() {
         dbPromise = null;
       },
     });
+    // A database that never opens (held by a tab that will not let go) must not leave the app
+    // waiting for ever: give up, say so, and let the next call try afresh.
+    const mine: Promise<IDBPDatabase<Schema>> = new Promise((resolve, reject) => {
+      const timer = setTimeout(
+        () => reject(new Error('The browser did not open its storage in time.')),
+        OPEN_TIMEOUT_MS,
+      );
+      opening.then(
+        (d) => {
+          clearTimeout(timer);
+          resolve(d);
+          // Opened after we had stopped waiting: do not keep a connection nobody uses.
+          if (dbPromise !== mine) d.close();
+        },
+        (err: unknown) => {
+          clearTimeout(timer);
+          reject(err instanceof Error ? err : new Error(String(err)));
+        },
+      );
+    });
+    dbPromise = mine;
     // If opening fails (private mode on some browsers), let the next call try again.
-    dbPromise.catch(() => {
-      dbPromise = null;
+    mine.catch(() => {
+      if (dbPromise === mine) dbPromise = null;
     });
   }
   return dbPromise;
 }
 
-export async function loadAll(): Promise<{ activities: Activity[]; loops: ActivityLoops[] }> {
-  const d = await db();
-  const tx = d.transaction(['activities', 'loops'], 'readonly');
-  const [activities, loops] = await Promise.all([
-    tx.objectStore('activities').getAll(),
-    tx.objectStore('loops').getAll(),
-  ]);
-  await tx.done;
-  return { activities, loops };
+/** True for the errors a connection gives once the browser has dropped it. */
+function connectionLost(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  return (
+    err.name === 'InvalidStateError' ||
+    /connection (is closing|to indexed database server lost)|database connection/i.test(err.message)
+  );
+}
+
+/**
+ * For one request inside a transaction. Whether the write happened is read from the transaction
+ * as a whole (`tx.done`); when that fails, each request in it fails too, and those failures would
+ * otherwise each surface as an error nobody handled.
+ */
+function quiet(request: Promise<unknown>): void {
+  request.catch(() => undefined);
+}
+
+/**
+ * Do `work` on the database. A phone drops the connection of an app left in the background, and
+ * every call on it fails from then on; a fresh connection works again, so try once more on one.
+ * Safe for writes: each is a single transaction, which has either happened or not.
+ */
+async function withDb<T>(work: (d: IDBPDatabase<Schema>) => Promise<T>): Promise<T> {
+  try {
+    return await work(await db());
+  } catch (err) {
+    if (!connectionLost(err)) throw err;
+    const dead = dbPromise;
+    dbPromise = null;
+    void dead?.then((d) => d.close()).catch(() => undefined);
+    return work(await db());
+  }
+}
+
+export function loadAll(): Promise<{ activities: Activity[]; loops: ActivityLoops[] }> {
+  return withDb(async (d) => {
+    const tx = d.transaction(['activities', 'loops'], 'readonly');
+    const [activities, loops] = await Promise.all([
+      tx.objectStore('activities').getAll(),
+      tx.objectStore('loops').getAll(),
+    ]);
+    await tx.done;
+    return { activities, loops };
+  });
 }
 
 /** Store and delete in one transaction, so an interrupted import never leaves half a merge. */
@@ -76,46 +136,88 @@ export async function writeActivities(
   loops: readonly ActivityLoops[] = [],
 ): Promise<void> {
   if (!put.length && !remove.length && !loops.length) return;
-  const d = await db();
-  const tx = d.transaction(['activities', 'loops'], 'readwrite');
-  const a = tx.objectStore('activities');
-  const l = tx.objectStore('loops');
-  for (const id of remove) {
-    void a.delete(id);
-    void l.delete(id);
-  }
-  for (const activity of put) void a.put(activity);
-  for (const loop of loops) void l.put(loop);
-  await tx.done;
+  await withDb(async (d) => {
+    const tx = d.transaction(['activities', 'loops'], 'readwrite');
+    quiet(tx.done); // a request that throws leaves `done` unawaited
+    const a = tx.objectStore('activities');
+    const l = tx.objectStore('loops');
+    for (const id of remove) {
+      quiet(a.delete(id));
+      quiet(l.delete(id));
+    }
+    for (const activity of put) quiet(a.put(activity));
+    for (const loop of loops) quiet(l.put(loop));
+    await tx.done;
+  });
 }
 
 export async function writeLoops(loops: readonly ActivityLoops[]): Promise<void> {
   if (!loops.length) return;
-  const d = await db();
-  const tx = d.transaction('loops', 'readwrite');
-  for (const loop of loops) void tx.store.put(loop);
-  await tx.done;
+  await withDb(async (d) => {
+    const tx = d.transaction('loops', 'readwrite');
+    quiet(tx.done); // a request that throws leaves `done` unawaited
+    for (const loop of loops) quiet(tx.store.put(loop));
+    await tx.done;
+  });
 }
 
-export async function clearAll(): Promise<void> {
-  const d = await db();
-  const tx = d.transaction(['activities', 'loops', 'kv'], 'readwrite');
-  void tx.objectStore('activities').clear();
-  void tx.objectStore('loops').clear();
-  void tx.objectStore('kv').clear();
-  await tx.done;
+export function clearAll(): Promise<void> {
+  return withDb(async (d) => {
+    const tx = d.transaction(['activities', 'loops', 'kv'], 'readwrite');
+    quiet(tx.done); // a request that throws leaves `done` unawaited
+    quiet(tx.objectStore('activities').clear());
+    quiet(tx.objectStore('loops').clear());
+    quiet(tx.objectStore('kv').clear());
+    await tx.done;
+  });
 }
 
-export async function kvGet<T>(key: string): Promise<T | undefined> {
-  return (await (await db()).get('kv', key)) as T | undefined;
+/**
+ * Bring storage in line with the page after writes that failed: everything the page holds is
+ * written again, and what it dropped in the meantime is removed. One transaction, so storage is
+ * never left further behind than it was.
+ */
+export function resave(
+  held: {
+    activities: readonly Activity[];
+    loops: readonly ActivityLoops[];
+    kv: Readonly<Record<string, unknown>>;
+  },
+  remove: readonly string[],
+  clearFirst: boolean,
+): Promise<void> {
+  return withDb(async (d) => {
+    const tx = d.transaction(['activities', 'loops', 'kv'], 'readwrite');
+    quiet(tx.done); // a request that throws leaves `done` unawaited
+    const a = tx.objectStore('activities');
+    const l = tx.objectStore('loops');
+    const kv = tx.objectStore('kv');
+    if (clearFirst) {
+      quiet(a.clear());
+      quiet(l.clear());
+      quiet(kv.clear());
+    }
+    for (const id of remove) {
+      quiet(a.delete(id));
+      quiet(l.delete(id));
+    }
+    for (const activity of held.activities) quiet(a.put(activity));
+    for (const loop of held.loops) quiet(l.put(loop));
+    for (const [key, value] of Object.entries(held.kv)) quiet(kv.put(value, key));
+    await tx.done;
+  });
+}
+
+export function kvGet<T>(key: string): Promise<T | undefined> {
+  return withDb(async (d) => (await d.get('kv', key)) as T | undefined);
 }
 
 export async function kvSet(key: string, value: unknown): Promise<void> {
-  await (await db()).put('kv', value, key);
+  await withDb((d) => d.put('kv', value, key));
 }
 
 export async function kvDelete(key: string): Promise<void> {
-  await (await db()).delete('kv', key);
+  await withDb((d) => d.delete('kv', key));
 }
 
 /**

@@ -45,6 +45,10 @@ const app = vi.hoisted(() => ({
   /** What had happened by the time each clear-out ran: how many batches had been ingested. */
   purgedAfterIngests: [] as number[],
   busy: false,
+  /** How often a running job was abandoned (its remaining results thrown away). */
+  abandoned: 0,
+  /** Resolves when the app has its territory up to date; tests may hold it back. */
+  settled: Promise.resolve() as Promise<void>,
 }));
 
 vi.mock('../../../data/store', () => ({
@@ -58,6 +62,10 @@ vi.mock('../../../data/store', () => ({
 }));
 
 vi.mock('../../../data/actions', () => ({
+  abandonJob: () => {
+    app.abandoned++;
+  },
+  territorySettled: () => app.settled,
   beginJob: () => undefined,
   endJob: () => undefined,
   updateJob: () => undefined,
@@ -353,6 +361,8 @@ beforeEach(() => {
   app.purged.length = 0;
   app.purgedAfterIngests.length = 0;
   app.busy = false;
+  app.abandoned = 0;
+  app.settled = Promise.resolve();
   app.state.activities = [];
   app.state.strava = null;
   app.toasts.length = 0;
@@ -993,6 +1003,25 @@ describe('a sync', () => {
     expect(strava.calls).toHaveLength(0);
   });
 
+  it('shows the connection at once on opening, and holds the first sync until the territory is ready', async () => {
+    strava.connected({ lastSyncAt: T0 - 3 * 3_600_000 });
+    strava.activities = [stravaRun(9000000100)];
+    let ready!: () => void;
+    app.settled = new Promise<void>((resolve) => (ready = resolve));
+    const plugin = await loadApp();
+    const started = plugin.initStrava();
+    for (let i = 0; i < 20; i++) await new Promise<void>((resolve) => setImmediate(resolve));
+    // After an update that changes how loops are found, the rebuild takes minutes with many
+    // runs: the card must not say "never set up" for all that time.
+    expect(status().connected).toBe(true);
+    expect(strava.listCalls()).toHaveLength(0);
+    ready();
+    await started;
+    await idle();
+    expect(strava.listCalls().length).toBeGreaterThan(0);
+    expect(app.ingested.flat().map((r) => r.sourceId)).toEqual(['9000000100']);
+  });
+
   describe('when the app comes back to the front without being loaded afresh', () => {
     // An installed phone app is hardly ever reloaded: it is put away and brought back. The run
     // done in between has to arrive all the same.
@@ -1246,6 +1275,21 @@ describe('disconnecting', () => {
     expect(isConnected(loadSession())).toBe(false);
     expect(loadSession()?.accessToken).toBeUndefined();
     expect(app.state.activities.map((a) => a.id)).toEqual(['file:morning.gpx']);
+  });
+
+  it('abandons a sync that is still running, so that it cannot put runs back afterwards', async () => {
+    strava.connected({ lastSyncAt: T0 });
+    strava.activities = [stravaRun(9000000100)];
+    const plugin = await loadApp();
+    const syncing = plugin.syncStrava();
+    expect(status().syncing).toBe(true);
+    await plugin.disconnectStrava();
+    expect(app.abandoned).toBe(1);
+    await syncing;
+    // With nothing running there is nothing to abandon (and an unrelated import is left alone).
+    strava.connected();
+    await plugin.disconnectStrava();
+    expect(app.abandoned).toBe(1);
   });
 
   it('says "disconnected from Strava" only when Strava confirmed it', async () => {

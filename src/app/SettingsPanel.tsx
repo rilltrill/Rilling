@@ -268,13 +268,13 @@ export function SettingsPanel() {
           </p>
         )}
         <div className="row">
-          <button className="btn" onClick={exportBackup} disabled={runCount === 0}>
+          <button className="btn" onClick={() => void exportBackup()} disabled={runCount === 0}>
             <IconDownload size={18} /> Save a backup
           </button>
           <button className="btn" onClick={() => restoreInput.current?.click()}>
             <IconUpload size={18} /> Restore
           </button>
-          <button className="btn" onClick={exportGeoJSON} disabled={runCount === 0}>
+          <button className="btn" onClick={() => void exportGeoJSON()} disabled={runCount === 0}>
             <IconDownload size={18} /> Territory as GeoJSON
           </button>
         </div>

@@ -51,6 +51,31 @@ const MAX_WORKOUTS = 200_000;
  */
 const MAX_INLINE_POINTS = 4_000_000;
 
+/** A segment of its own costs memory even with a single point in it; counted as this many. */
+const INLINE_SEGMENT_COST = 16;
+
+/**
+ * A workout has one route, or a handful after pauses. The limits keep a file that lists route
+ * files by the million inside one workout from being remembered in full.
+ */
+const MAX_ROUTE_FILES_PER_WORKOUT = 64;
+/** No file system allows longer file names. */
+const MAX_FILE_NAME_LENGTH = 255;
+/**
+ * The two limits above and the one on workouts still multiply to three gigabytes of names
+ * (200,000 workouts x 64 files x 255 characters), which a hostile XML of a few megabytes, once
+ * packed, could ask to have remembered. So the names of all workouts together have a budget too,
+ * like the inline points: this many characters, each name counted with a surcharge for what a
+ * string costs beyond its text. A real name has 27 characters ("route_2024-05-01_8.06am.gpx"), so
+ * this is room for 370,000 of them; the heaviest real exports have a few tens of thousands.
+ * Workouts read after the budget is spent are treated as if they named no file, and their routes
+ * are then found by time (see `findWorkoutAt`).
+ */
+const MAX_ROUTE_NAME_CHARACTERS = 16 * MEGABYTE;
+const ROUTE_NAME_SURCHARGE = 16;
+/** The longest real activity type is "HKWorkoutActivityTypeHighIntensityIntervalTraining". */
+const MAX_TYPE_LENGTH = 100;
+
 /** How many of the largest XML files are looked into when searching for the main one. */
 const MAX_XML_CANDIDATES = 16;
 /** The main XML announces itself in its first few lines; this much of it is looked at. */
@@ -68,6 +93,19 @@ const MAX_H_ACC_M = 65;
  * or after the workout does (the watch is still looking for satellites, or was already tracking).
  */
 const TIME_MATCH_SLACK_MS = 60_000;
+/**
+ * How many workouts are looked at, at most, to find the one a route belongs to (see
+ * `findWorkoutAt`). Normally it is the first or second one looked at. The limit is for an XML with
+ * workouts by the hundred thousand, where looking at each of them for each route file would take
+ * minutes.
+ */
+const MAX_MATCH_STEPS = 256;
+
+/**
+ * The latest instant a JavaScript `Date` can hold (100 million days after 1970). An end computed
+ * from a start and a duration beyond it is not a moment in time.
+ */
+const MAX_INSTANT_MS = 8.64e15;
 
 const SCAN_LABEL = 'Scanning Apple Health records';
 const ROUTES_LABEL = 'Reading workout routes';
@@ -245,6 +283,9 @@ export interface WorkoutScanner {
  * Damage is contained instead of reported: a workout that is cut off by the start of the next one
  * is handed out as far as it goes, a start tag that never ends is dropped, and so is an element
  * larger than `maxBlockBytes` (an end tag went missing). Scanning always resumes right there.
+ *
+ * Comments and CDATA sections are not recognised, so a workout inside one would be found too. The
+ * Health app writes neither (apart from comments in the DOCTYPE, which contain no tags).
  */
 export function createWorkoutScanner(
   onWorkout: (xml: string) => void,
@@ -299,6 +340,15 @@ export function createWorkoutScanner(
     while (i < n) {
       if (mode === START_TAG) {
         const byte = chunk[i] as number;
+        if (byte === LT) {
+          // XML allows no '<' in a start tag, not even inside a string (there it is written
+          // "&lt;"). So this tag lost its end or one of its quotes. Forget it, and look at the
+          // '<' again, as it may well begin the next workout. Without this rule, one damaged
+          // quote would turn every string of the rest of the file inside out.
+          drop();
+          mode = SEARCH;
+          continue;
+        }
         if (quote !== 0) {
           if (byte === quote) quote = 0;
         } else if (byte === DQUOTE || byte === SQUOTE) {
@@ -310,12 +360,6 @@ export function createWorkoutScanner(
           } else {
             mode = BODY;
           }
-        } else if (byte === LT) {
-          // A tag begins inside a tag: this start tag lost its end. Forget it, and look at the
-          // '<' again, as it may well begin the next workout.
-          drop();
-          mode = SEARCH;
-          continue;
         }
         previous = byte;
         i++;
@@ -496,8 +540,10 @@ function amount(
 ): number | undefined {
   const factor = unit === undefined ? undefined : factors.get(unit.trim());
   if (factor === undefined) return undefined; // no unit, or an unknown one: do not guess
-  const number = parseXmlNumber(value);
-  return number > 0 ? number * factor : undefined;
+  const converted = parseXmlNumber(value) * factor;
+  // The finiteness is checked after converting: "1e308" is a number, but 1e308 minutes in
+  // seconds is more than a number can hold, and "Infinity" must never reach a stored activity.
+  return converted > 0 && Number.isFinite(converted) ? converted : undefined;
 }
 
 const NO_ROUTE_NAMES: readonly string[] = Object.freeze([]);
@@ -526,10 +572,16 @@ interface WorkoutReadState {
   types: Map<string, string>;
   /** How many more inline route points may be kept (see MAX_INLINE_POINTS). */
   inlinePointsLeft: number;
+  /** How many more characters of route file names may be kept (see MAX_ROUTE_NAME_CHARACTERS). */
+  routeNameCharactersLeft: number;
 }
 
 function newReadState(): WorkoutReadState {
-  return { types: new Map(), inlinePointsLeft: MAX_INLINE_POINTS };
+  return {
+    types: new Map(),
+    inlinePointsLeft: MAX_INLINE_POINTS,
+    routeNameCharactersLeft: MAX_ROUTE_NAME_CHARACTERS,
+  };
 }
 
 /**
@@ -539,6 +591,7 @@ function newReadState(): WorkoutReadState {
  * `detachString` makes a real copy, here and for the route file names below.
  */
 function keptType(type: string, state: WorkoutReadState): string {
+  if (type.length > MAX_TYPE_LENGTH) return ''; // not a type; treated like a missing one
   let kept = state.types.get(type);
   if (kept === undefined) {
     kept = detachString(type);
@@ -607,16 +660,24 @@ function readWorkout(xml: string, state: WorkoutReadState): AppleWorkout | undef
           // triathlon has several, and together they are the distance of the workout.
           if (parent === 'Workout' && attrs.type?.startsWith('HKQuantityTypeIdentifierDistance')) {
             const metres = amount(attrs.sum, attrs.unit, METRES_PER_UNIT);
-            if (metres !== undefined) statisticsDistanceM = (statisticsDistanceM ?? 0) + metres;
+            if (metres !== undefined) {
+              const sum = (statisticsDistanceM ?? 0) + metres;
+              // Absurd amounts can each be a number and still add up to infinity.
+              if (Number.isFinite(sum)) statisticsDistanceM = sum;
+            }
           }
           break;
         case 'FileReference': {
           // path="/workout-routes/route_2024-05-01_7.35am.gpx": relative to the export folder,
           // whose own name is not known. The file name is what identifies the route.
+          if (routeFiles !== undefined && routeFiles.length >= MAX_ROUTE_FILES_PER_WORKOUT) break;
           const file = baseName(attrs.path ?? '')
             .trim()
             .toLowerCase();
-          if (file !== '' && file.length <= 1024 && !routeFiles?.includes(file)) {
+          if (file !== '' && file.length <= MAX_FILE_NAME_LENGTH && !routeFiles?.includes(file)) {
+            const cost = file.length + ROUTE_NAME_SURCHARGE;
+            if (cost > state.routeNameCharactersLeft) break;
+            state.routeNameCharactersLeft -= cost;
             (routeFiles ??= []).push(detachString(file));
           }
           break;
@@ -634,7 +695,11 @@ function readWorkout(xml: string, state: WorkoutReadState): AppleWorkout | undef
           // A negative accuracy is Core Location's way of saying "this position is invalid".
           const accuracy = parseXmlNumber(attrs.horizontalAccuracy);
           if (accuracy > MAX_H_ACC_M || accuracy < 0) break;
-          (inlineRoute ??= new SegmentBuilder()).add(lat, lng, parseAppleDate(attrs.date) / 1000);
+          if (!inlineRoute) {
+            inlineRoute = new SegmentBuilder();
+            state.inlinePointsLeft -= INLINE_SEGMENT_COST;
+          }
+          inlineRoute.add(lat, lng, parseAppleDate(attrs.date) / 1000);
           state.inlinePointsLeft--;
           break;
         }
@@ -649,8 +714,13 @@ function readWorkout(xml: string, state: WorkoutReadState): AppleWorkout | undef
   if (!found) return undefined;
   finishInlineRoute(); // the element was cut off inside a route
 
-  // An end tag that got lost leaves no end date; the duration says where the end is at least.
-  if (Number.isNaN(endMs) && durationS !== undefined) endMs = startMs + durationS * 1000;
+  // Without an end date, the duration says where the end is at least (pauses not counted). A
+  // duration of 1e300 minutes would put it where no calendar reaches: such a workout would then
+  // count as still going on for every route recorded after it began.
+  if (Number.isNaN(endMs) && durationS !== undefined) {
+    const end = startMs + durationS * 1000;
+    if (end <= MAX_INSTANT_MS) endMs = end;
+  }
   if (durationS === undefined && endMs > startMs) durationS = (endMs - startMs) / 1000;
 
   return {
@@ -712,11 +782,10 @@ interface WorkoutScan {
   error?: unknown;
 }
 
-
 /**
- * Reads the main XML from start to end and returns its workouts. Workouts that have nothing to do
- * with any route are dropped at once: indoor ones without a route. The others cost about a hundred
- * bytes each, so even ten thousand of them are no burden.
+ * Reads the main XML from start to end and returns its workouts. Those that cannot have anything
+ * to do with a route (indoor ones that name none) are dropped at once. The others cost about two
+ * hundred bytes each, so even the ten thousand of a heavy user are no burden.
  */
 async function scanWorkouts(
   zip: ZipArchive,
@@ -738,6 +807,11 @@ async function scanWorkouts(
   const totalBytes = entry.uncompressedSize;
   let readBytes = 0;
   let cancelled = false;
+  // A failure of the sink (the page it reports to has gone, say) is not a failure of the archive.
+  // It is kept apart from what the unpacker throws and passed on as it is; left to the handler
+  // below, it would be reported to the user as a damaged export, and the import would carry on.
+  let sinkFailed = false;
+  let sinkError: unknown;
   let lastReport = Date.now();
   /** Progress in whole megabytes of the unpacked XML. */
   const report = (finished: boolean): void => {
@@ -753,14 +827,20 @@ async function scanWorkouts(
     await zip.stream(entry, (chunk) => {
       scanner.push(chunk);
       readBytes += chunk.length;
-      if (isCancelled(sink)) {
-        cancelled = true;
+      try {
+        if (isCancelled(sink)) {
+          cancelled = true;
+          return false;
+        }
+        const now = Date.now();
+        if (now - lastReport >= SCAN_PROGRESS_INTERVAL_MS) {
+          lastReport = now;
+          report(false);
+        }
+      } catch (error) {
+        sinkFailed = true;
+        sinkError = error;
         return false;
-      }
-      const now = Date.now();
-      if (now - lastReport >= SCAN_PROGRESS_INTERVAL_MS) {
-        lastReport = now;
-        report(false);
       }
       return true;
     });
@@ -768,6 +848,7 @@ async function scanWorkouts(
     // A damaged archive, usually. The workouts read so far are still good.
     return { workouts, cancelled, failed: true, error };
   }
+  if (sinkFailed) throw sinkError;
   if (cancelled) return { workouts, cancelled, failed: false };
   scanner.end();
   report(true);
@@ -782,7 +863,10 @@ type RouteRead =
   | { ok: true; segments: RawSegment[]; activity: ParsedActivity | undefined }
   | { ok: false; reason: string };
 
-/** Reads and parses one route file. Never throws; an empty or pointless file is `ok` without segments. */
+/**
+ * Reads and parses one route file. Never throws. A file without a usable track (empty, a single
+ * point, not GPX at all) is `ok` with no segments; `ok: false` means it could not be unpacked.
+ */
 async function readRoute(zip: ZipArchive, entry: ZipEntry): Promise<RouteRead> {
   if (entry.uncompressedSize > MAX_ROUTE_FILE_BYTES) {
     return { ok: false, reason: tooLargeReason(entry.uncompressedSize, MAX_ROUTE_FILE_BYTES) };
@@ -790,16 +874,25 @@ async function readRoute(zip: ZipArchive, entry: ZipEntry): Promise<RouteRead> {
   let activities: ParsedActivity[];
   try {
     const bytes = await zip.read(entry);
+    // The size checked above is what the archive's index claims. The archive reader forgives a
+    // wrong claim up to a point (twice our limit), so the limit is applied again to what really
+    // came out, before a hundred megabytes more are spent on turning it into text.
+    if (bytes.length > MAX_ROUTE_FILE_BYTES) {
+      return { ok: false, reason: tooLargeReason(bytes.length, MAX_ROUTE_FILE_BYTES) };
+    }
     activities = parseGpx(decodeText(bytes).trimStart(), entry.name);
   } catch (err) {
     return { ok: false, reason: readFailureReason(err) };
   }
+  // A GPX file yields one activity; should that ever change, no part of the route is lost here.
   const segments: RawSegment[] = [];
-  for (const activity of activities) segments.push(...activity.segments);
+  for (const activity of activities) {
+    for (const segment of activity.segments) segments.push(segment);
+  }
   return { ok: true, segments, activity: activities[0] };
 }
 
-/** The time of the first point of a segment in epoch seconds; Infinity for a segment without times. */
+/** Time of the first point of a segment, epoch seconds; Infinity for a segment without times. */
 function firstTimeS(segment: RawSegment): number {
   const first = segment.time?.[0];
   return first !== undefined && Number.isFinite(first) ? first : Infinity;
@@ -871,20 +964,72 @@ function workoutActivity(workout: AppleWorkout, segments: RawSegment[]): ParsedA
  * The workout that was going on at `timeMs`: the one a route starting then most likely belongs to.
  * When several were (a walk recorded by the phone during a ride recorded by the watch), the one
  * that started closest to that moment wins.
+ *
+ * `inStartOrder` must be sorted by start time, which is what keeps this fast: the workouts that
+ * had begun by `timeMs` are found by bisection, and from the latest of them the list is walked
+ * backwards. The first one found that began before `timeMs` and was not yet over ends the search,
+ * since all before it began earlier still. Workouts that were over by then are stepped across, at
+ * most MAX_MATCH_STEPS of them; so a workout that lasted for days, with hundreds of others begun
+ * and ended inside it, can be missed (the route is then typed by its pace, like any route no
+ * workout is found for).
  */
-function findWorkoutAt(candidates: readonly AppleWorkout[], timeMs: number): AppleWorkout | undefined {
+function findWorkoutAt(
+  inStartOrder: readonly AppleWorkout[],
+  timeMs: number,
+): AppleWorkout | undefined {
+  // How many workouts began no later than a minute after `timeMs`: the first `begun` of the list.
+  const latestStart = timeMs + TIME_MATCH_SLACK_MS;
+  let begun = 0;
+  let end = inStartOrder.length;
+  while (begun < end) {
+    const middle = (begun + end) >>> 1;
+    if ((inStartOrder[middle] as AppleWorkout).startMs <= latestStart) begun = middle + 1;
+    else end = middle;
+  }
+
   let best: AppleWorkout | undefined;
   let bestDistance = Infinity;
-  for (const workout of candidates) {
-    if (timeMs < workout.startMs - TIME_MATCH_SLACK_MS) continue;
+  const stop = Math.max(0, begun - MAX_MATCH_STEPS);
+  for (let i = begun - 1; i >= stop; i--) {
+    const workout = inStartOrder[i] as AppleWorkout;
     if (timeMs > workout.endMs + TIME_MATCH_SLACK_MS) continue;
     const distance = Math.abs(timeMs - workout.startMs);
     if (distance < bestDistance) {
       best = workout;
       bestDistance = distance;
     }
+    if (workout.startMs <= timeMs) break;
   }
   return best;
+}
+
+/**
+ * Route files by lower-cased file name, the form in which workouts refer to them.
+ *
+ * A workout names its route as "/workout-routes/<file>", meaning the folder next to its XML. That
+ * matters when an archive holds two files of one name: someone packed two exports into one
+ * archive, and route files are named after the minute a route ended, so routes of two phones (or
+ * of one phone in two time zones) can share a name. The file next to the XML is then the one
+ * meant; a namesake from elsewhere is only taken when there is none there.
+ */
+function indexRoutes(
+  routes: readonly ZipEntry[],
+  xml: ZipEntry | undefined,
+): Map<string, ZipEntry> {
+  const index = new Map<string, ZipEntry>();
+  let home: string | undefined;
+  if (xml) {
+    const folder = dirName(xml.name).toLowerCase();
+    home = folder === '' ? 'workout-routes' : `${folder}/workout-routes`;
+  }
+  for (const nextToXml of [true, false]) {
+    for (const entry of routes) {
+      if ((dirName(entry.name).toLowerCase() === home) !== nextToXml) continue;
+      const key = baseName(entry.name).toLowerCase();
+      if (!index.has(key)) index.set(key, entry);
+    }
+  }
+  return index;
 }
 
 /**
@@ -905,16 +1050,11 @@ function findWorkoutAt(candidates: readonly AppleWorkout[], timeMs: number): App
  */
 export async function importAppleHealthExport(zip: ZipArchive, sink: ImportSink): Promise<void> {
   const layout = readLayout(zip);
-  /** Route files by lower-cased file name, the form in which workouts refer to them. */
-  const routeIndex = new Map<string, ZipEntry>();
-  for (const entry of layout.routes) {
-    const key = baseName(entry.name).toLowerCase();
-    if (!routeIndex.has(key)) routeIndex.set(key, entry);
-  }
 
   // --- The workouts ---------------------------------------------------------------------------
   const xml = await findMainXml(zip, layout.xmlFiles);
   if (isCancelled(sink)) return;
+  const routeIndex = indexRoutes(layout.routes, xml.entry);
   let workouts: AppleWorkout[] = [];
   let xmlFailure: { name: string; error: unknown } | undefined;
   if (xml.entry) {
@@ -932,7 +1072,10 @@ export async function importAppleHealthExport(zip: ZipArchive, sink: ImportSink)
     if (xmlFailure) {
       sink.skip({ name: xmlFailure.name, reason: readFailureReason(xmlFailure.error) });
     } else {
-      sink.skip({ name: EXPORT_NAME, reason: withRoute.length > 0 ? ROUTE_FILES_MISSING : NO_ROUTES });
+      sink.skip({
+        name: EXPORT_NAME,
+        reason: withRoute.length > 0 ? ROUTE_FILES_MISSING : NO_ROUTES,
+      });
     }
     return;
   }
@@ -981,7 +1124,8 @@ export async function importAppleHealthExport(zip: ZipArchive, sink: ImportSink)
       if (!entry) continue; // named in the XML but not in the archive: Apple's export does that
       const route = await readRoute(zip, entry);
       if (route.ok) {
-        segments.push(...route.segments);
+        // One by one: a file made of a million one-point segments must not overflow the stack.
+        for (const segment of route.segments) segments.push(segment);
       } else {
         sink.skip({ name: entry.name, reason: route.reason });
         settled.add(workout);
@@ -997,8 +1141,8 @@ export async function importAppleHealthExport(zip: ZipArchive, sink: ImportSink)
     done++;
   }
 
-  // Then the route files nobody claimed.
-  const candidates = [...routeless].filter((w) => !w.indoor && isTimed(w));
+  // Then the route files nobody claimed. (In order of start: `findWorkoutAt` relies on it.)
+  const candidates = [...routeless].filter((w) => !w.indoor && isTimed(w)).sort(byStart);
   for (const entry of unreferenced) {
     if (isCancelled(sink)) return;
     report(done === 0);
@@ -1009,13 +1153,15 @@ export async function importAppleHealthExport(zip: ZipArchive, sink: ImportSink)
       continue;
     }
     // Kept as the GPX parser made it: start time from the first point, and a name when the file
-    // has a real one (Apple's are placeholders, which the parser leaves out).
-    const activity: ParsedActivity = route.activity
-      ? { ...route.activity, segments: route.segments }
-      : // An empty route file. Reported like a workout without a route: something was recorded,
-        // but there is nothing to draw.
-        { segments: [], detail: 'full' };
-    activity.sourceId = `route-${baseName(entry.name).replace(/\.gpx$/i, '')}`;
+    // has a real one (Apple's are placeholders, which the parser leaves out). A file without
+    // points becomes an activity without a route: something was recorded, but there is nothing
+    // to draw.
+    const activity: ParsedActivity = {
+      detail: 'full',
+      ...route.activity,
+      segments: route.segments,
+      sourceId: `route-${baseName(entry.name).replace(/\.gpx$/i, '')}`,
+    };
 
     let firstS = Infinity;
     for (const segment of route.segments) firstS = Math.min(firstS, firstTimeS(segment));

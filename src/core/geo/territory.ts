@@ -97,6 +97,22 @@ interface Node {
 
 const keyOf = (level: number, bx: number, by: number): string => `${level}/${bx}/${by}`;
 
+/** A saved state of a `TerritoryBuilder`; what is inside is the builder's own business. */
+export interface TerritoryCheckpoint {
+  /** How many activities had been added when it was taken. */
+  readonly size: number;
+}
+
+interface CheckpointState extends TerritoryCheckpoint {
+  sealRadiusCm: number;
+  nodes: Map<string, Node>;
+  below: Map<string, number>;
+  totalM2: number;
+  loopCount: number;
+  contributions: ActivityContribution[];
+  last: { activityId: string; startTime: number } | null;
+}
+
 /** Incrementally builds a territory. Feed activities in chronological order. */
 export class TerritoryBuilder {
   private readonly nodes = new Map<string, Node>();
@@ -133,6 +149,38 @@ export class TerritoryBuilder {
     b.loopCount = territory.loopCount;
     b.contributions.push(...territory.contributions);
     b.last = last ? { activityId: last.activityId, startTime: last.startTime } : null;
+    return b;
+  }
+
+  /**
+   * The builder as it stands, to come back to later with `restore`. Cheap: the blocks themselves
+   * are shared, not copied, and only the index of them is duplicated. Taking one every so often
+   * means that a change to one run replays the runs after it, not all of history.
+   */
+  checkpoint(): TerritoryCheckpoint {
+    const state: CheckpointState = {
+      size: this.contributions.length,
+      sealRadiusCm: this.sealRadiusCm,
+      nodes: new Map(this.nodes),
+      below: new Map(this.below),
+      totalM2: this.totalM2,
+      loopCount: this.loopCount,
+      contributions: this.contributions.slice(),
+      last: this.last ? { ...this.last } : null,
+    };
+    return state;
+  }
+
+  /** A new builder that carries on from `checkpoint`; the checkpoint itself stays usable. */
+  static restore(checkpoint: TerritoryCheckpoint): TerritoryBuilder {
+    const state = checkpoint as CheckpointState;
+    const b = new TerritoryBuilder((state.sealRadiusCm * 2) / 100);
+    for (const [key, node] of state.nodes) b.nodes.set(key, node);
+    for (const [key, n] of state.below) b.below.set(key, n);
+    b.totalM2 = state.totalM2;
+    b.loopCount = state.loopCount;
+    b.contributions.push(...state.contributions);
+    b.last = state.last ? { ...state.last } : null;
     return b;
   }
 
@@ -283,9 +331,10 @@ export class TerritoryBuilder {
     }
     const area = areaM2(merged, by * TILE);
     if (node) {
+      // A new block in the old one's place, never a change to the old one: checkpoints share
+      // blocks with the builder they were taken from.
       this.totalM2 += area - node.areaM2;
-      node.paths = merged;
-      node.areaM2 = area;
+      this.nodes.set(key, { ...node, paths: merged, areaM2: area });
     } else {
       this.store({ level: 0, bx, by, paths: merged, areaM2: area });
     }

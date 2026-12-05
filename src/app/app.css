@@ -1380,6 +1380,15 @@ details.more[open] > summary {
   flex: 1;
 }
 
+.storage-warning {
+  flex-wrap: wrap;
+  border: 1px solid var(--danger, #ff6b6b);
+}
+
+.storage-warning > span {
+  flex: 1 1 200px;
+}
+
 .install-hint {
   margin-bottom: 10px;
 }

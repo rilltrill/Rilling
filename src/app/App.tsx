@@ -15,6 +15,7 @@ import { StatCard } from './StatCard';
 import { StatsPanel } from './StatsPanel';
 import { StrandedCode } from './StravaSection';
 import { Toasts } from './Toasts';
+import { StorageBanner } from './StorageBanner';
 import { UpdateBanner } from './UpdateBanner';
 import { Welcome } from './Welcome';
 
@@ -150,6 +151,7 @@ export function App() {
         <StatCard />
         <JobBar />
         <div className="column-body">
+          <StorageBanner />
           <UpdateBanner />
           <GainBanner />
           {selectedId ? (

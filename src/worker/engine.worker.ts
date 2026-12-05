@@ -1,7 +1,6 @@
 /// <reference lib="webworker" />
 import { demoActivities } from '../core/demo/demo';
 import { computeLoops, ingestActivity, loopCacheKey, mergeDecision, toLite } from '../core/engine';
-import { TerritoryBuilder, compareInputs } from '../core/geo/territory';
 import { importFiles } from '../core/parse/import';
 import type { ImportSink } from '../core/parse/types';
 import type { LoopParams, ParsedActivity, SourceKind } from '../core/types';
@@ -9,14 +8,12 @@ import type {
   ExistingActivity,
   ImportSummary,
   IngestedActivity,
-  KeyedTerritoryInput,
-  TerritoryBase,
   WorkerEvent,
   WorkerMessage,
   WorkerRequest,
   WorkerResult,
 } from './protocol';
-import { inputSignature } from './protocol';
+import { TerritorySession } from './territorySession';
 
 /**
  * The engine worker: everything slow (parsing files, finding loops, merging territory) happens
@@ -24,6 +21,8 @@ import { inputSignature } from './protocol';
  */
 const ctx = self as unknown as DedicatedWorkerGlobalScope;
 const cancelled = new Set<number>();
+/** Kept between requests: see TerritorySession for what that saves. */
+const territory = new TerritorySession();
 
 function post(event: WorkerEvent): void {
   ctx.postMessage(event);
@@ -99,7 +98,12 @@ async function handle(id: number, request: WorkerRequest): Promise<WorkerResult>
     case 'buildTerritory':
       return {
         kind: 'territory',
-        territory: await buildTerritory(id, request.inputs, request.gapM, request.base),
+        territory: await territory.build(request.inputs, request.gapM, request.base, {
+          progress: (done, total) =>
+            post({ id, type: 'progress', label: 'Merging territory', done, total }),
+          pause: breathe,
+          cancelled: () => cancelled.has(id),
+        }),
       };
   }
 }
@@ -219,60 +223,4 @@ class Ingestor {
     this.summary.cancelled = cancelled.has(this.id);
     return this.summary;
   }
-}
-
-/**
- * The territory builder is kept between requests. When the new input list simply extends the last
- * one (the usual case: a new run was synced) only the new runs are merged in. A freshly started
- * worker can pick up in the same way from the territory the page has stored (`base`).
- */
-let cache: { order: string[]; gapM: number; builder: TerritoryBuilder } | null = null;
-
-function extendsOrder(earlier: readonly string[], order: readonly string[]): boolean {
-  return earlier.length <= order.length && earlier.every((sig, i) => sig === order[i]);
-}
-
-async function buildTerritory(
-  id: number,
-  inputs: KeyedTerritoryInput[],
-  gapM: number,
-  base?: TerritoryBase,
-) {
-  const sorted = inputs.slice().sort(compareInputs);
-  const order = sorted.map(inputSignature);
-  let builder: TerritoryBuilder;
-  let from = 0;
-  if (cache && cache.gapM === gapM && extendsOrder(cache.order, order)) {
-    builder = cache.builder;
-    from = cache.order.length;
-  } else if (
-    base &&
-    base.order.length > 0 &&
-    base.territory.contributions.length === base.order.length &&
-    extendsOrder(base.order, order)
-  ) {
-    // The loop keys in `order` cover the loop settings, so a matching prefix means the same gapM.
-    const last = sorted[base.order.length - 1]!;
-    builder = TerritoryBuilder.resume(base.territory, last, gapM);
-    from = base.order.length;
-  } else {
-    builder = new TerritoryBuilder(gapM);
-  }
-  cache = null; // not reusable until this run completes
-  const todo = sorted.length - from;
-  let lastYield = performance.now();
-  for (let i = from; i < sorted.length; i++) {
-    builder.add(sorted[i]!);
-    const now = performance.now();
-    if (now - lastYield > 150) {
-      if (todo > 40) {
-        post({ id, type: 'progress', label: 'Merging territory', done: i + 1 - from, total: todo });
-      }
-      await breathe();
-      lastYield = performance.now();
-      if (cancelled.has(id)) throw new Error('cancelled');
-    }
-  }
-  cache = { order, gapM, builder };
-  return builder.snapshot();
 }
