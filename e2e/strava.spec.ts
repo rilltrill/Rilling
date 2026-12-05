@@ -56,7 +56,7 @@ async function fakeStrava(page: Page, baseURL: string): Promise<FakeStrava> {
     expect(asked.get('client_id')).toBe(CLIENT_ID);
     expect(asked.get('response_type')).toBe('code');
     expect(asked.get('scope')).toBe('activity:read_all');
-    expect(asked.get('redirect_uri')).toBe(`${baseURL}/`);
+    expect(asked.get('redirect_uri')).toBe(baseURL);
     expect(asked.get('client_secret')).toBeNull();
     const back = new URL(asked.get('redirect_uri')!);
     back.searchParams.set('map', 'blank');
@@ -141,7 +141,7 @@ test('a sign-in that lands in a window which did not start it is never traded fo
     return route.abort();
   });
   const state = 'rl-00112233445566778899aabbccddeeff';
-  await page.goto(`/?map=blank&state=${state}&code=${CODE}&scope=read,activity:read_all`);
+  await page.goto(`./?map=blank&state=${state}&code=${CODE}&scope=read,activity:read_all`);
 
   await expect(page.getByRole('heading', { name: 'One more step' })).toBeVisible();
   await expect(page.getByText(`${CODE}.${state}`)).toBeVisible();

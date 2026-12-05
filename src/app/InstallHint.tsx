@@ -10,11 +10,9 @@ export function InstallHint() {
   if (!isIOS() || isInstalled()) return null;
   return (
     <p className="note install-hint">
-      <strong>On iPhone or iPad, install Rilling first.</strong> Tap the Share button, choose{' '}
-      <strong>Add to Home Screen</strong> (leave &ldquo;Open as Web App&rdquo; switched on) and open
-      Rilling from its new icon before adding runs. The installed app keeps its own data: runs added
-      here in the browser stay in the browser, which may clear them after a week or so without a
-      visit.
+      <strong>On iPhone or iPad, install Rilling first:</strong> tap Share, then{' '}
+      <strong>Add to Home Screen</strong>, and open it from its new icon. Runs added here in the
+      browser do not carry over, and the browser may clear them after a week without a visit.
     </p>
   );
 }

@@ -32,7 +32,7 @@ test('after one visit the app and its territory open without a connection', asyn
   expect(await territoryHa(page)).toBe(area);
 
   // Strava sends the browser back to the app's address with things after a "?": that must open too.
-  await page.goto('/?map=blank&anything=1');
+  await page.goto('./?map=blank&anything=1');
   await expect(subline(page)).toHaveText('1 loop from 1 run');
 });
 

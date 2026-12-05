@@ -134,8 +134,12 @@ export function App() {
 
   if (stranded) return <StrandedCode code={stranded} />;
 
+  const welcome = ready && empty && panel === 'none' && !selectedId;
+  // On a phone a sheet (or the welcome card) reaches up over the lower map buttons.
+  const covered = welcome || (panel !== 'none' && !selectedId);
+
   return (
-    <div className={`app${panel !== 'none' && !selectedId ? ' sheet-open' : ''}`}>
+    <div className={`app${covered ? ' sheet-open' : ''}`}>
       <ErrorBoundary fallback={() => <MapUnavailable />}>
         <Suspense fallback={<div className="map map-loading" />}>
           <MapView />
@@ -158,7 +162,7 @@ export function App() {
             <AddPanel />
           ) : panel === 'settings' ? (
             <SettingsPanel />
-          ) : ready && empty ? (
+          ) : welcome ? (
             <Welcome />
           ) : null}
         </div>

@@ -1382,6 +1382,21 @@ details.more[open] > summary {
   margin-bottom: 10px;
 }
 
+/* The welcome card never grows past the space between the headline and the dock: it scrolls. */
+.column-body > .welcome {
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.row + .note {
+  margin-top: 10px;
+}
+
+.inline-form .btn {
+  flex: none;
+  white-space: nowrap;
+}
+
 .welcome .install-hint {
   margin: 14px 0 0;
   font-size: 13.5px;

@@ -274,12 +274,7 @@ export class MapController {
     paint('rl-territory-glow', 'line-opacity', dark ? 0.5 : 0.3);
     paint('rl-territory-line', 'line-color', edge);
     paint('rl-routes', 'line-color', ink);
-    paint('rl-routes', 'line-opacity', [
-      'case',
-      ['==', ['get', 'c'], 1],
-      dark ? 0.34 : 0.5,
-      dark ? 0.16 : 0.24,
-    ]);
+    this.styleRoutes();
     paint('rl-sel-loops-fill', 'fill-color', ink);
     paint('rl-sel-loops-fill', 'fill-opacity', dark ? 0.14 : 0.1);
     paint('rl-sel-loops-line', 'line-color', ink);
@@ -297,6 +292,30 @@ export class MapController {
     show('rl-routes', showRoutes);
   }
 
+  /**
+   * Route lines are for reading a street corner, not a whole city: with a long history they pile
+   * up into a white carpet that hides the territory. So they fade when zoomed out, and the more
+   * routes there are, the fainter each one is drawn. Runs that do not count are fainter still.
+   */
+  private styleRoutes(): void {
+    if (!this.map.getLayer('rl-routes')) return;
+    const dark = this.appearance.theme === 'dark';
+    const count = Math.max(1, this.data.routes.features.length);
+    const density = Math.min(1, Math.max(0.3, Math.sqrt(120 / count)));
+    const counted = (dark ? 0.34 : 0.5) * density;
+    const other = (dark ? 0.16 : 0.24) * density;
+    const tone = (k: number) => ['case', ['==', ['get', 'c'], 1], counted * k, other * k];
+    this.map.setPaintProperty('rl-routes', 'line-opacity', [
+      'interpolate',
+      ['linear'],
+      ['zoom'],
+      10,
+      tone(0.35),
+      14.5,
+      tone(1),
+    ] as never);
+  }
+
   // -------------------------------------------------------------------------------------------
   // Data and camera
   // -------------------------------------------------------------------------------------------
@@ -310,6 +329,7 @@ export class MapController {
       // picks the data up when the style is back.
       const source = this.map.getSource(SOURCES[key]) as maplibregl.GeoJSONSource | undefined;
       if (source) void source.setData(value);
+      if (key === 'routes') this.styleRoutes();
     }
   }
 

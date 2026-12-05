@@ -93,7 +93,8 @@ export function encodePolyline(points: [number, number][]): string {
 
 /** Open the app on a plain background (no map server needed) and wait until stored data is read. */
 export async function openApp(page: Page, query = ''): Promise<void> {
-  await page.goto(`/?map=blank${query}`);
+  // Relative to the base address, so the tests also work for a site served from a sub-folder.
+  await page.goto(`./?map=blank${query}`);
   await expect(page.locator('.statcard-sub')).not.toHaveText('Loading…');
 }
 
