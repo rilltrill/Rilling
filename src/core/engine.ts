@@ -28,25 +28,36 @@ export function ingestActivity(
   if (!cleaned.segments.length || !cleaned.bbox) return null;
 
   const track = cleaned.segments.map((s) => encodePolyline(s, TRACK_PRECISION));
-  const startTime = parsed.startTime ?? cleaned.startTime ?? now;
+  // A recorded start: stated by the source, or the time of the first sample. Failing that, the
+  // date of the file or the moment of import stands in, for ordering only.
+  const recorded = parsed.startApprox
+    ? undefined
+    : (parsed.startTime ?? cleaned.startTime ?? undefined);
+  const startTime = recorded ?? parsed.startTime ?? now;
   const durationS = parsed.durationS ?? cleaned.durationS;
   const distanceM = parsed.distanceM && parsed.distanceM > 0 ? parsed.distanceM : cleaned.distanceM;
   const speed =
     durationS && durationS >= 60 && distanceM > 0 ? distanceM / durationS : cleaned.avgSpeedMps;
-  const sport: Sport = parsed.sport ?? guessSport(speed);
+  const sport: Sport = parsed.sport ?? guessSport(speed, durationS ?? null);
+  // No id from the source: derive one from the content so re-importing the same file is a no-op.
+  // The start is part of it only when it was recorded; a stand-in changes from import to import.
+  const content = hashString(track.join('|'));
   const sourceId =
     parsed.sourceId ??
-    // No id from the source: derive one from the content so re-importing the same file is a no-op.
-    `${Math.round(startTime / 1000).toString(36)}-${hashString(track.join('|'))}`;
+    (recorded === undefined
+      ? `route-${content}-${hashString(`~${track.join('|')}`)}`
+      : `${Math.round(startTime / 1000).toString(36)}-${content}`);
 
   return {
     id: `${source}:${sourceId}`,
     source,
     sourceId,
-    name: parsed.name?.trim() || defaultName(sport, startTime),
+    // "Evening run" would only describe the hour of the import.
+    name: parsed.name?.trim() || (recorded === undefined ? 'Route' : defaultName(sport, startTime)),
     sport,
     sportGuessed: parsed.sport === undefined,
     startTime,
+    ...(recorded === undefined ? { startApprox: true } : {}),
     distanceM,
     durationS: durationS ?? null,
     track,

@@ -54,7 +54,12 @@ import {
 
 /** Integer units per metre (centimetre grid). */
 const SCALE = 100;
-/** Enclosed ground narrower than this is never territory (roughly: wider than a street). */
+/**
+ * Enclosed ground narrower than this is never territory (roughly: wider than a street). In
+ * practice the limit is the gap tolerance plus a metre whenever that is larger, as it is with the
+ * default 25 m: two legs of an out-and-back that far apart must not enclose anything, and a strip
+ * between them cannot be told from a loop round a block of the same width.
+ */
 export const MIN_WIDTH_M = 20;
 /** Route simplification before offsetting. Big speed-up, changes areas by ~0.1 %. */
 const PRE_SIMPLIFY_M = 2.5;
@@ -96,6 +101,99 @@ function offset(paths: Paths64, deltaM: number, endType: EndType): Paths64 {
   const out: Paths64 = [];
   co.execute(deltaM * SCALE, out);
   return out;
+}
+
+/**
+ * How much of the route a line from finish to start would actually close, in the paths' units.
+ *
+ * Usually all of it. But a route that comes back past its own start and carries on has already
+ * closed whatever it went round; the line could then only tie off the stretch after that pass
+ * (a shortcut through the block from the front door to where the watch was started, say). The
+ * same goes for a finish on ground covered early on. So only the stretch between the last pass
+ * of the start and the first pass of the finish counts, and the usual rule (the line may be at
+ * most a quarter of what it closes) is applied to that.
+ */
+function openLength(paths: Paths64, reach: number): number {
+  const start = paths[0]![0]!;
+  const lastPath = paths[paths.length - 1]!;
+  const finish = lastPath[lastPath.length - 1]!;
+  // Positions are distances along the route from its start.
+  let total = 0;
+  let leftStart = false;
+  let lastNearStart = 0;
+  const nearFinish: number[] = [];
+  for (const path of paths) {
+    for (let i = 1; i < path.length; i++) {
+      const a = path[i - 1]!;
+      const b = path[i]!;
+      const length = Math.hypot(b.x - a.x, b.y - a.y);
+      if (length === 0) continue;
+      // The start: ignore the route setting off, count every return.
+      const s = nearestOnSegment(a, b, start);
+      if (s.distance <= reach) {
+        if (leftStart) lastNearStart = total + s.along * length;
+      } else {
+        leftStart = true;
+      }
+      if (!leftStart && Math.hypot(b.x - start.x, b.y - start.y) > reach) leftStart = true;
+      const f = nearestOnSegment(a, b, finish);
+      if (f.distance <= reach) nearFinish.push(total + f.along * length);
+      total += length;
+    }
+  }
+  // The finish: ignore the route arriving, which is the last unbroken run of visits.
+  let firstNearFinish = total;
+  let arriving = true;
+  let previous = total;
+  for (let i = nearFinish.length - 1; i >= 0; i--) {
+    const at = nearFinish[i]!;
+    // Visits further apart along the route than the circle is wide are separate visits.
+    if (arriving && previous - at <= 2 * reach) {
+      previous = at;
+      continue;
+    }
+    arriving = false;
+    firstNearFinish = at;
+  }
+  return Math.max(0, firstNearFinish - lastNearStart);
+}
+
+/** The point of segment a-b nearest to c: how far away it is, and where on the segment (0 to 1). */
+function nearestOnSegment(
+  a: { x: number; y: number },
+  b: { x: number; y: number },
+  c: { x: number; y: number },
+): { distance: number; along: number } {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const along = Math.max(
+    0,
+    Math.min(1, ((c.x - a.x) * dx + (c.y - a.y) * dy) / (dx * dx + dy * dy)),
+  );
+  return { distance: Math.hypot(a.x + along * dx - c.x, a.y + along * dy - c.y), along };
+}
+
+/**
+ * Longitudes come out continuous with the first point of the route, so a loop at the 180° meridian
+ * could be written around +180 or around -180 depending on where the run started, and the
+ * territory would hold the same ground twice, a world apart. One spelling per place: a shape is
+ * moved to within ±180, and one that lies across the line is written around +180.
+ *
+ * `shape` decides the move; `others` (the holes of a polygon) move with it.
+ */
+function settleLongitudes(shape: LngLat[], others: LngLat[][] = []): void {
+  let min = Infinity;
+  let max = -Infinity;
+  for (const [lng] of shape) {
+    if (lng < min) min = lng;
+    if (lng > max) max = lng;
+  }
+  let shift = -360 * Math.round((min + max) / 2 / 360);
+  if (min + shift < -180) shift += 360;
+  if (shift === 0) return;
+  for (const points of [shape, ...others]) {
+    for (const p of points) p[0] = Math.round((p[0] + shift) * 1e7) / 1e7;
+  }
 }
 
 /** Find the enclosed areas of one activity's cleaned track. */
@@ -140,19 +238,20 @@ export function findLoops(
   const endGapM = endGap / SCALE;
   let bridge: [LngLat, LngLat] | null = null;
   if (endGap > 0) {
-    let routeLength = 0;
-    for (const path of paths) {
-      for (let i = 1; i < path.length; i++) {
-        routeLength += Math.hypot(path[i]!.x - path[i - 1]!.x, path[i]!.y - path[i - 1]!.y);
-      }
-    }
-    const allowed = endGapM <= snapM && endGap <= MAX_BRIDGE_FRACTION * routeLength;
+    // "Passing" means close enough that step 1 below is sure to join the two (round joins are
+    // approximated, so the ribbon can be a little thinner than the gap). Erring on the near side
+    // is the safe way round: a pass that is missed can add a sliver, a pass that is imagined
+    // would lose a whole loop.
+    const reachM = Math.max(0, gapM - 2 * ARC_TOLERANCE_M - 0.5);
+    const allowed =
+      endGapM <= snapM && endGap <= MAX_BRIDGE_FRACTION * openLength(paths, reachM * SCALE);
     if (options.forceClose || allowed) {
       paths = paths.concat([[{ ...finish }, { ...start }]]);
       bridge = [
         proj.toLngLat(finish.x / SCALE, finish.y / SCALE),
         proj.toLngLat(start.x / SCALE, start.y / SCALE),
       ];
+      settleLongitudes(bridge);
     }
   }
   const none: LoopGeometry = { polygons: [], areasM2: [], endGapM, bridge: null };
@@ -209,6 +308,7 @@ export function findLoops(
             const ring = hole.poly ? toRing(hole.poly, false) : null;
             if (ring) polygon.push(ring);
           }
+          settleLongitudes(polygon[0]!, polygon.slice(1));
           found.push({ polygon, areaM2: polygonAreaM2(polygon) });
         }
       }

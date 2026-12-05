@@ -42,6 +42,7 @@ export function RunCard({ id }: { id: string }) {
         <div className="runcard-title">
           <h2>{activity.name}</h2>
           <p className="run-meta">
+            {activity.startApprox ? 'No recorded date, added ' : ''}
             {dayText(activity.startTime)}, {new Date(activity.startTime).getFullYear()} ·{' '}
             {distanceText(activity.distanceM, settings.units)}
             {time ? ` · ${time}` : ''}

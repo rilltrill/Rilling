@@ -250,6 +250,54 @@ describe('findLoops: geography', () => {
   });
 });
 
+describe('findLoops: across the 180° meridian', () => {
+  // A 400 x 300 m block lying across the line, run once starting west of it and once starting
+  // east of it. Both must describe the same ground in the same numbers, or the territory would
+  // count it twice, a whole world apart.
+  const block = densify(rect(400, 300, -200, -150), 5);
+  const origin: LngLat = [180, -16.8];
+  const wrap = (p: LngLat): LngLat => [p[0] > 180 ? p[0] - 360 : p[0], p[1]];
+  const fromWest = place(block, origin).map(wrap);
+  const fromEast = place(
+    densify(
+      [
+        [200, -150],
+        [200, 150],
+        [-200, 150],
+        [-200, -150],
+        [200, -150],
+      ],
+      5,
+    ),
+    origin,
+  ).map(wrap);
+
+  it('describes the same loop the same way wherever the run started', () => {
+    expect(fromWest[0]![0]).toBeGreaterThan(179);
+    expect(fromEast[0]![0]).toBeLessThan(-179);
+    const a = findLoops([fromWest], P);
+    const b = findLoops([fromEast], P);
+    expect(a.polygons.length).toBe(1);
+    expect(b.polygons.length).toBe(1);
+    const lngs = (r: typeof a) => r.polygons[0]![0]!.map((p) => p[0]);
+    for (const r of [a, b]) {
+      expect(Math.min(...lngs(r))).toBeGreaterThan(179.99);
+      expect(Math.max(...lngs(r))).toBeLessThan(180.01);
+    }
+    expect(a.areasM2[0]! / 120000).toBeCloseTo(1, 2);
+    expect(b.areasM2[0]! / a.areasM2[0]!).toBeCloseTo(1, 3);
+  });
+
+  it('leaves loops on one side of the line where they are', () => {
+    const east = findLoops([place(densify(rect(400, 300)), [-179.9, -16.8])], P);
+    expect(east.polygons[0]![0]![0]![0]).toBeLessThan(-179);
+    const west = findLoops([place(densify(rect(400, 300)), [179.9, -16.8])], P);
+    expect(west.polygons[0]![0]![0]![0]).toBeGreaterThan(179);
+    const denver = findLoops([place(densify(rect(400, 300)), [-104.99, 39.74])], P);
+    expect(denver.polygons[0]![0]![0]![0]).toBeCloseTo(-104.99, 1);
+  });
+});
+
 describe('findLoops: output is valid GeoJSON geometry', () => {
   const { res } = total([
     densify([
@@ -335,6 +383,61 @@ describe('findLoops: start/finish forgiveness', () => {
       ]),
     ];
     expect(total(horseshoe, { ...P, finishSnapM: 200 }).area).toBe(0);
+  });
+  it('does not cut a corner when the route already came back past its start', () => {
+    // The watch is started 100 m up the street. Out and back along that street, on past the
+    // starting point to the corner, and 100 m round it to the front door. Nothing was circled;
+    // joining finish to start would claim a triangle through the buildings.
+    const run = [
+      densify([
+        [0, 100],
+        [0, 1600],
+        [6, 1600],
+        [6, 0],
+        [100, 0],
+      ]),
+    ];
+    const snapped = total(run, { ...P, finishSnapM: 200 });
+    expect(snapped.res.endGapM).toBeGreaterThan(130);
+    expect(snapped.area).toBe(0);
+    expect(snapped.res.bridge).toBeNull();
+    // The same goes for a run that ends back on ground it covered at the very beginning.
+    const reversed = [run[0]!.slice().reverse()];
+    expect(total(reversed, { ...P, finishSnapM: 200 }).area).toBe(0);
+  });
+  it('still closes a loop after a warm-up that doubles back past the start', () => {
+    // 60 m the wrong way, back past the start, then a 600 x 500 m loop that stops 150 m short.
+    const run = [
+      densify([
+        [0, 0],
+        [-60, 0],
+        [0, 3],
+        [600, 3],
+        [600, 500],
+        [0, 500],
+        [0, 150],
+      ]),
+    ];
+    const { area, res } = total(run, { ...P, finishSnapM: 200 });
+    expect(area / 300000).toBeCloseTo(1, 1);
+    expect(res.bridge).not.toBeNull();
+  });
+  it('closes a lollipop that stops on its own stem only as far as the route did', () => {
+    // Up a 400 m stem, round a 300 m block, back down the stem, stopping 120 m short of the start.
+    const run = [
+      densify([
+        [0, 0],
+        [0, 400],
+        [-150, 400],
+        [-150, 700],
+        [150, 700],
+        [150, 400],
+        [5, 400],
+        [5, 120],
+      ]),
+    ];
+    const { area } = total(run, { ...P, finishSnapM: 200 });
+    expect(area / 90000).toBeCloseTo(1, 1);
   });
   it('closes any gap when the runner insists', () => {
     const open = [

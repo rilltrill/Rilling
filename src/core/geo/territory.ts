@@ -251,9 +251,12 @@ export class TerritoryBuilder {
     bx: number,
     by: number,
   ): void {
+    // Already all territory, here or further up. Looking up matters: filling the last of four
+    // blocks folds them into their parent (and possibly further), and the loops below, which are
+    // still walking the siblings, would otherwise store the same ground again beneath it.
+    if (this.insideFull(level, bx, by)) return;
     const key = keyOf(level, bx, by);
     const node = this.nodes.get(key);
-    if (node && node.paths === null) return; // already all territory
     const size = TILE << level;
     const left = bx * size - cx;
     const bottom = by * size - cy;
@@ -286,6 +289,17 @@ export class TerritoryBuilder {
     } else {
       this.store({ level: 0, bx, by, paths: merged, areaM2: area });
     }
+  }
+
+  /** True when this block, or a larger block that contains it, is stored as all territory. */
+  private insideFull(level: number, bx: number, by: number): boolean {
+    for (let l = level; l <= TOP; l++) {
+      const node = this.nodes.get(keyOf(l, bx, by));
+      if (node && node.paths === null) return true;
+      bx = Math.floor(bx / 2);
+      by = Math.floor(by / 2);
+    }
+    return false;
   }
 
   /** Mark a whole block as territory, then fold four full siblings into their parent. */

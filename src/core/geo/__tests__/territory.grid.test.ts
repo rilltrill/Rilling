@@ -90,6 +90,67 @@ function plainUnion(inputs: readonly TerritoryInput[]): MultiPolygon {
 }
 
 describe('territory grid', () => {
+  // Regression: when one tile completes a block of four, the block is folded into its parent. The
+  // rest of the loop used to be stored again underneath the full parent and counted twice.
+  describe('counts ground once when a block of tiles fills up', () => {
+    const box = (w: number, s: number, e: number, n: number): MultiPolygon => [
+      [
+        [
+          [w, s],
+          [e, s],
+          [e, n],
+          [w, n],
+          [w, s],
+        ],
+      ],
+    ];
+    // Two overlapping loops of about 2.2 x 3.3 km: together they cover whole tiles (0.01 degrees).
+    const one = input('one', 1, box(0.005, 9.995, 0.025, 10.025));
+    const two = input('two', 2, box(-0.005, 9.995, 0.015, 10.025));
+    const inside = input('inside', 3, box(0.011, 10.001, 0.014, 10.004));
+    const truth = multiPolygonAreaM2(box(-0.005, 9.995, 0.025, 10.025));
+
+    for (const gapM of [0, 25]) {
+      it(`with seams ${gapM ? 'sealed' : 'left alone'}`, () => {
+        const builder = new TerritoryBuilder(gapM);
+        const first = builder.add(one);
+        const second = builder.add(two);
+        const t = builder.snapshot();
+        expect(multiPolygonAreaM2(t.polygons) / truth).toBeCloseTo(1, 5);
+        expect(t.areaM2 / truth).toBeCloseTo(1, 5);
+        expect((first.gainedM2 + second.gainedM2) / truth).toBeCloseTo(1, 5);
+        expect(second.gainedM2 / (truth - first.loopAreaM2)).toBeCloseTo(1, 4);
+
+        // The number must not change when the app is reopened and carries on from storage.
+        const stored = JSON.parse(JSON.stringify(t)) as typeof t;
+        const resumed = TerritoryBuilder.resume(stored, two, gapM);
+        expect(resumed.add(inside).gainedM2).toBe(0);
+        expect(resumed.snapshot().areaM2 / truth).toBeCloseTo(1, 5);
+        expect(builder.add(inside).gainedM2).toBe(0);
+        expect(builder.snapshot().areaM2 / truth).toBeCloseTo(1, 5);
+      });
+    }
+
+    it('in a long history around one home', () => {
+      const r = rng(11);
+      const builder = new TerritoryBuilder(25);
+      for (let i = 0; i < 120; i++) {
+        const w = 0.006 + r() * 0.03;
+        const h = 0.006 + r() * 0.03;
+        const x = -0.03 + r() * 0.04;
+        const y = 51.47 + r() * 0.04;
+        builder.add(input(`r${i}`, i, box(x, y, x + w, y + h)));
+        if (i % 10 === 9) {
+          const t = builder.snapshot();
+          expect(t.areaM2 / multiPolygonAreaM2(t.polygons)).toBeCloseTo(1, 5);
+        }
+      }
+      const t = builder.snapshot();
+      const gained = t.contributions.reduce((sum, c) => sum + c.gainedM2, 0);
+      expect(gained / t.areaM2).toBeCloseTo(1, 4);
+    });
+  });
+
   it('matches a plain union for loops spread over many tiles', () => {
     for (const origin of [NYC, SYDNEY, TROMSO, QUITO, [0.0003, 0.0002] as LngLat]) {
       const r = rng(origin[0] > 0 ? 11 : 12);

@@ -169,6 +169,114 @@ describe('cleanTrack', () => {
     expect(haversineM(out.segments[0]![0]!, [seg.lng[1]!, seg.lat[1]!])).toBeLessThan(5);
   });
 
+  describe('GPS glitches lasting several seconds', () => {
+    /** Largest enclosed area of the cleaned track, by the shoelace formula on its one segment. */
+    const span = (out: ReturnType<typeof cleanTrack>) => {
+      const pts = out.segments.flat();
+      let minX = Infinity;
+      let maxX = -Infinity;
+      let minY = Infinity;
+      let maxY = -Infinity;
+      for (const [x, y] of pts) {
+        minX = Math.min(minX, x);
+        maxX = Math.max(maxX, x);
+        minY = Math.min(minY, y);
+        maxY = Math.max(maxY, y);
+      }
+      return {
+        widthM: haversineM([minX, minY], [maxX, minY]),
+        heightM: haversineM([minX, minY], [minX, maxY]),
+      };
+    };
+
+    it('drops a fix that sits far away for a while and then comes back', () => {
+      for (const seconds of [2, 5, 8, 12, 30]) {
+        const pts = densify(rect(400, 300), 3);
+        for (let i = 0; i < seconds; i++) pts[60 + i] = [pts[60 + i]![0] + 5 * i, -300 + 3 * i];
+        const out = cleanTrack([raw(pts)], 'full', 'run');
+        expect(out.segments.length, `${seconds} s`).toBe(1);
+        // The stray is gone: nothing reaches 300 m south of the loop any more.
+        expect(span(out).heightM, `${seconds} s`).toBeLessThan(310);
+        expect(out.distanceM, `${seconds} s`).toBeGreaterThan(1300);
+        expect(out.distanceM, `${seconds} s`).toBeLessThan(1420);
+      }
+    });
+
+    it('drops a bad start that lasts several seconds', () => {
+      for (const seconds of [5, 9, 12, 20]) {
+        const pts = densify(rect(400, 300), 3);
+        for (let i = 0; i < seconds; i++) pts[i] = [pts[i]![0] - 400 + 2 * i, pts[i]![1] - 400 + i];
+        const out = cleanTrack([raw(pts)], 'full', 'run');
+        expect(out.segments.length, `${seconds} s`).toBe(1);
+        expect(span(out).widthM, `${seconds} s`).toBeLessThan(410);
+        // The route now starts where the runner really was.
+        const first = out.segments[0]![0]!;
+        const truth = place([pts[seconds]!], NYC)[0]!;
+        expect(haversineM(first, truth), `${seconds} s`).toBeLessThan(5);
+      }
+    });
+
+    it('drops a bad ending that lasts several seconds', () => {
+      const pts = densify(rect(400, 300), 3);
+      const n = pts.length;
+      for (let i = 1; i <= 10; i++) pts[n - i] = [900 + i, 900];
+      const out = cleanTrack([raw(pts)], 'full', 'run');
+      expect(out.segments.length).toBe(1);
+      expect(span(out).widthM).toBeLessThan(410);
+    });
+
+    it('keeps the route in one piece when the position is corrected with a jump', () => {
+      // Under a bridge the watch keeps drawing straight on for 45 s while the runner turns the
+      // corner; then it snaps 190 m back to the truth in a single second.
+      const pts = densify(rect(800, 600), 3);
+      const corner = pts.findIndex(([x, y]) => x === 800 && y === 0);
+      for (let i = 1; i <= 45; i++) pts[corner + i] = [800 + 3 * i, 0];
+      const out = cleanTrack([raw(pts)], 'full', 'run');
+      expect(out.segments.length).toBe(1);
+    });
+
+    it('still splits when the device moves kilometres in a second and stays there', () => {
+      const a = densify(
+        [
+          [0, 0],
+          [300, 0],
+        ],
+        3,
+      );
+      const b = densify(
+        [
+          [900, 0],
+          [1500, 0],
+        ],
+        3,
+      );
+      // 600 m in one second, and both parts are long: neither is a stray, and it is too far to
+      // call a correction.
+      expect(cleanTrack([raw(a.concat(b))], 'full', 'run').segments.length).toBe(2);
+    });
+  });
+
+  it('splits at a pause that was covered faster than anyone runs for minutes on end', () => {
+    const leg = (x0: number, t0: number) =>
+      raw(
+        densify(
+          [
+            [x0, 0],
+            [x0 + 300, 0],
+          ],
+          3,
+        ),
+        NYC,
+        t0,
+      );
+    // 3 km further on after five minutes: 10 m/s as the crow flies. A sprinter manages that for
+    // ten seconds, nobody for five minutes.
+    const a = leg(0, 1_700_000_000);
+    expect(cleanTrack([a, leg(3300, 1_700_000_400)], 'full', 'run').segments.length).toBe(2);
+    // The same distance after twenty minutes could have been run (a tunnel, a dead battery).
+    expect(cleanTrack([a, leg(3300, 1_700_001_300)], 'full', 'run').segments.length).toBe(1);
+  });
+
   it('copes with timestamps that go backwards or repeat', () => {
     const seg = raw(densify(rect(300, 200), 3));
     seg.time![40] = seg.time![10]!;
@@ -187,21 +295,73 @@ describe('cleanTrack', () => {
     expect(out.avgSpeedMps).toBeNull();
   });
 
-  it('only splits untimed tracks on hops no route would contain', () => {
-    const ll = place(
+  it('keeps a simplified preview line whole, however long its straight stretches', () => {
+    // A square with 2.6 km sides and no point along them: what a long straight road looks like
+    // in the simplified line Strava provides.
+    const ll = place(rect(2600, 2600), NYC);
+    const seg: RawSegment = { lat: ll.map((p) => p[1]), lng: ll.map((p) => p[0]) };
+    const out = cleanTrack([seg], 'summary', 'run');
+    expect(out.segments.length).toBe(1);
+    expect(out.segments[0]!.length).toBe(5);
+    expect(out.distanceM).toBeGreaterThan(10_300);
+
+    // Only a hop that no road could explain still breaks the line.
+    const far = place(
       [
         [0, 0],
         [900, 0],
         [900, 900],
-        [9000, 900],
-        [9100, 900],
+        [60_000, 900],
+        [60_100, 900],
       ],
       NYC,
     );
-    const seg: RawSegment = { lat: ll.map((p) => p[1]), lng: ll.map((p) => p[0]) };
-    const out = cleanTrack([seg], 'summary');
-    expect(out.segments.length).toBe(2);
-    expect(out.segments[0]!.length).toBe(3);
+    const broken = cleanTrack(
+      [{ lat: far.map((p) => p[1]), lng: far.map((p) => p[0]) }],
+      'summary',
+      'run',
+    );
+    expect(broken.segments.length).toBe(2);
+    expect(broken.segments[0]!.length).toBe(3);
+  });
+
+  it('keeps an untimed file whole within a segment but not across a far-apart pair of segments', () => {
+    const line = (pts: XY[]): RawSegment => {
+      const ll = place(pts, NYC);
+      return { lat: ll.map((p) => p[1]), lng: ll.map((p) => p[0]) };
+    };
+    // A drawn route with a 3 km straight side.
+    expect(cleanTrack([line(rect(3000, 800))], 'full').segments.length).toBe(1);
+    // Two separate segments five kilometres apart are two routes.
+    const two = cleanTrack(
+      [
+        line([
+          [0, 0],
+          [500, 0],
+        ]),
+        line([
+          [5500, 0],
+          [6000, 0],
+        ]),
+      ],
+      'full',
+    );
+    expect(two.segments.length).toBe(2);
+    // ...while a short break between segments is just a pause.
+    const near = cleanTrack(
+      [
+        line([
+          [0, 0],
+          [500, 0],
+        ]),
+        line([
+          [700, 0],
+          [1200, 0],
+        ]),
+      ],
+      'full',
+    );
+    expect(near.segments.length).toBe(1);
   });
 
   it('leaves summary tracks unsimplified apart from exact repeats', () => {
@@ -246,5 +406,23 @@ describe('guessSport', () => {
     expect(guessSport(3)).toBe('run');
     expect(guessSport(8)).toBe('ride');
     expect(guessSport(null)).toBe('run');
+  });
+
+  it('takes a slow jog for a run and a stroll for a walk', () => {
+    expect(guessSport(1000 / (9 * 60))).toBe('run'); // 9:00 per km
+    expect(guessSport(1000 / (9.5 * 60))).toBe('run');
+    expect(guessSport(1.5)).toBe('walk'); // 5.4 km/h
+  });
+
+  it('takes a pace nobody runs for long for a ride, but only when it lasted', () => {
+    const kmh = (v: number) => v / 3.6;
+    expect(guessSport(kmh(20), 45 * 60)).toBe('ride');
+    expect(guessSport(kmh(22), 2 * 3600)).toBe('ride');
+    // A fast 5 km, or a sprint session, is still running.
+    expect(guessSport(kmh(20), 15 * 60)).toBe('run');
+    expect(guessSport(kmh(20))).toBe('run');
+    // A marathon in 2:40 is running, however long it lasts.
+    expect(guessSport(kmh(15.8), 2.67 * 3600)).toBe('run');
+    expect(guessSport(kmh(25), 60)).toBe('ride');
   });
 });

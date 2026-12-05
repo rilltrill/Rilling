@@ -1,7 +1,7 @@
 import { MAX_BRIDGE_FRACTION, loopCacheKey } from '../core/keys';
 import type { Activity, ActivityContribution, ActivityLoops } from '../core/types';
 import type { Settings } from '../data/settings';
-import { SPORT_PLURAL, areaText, shortLengthText } from './format';
+import { SPORT_LABEL, SPORT_PLURAL, areaText, shortLengthText } from './format';
 
 /** What a run did for the territory, in words. The point of this app is never to leave that a mystery. */
 export interface Verdict {
@@ -78,6 +78,12 @@ export function explainRun(
   }
 
   const n = loops.polygons.length;
+  // A ride mistaken for a run claims ground it should not; say so where it would matter.
+  const guessed = activity.sportGuessed
+    ? ` The file does not say what kind of activity this was: "${SPORT_LABEL[activity.sport]}" is a guess${
+        activity.durationS ? ' from the pace' : ''
+      }, which you can correct below.`
+    : '';
   const closed = loops.bridge
     ? ` The ${shortLengthText(loops.endGapM, u)} between finish and start was joined with a straight line (dashed on the map).`
     : '';
@@ -93,7 +99,7 @@ export function explainRun(
     return {
       state: 'held',
       short: 'Nothing new',
-      detail: `${n === 1 ? 'One loop' : `${n} loops`} around ${areaText(loops.areaM2, u)}, all of it ground you already held.${closed}${preview}`,
+      detail: `${n === 1 ? 'One loop' : `${n} loops`} around ${areaText(loops.areaM2, u)}, all of it ground you already held.${closed}${preview}${guessed}`,
       canForceClose: false,
     };
   }
@@ -112,7 +118,7 @@ export function explainRun(
   return {
     state: 'claimed',
     short: `+${areaText(gained, u)}`,
-    detail: `${what}${closed}${preview}`,
+    detail: `${what}${closed}${preview}${guessed}`,
     canForceClose: false,
   };
 }

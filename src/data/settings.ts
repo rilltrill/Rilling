@@ -1,5 +1,12 @@
 import { DEFAULT_LOOP_PARAMS, type LoopParams, type Sport } from '../core/types';
 
+/**
+ * The widest "near miss" on offer. The same distance is the narrowest loop that still counts
+ * (see MIN_WIDTH_M in core/geo/loops.ts), and city blocks 40 to 60 m wide are common, so the
+ * setting stops short of them.
+ */
+export const MAX_GAP_M = 40;
+
 export type Units = 'metric' | 'imperial';
 export type MapTheme = 'dark' | 'light';
 export type ViewMode = 'territory' | 'heat';
@@ -70,7 +77,7 @@ export function sanitizeSettings(raw: unknown): Settings {
         : d.color,
     countedSports: sports.length ? sports : d.countedSports,
     loopParams: {
-      gapM: num(lp.gapM, d.loopParams.gapM, 5, 100),
+      gapM: num(lp.gapM, d.loopParams.gapM, 5, MAX_GAP_M),
       finishSnapM: num(lp.finishSnapM, d.loopParams.finishSnapM, 0, 300),
       minAreaM2: num(lp.minAreaM2, d.loopParams.minAreaM2, 0, 100000),
     },

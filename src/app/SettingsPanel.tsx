@@ -9,7 +9,7 @@ import {
   updateSettings,
   type StorageUse,
 } from '../data/actions';
-import { TERRITORY_COLORS } from '../data/settings';
+import { MAX_GAP_M, TERRITORY_COLORS } from '../data/settings';
 import { useApp } from '../data/store';
 import { SPORT_PLURAL, areaText, shortLengthText } from './format';
 import { IconCheck, IconDownload, IconTrash, IconUpload } from './icons';
@@ -215,9 +215,9 @@ export function SettingsPanel() {
         />
         <Slider
           label="Near misses"
-          hint="Two parts of a route passing this close count as touching: the other pavement, a corner cut, GPS wobble. Neighbouring loops this close are joined into one patch, street included."
+          hint="Two parts of a route passing this close count as touching: the other pavement, a corner cut, GPS wobble. Neighbouring loops this close are joined into one patch, street included. The price: a loop narrower than this claims nothing, so keep it below the width of your narrowest block."
           min={5}
-          max={60}
+          max={MAX_GAP_M}
           step={1}
           value={rules.gapM}
           format={(v) => shortLengthText(v, settings.units)}

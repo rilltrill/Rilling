@@ -8,7 +8,7 @@ import { decodePolyline } from './geo/polyline';
  */
 
 /** Bump when the loop algorithm changes in a way that should invalidate cached results. */
-export const ENGINE_VERSION = 1;
+export const ENGINE_VERSION = 2;
 
 export const TRACK_PRECISION = 6;
 
@@ -59,6 +59,9 @@ export function loopCacheKey(
  * example an Apple Watch run that Strava also imported).
  */
 export function isSameRun(a: ActivityLite, b: ActivityLite): boolean {
+  // Without a recorded start there is nothing to compare: files imported together would all
+  // "start" at the same moment. Those are recognised by their content instead (see the id).
+  if (a.startApprox || b.startApprox) return false;
   if (Math.abs(a.startTime - b.startTime) > 120_000) return false;
   const longer = Math.max(a.distanceM, b.distanceM);
   if (longer > 0 && Math.abs(a.distanceM - b.distanceM) / longer > 0.2) return false;
@@ -74,6 +77,7 @@ export function toLite(a: Activity): ActivityLite {
   return {
     id: a.id,
     startTime: a.startTime,
+    ...(a.startApprox ? { startApprox: true } : {}),
     distanceM: a.distanceM,
     bbox: a.bbox,
     trackDetail: a.trackDetail,

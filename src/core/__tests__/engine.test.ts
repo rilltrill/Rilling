@@ -208,6 +208,57 @@ describe('duplicates', () => {
   });
 });
 
+describe('routes without a recorded start time', () => {
+  /** A route file with no times at all: a planner export, a race course, a drawn route. */
+  function timeless(w: number, h: number, x0 = 0): ParsedActivity {
+    const { lat, lng } = raw(densify(rect(w, h, x0), 3));
+    return { segments: [{ lat, lng }] };
+  }
+
+  it('keeps different routes imported in the same moment apart', () => {
+    const a = ingestActivity(timeless(400, 300), 'file', NOW)!;
+    const b = ingestActivity(timeless(420, 310, 30), 'file', NOW + 5)!;
+    expect(a.startApprox).toBe(true);
+    expect(a.startTime).toBe(NOW);
+    expect(a.id).not.toBe(b.id);
+    expect(isSameRun(toLite(a), toLite(b))).toBe(false);
+    expect(mergeDecision(toLite(b), [toLite(a)])).toEqual({ action: 'add' });
+  });
+
+  it('recognises the same route when it is imported again on another day', () => {
+    const first = ingestActivity(timeless(400, 300), 'file', NOW)!;
+    const again = ingestActivity(timeless(400, 300), 'file', NOW + 3 * 86_400_000)!;
+    expect(again.id).toBe(first.id);
+    expect(mergeDecision(toLite(again), [toLite(first)])).toEqual({
+      action: 'skip',
+      existingId: first.id,
+    });
+  });
+
+  it('treats a start time that is only the date of the file the same way', () => {
+    const fileDate = { startTime: 1_700_000_000_000, startApprox: true };
+    const a = ingestActivity({ ...timeless(400, 300), ...fileDate }, 'file', NOW)!;
+    const b = ingestActivity({ ...timeless(420, 310, 30), ...fileDate }, 'file', NOW)!;
+    expect(a.startTime).toBe(1_700_000_000_000);
+    expect(a.startApprox).toBe(true);
+    expect(mergeDecision(toLite(b), [toLite(a)])).toEqual({ action: 'add' });
+    // The id does not depend on the date, which changes each time such a file is exported.
+    const later = ingestActivity(
+      { ...timeless(400, 300), startTime: 1_700_000_600_000, startApprox: true },
+      'file',
+      NOW,
+    )!;
+    expect(later.id).toBe(a.id);
+  });
+
+  it('does not flag recorded runs, nor runs whose source states the start', () => {
+    expect(ingestActivity(parsed(), 'file', NOW)!.startApprox).toBeUndefined();
+    const stated = ingestActivity({ ...timeless(400, 300), startTime: 5_000 }, 'strava', NOW)!;
+    expect(stated.startApprox).toBeUndefined();
+    expect('startApprox' in toLite(stated)).toBe(false);
+  });
+});
+
 describe('hashString', () => {
   it('is stable and spreads', () => {
     expect(hashString('abc')).toBe(hashString('abc'));

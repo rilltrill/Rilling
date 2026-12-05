@@ -751,6 +751,7 @@ function sanitizeActivity(raw: unknown): Activity | null {
   if (r.excluded === true) activity.excluded = true;
   if (r.forceClose === true) activity.forceClose = true;
   if (r.sportEdited === true) activity.sportEdited = true;
+  if (r.startApprox === true) activity.startApprox = true;
   return activity;
 }
 

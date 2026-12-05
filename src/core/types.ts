@@ -40,6 +40,11 @@ export interface ParsedActivity {
   sport?: Sport;
   /** Epoch milliseconds (UTC). Undefined when unknown; the engine falls back to the first sample time. */
   startTime?: number;
+  /**
+   * True when `startTime` is not when the activity began but, say, the date of the file (a route
+   * with no recorded times). It is then used for ordering only, never to recognise duplicates.
+   */
+  startApprox?: boolean;
   segments: RawSegment[];
   /** Source-reported distance in metres, if any (otherwise computed from the track). */
   distanceM?: number;
@@ -67,6 +72,12 @@ export interface Activity {
   sportEdited?: boolean;
   /** Epoch milliseconds (UTC). */
   startTime: number;
+  /**
+   * True when nobody recorded when this began (a drawn route, a file without times): `startTime`
+   * is then the date of the file or the moment of import. Such a run takes its place in the
+   * history by that date but is never matched against other runs by time.
+   */
+  startApprox?: boolean;
   distanceM: number;
   durationS: number | null;
   track: string[];
@@ -91,7 +102,7 @@ export interface Activity {
 /** The few fields needed to recognise duplicates without shipping whole tracks around. */
 export type ActivityLite = Pick<
   Activity,
-  'id' | 'startTime' | 'distanceM' | 'bbox' | 'trackDetail' | 'importedAt'
+  'id' | 'startTime' | 'startApprox' | 'distanceM' | 'bbox' | 'trackDetail' | 'importedAt'
 >;
 
 /** Tunable rules for what counts as a loop. See `src/core/geo/loops.ts` for the algorithm. */
