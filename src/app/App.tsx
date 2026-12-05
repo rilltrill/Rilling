@@ -139,7 +139,7 @@ export function App() {
   const covered = welcome || (panel !== 'none' && !selectedId);
 
   return (
-    <div className={`app${covered ? ' sheet-open' : ''}`}>
+    <main className={`app${covered ? ' sheet-open' : ''}`}>
       <ErrorBoundary fallback={() => <MapUnavailable />}>
         <Suspense fallback={<div className="map map-loading" />}>
           <MapView />
@@ -176,6 +176,6 @@ export function App() {
           <div>Drop to import</div>
         </div>
       )}
-    </div>
+    </main>
   );
 }

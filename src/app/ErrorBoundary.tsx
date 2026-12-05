@@ -29,7 +29,7 @@ export class ErrorBoundary extends Component<Props, { error: Error | null }> {
 /** Full-screen last resort, for a crash outside the map. */
 export function Crashed({ error }: { error: Error }) {
   return (
-    <div className="stranded">
+    <main className="stranded">
       <div className="stranded-card glass">
         <h1>Something went wrong</h1>
         <p>
@@ -43,6 +43,6 @@ export function Crashed({ error }: { error: Error }) {
         </div>
         <p className="fineprint">{error.message}</p>
       </div>
-    </div>
+    </main>
   );
 }

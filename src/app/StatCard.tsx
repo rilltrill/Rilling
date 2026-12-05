@@ -19,19 +19,17 @@ export function StatCard() {
   else sub = `${plural(territory.loopCount, 'loop')} from ${plural(withLoops, 'run')}`;
 
   return (
-    <button
-      className="statcard glass"
-      onClick={() => openPanel('stats')}
-      aria-label={`Your territory: ${area.value} ${area.unit}. ${sub}. Open statistics.`}
-    >
+    <button className="statcard glass" onClick={() => openPanel('stats')}>
       <LogoMark size={40} />
+      {/* The button is named by what is written on it, so that voice control and screen readers
+          agree with the eye; only the hint about what it does is added for screen readers. */}
       <span className="statcard-text">
-        <span className="eyebrow">Your territory</span>
+        <span className="eyebrow">Your territory</span>{' '}
         <span className="statcard-value">
-          {area.value}
-          <span className="statcard-unit">{area.unit}</span>
-        </span>
+          {area.value} <span className="statcard-unit">{area.unit}</span>
+        </span>{' '}
         <span className="statcard-sub">{sub}</span>
+        <span className="sr-only">. Open statistics.</span>
       </span>
     </button>
   );

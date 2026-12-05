@@ -60,6 +60,9 @@ Apple's own export:
 
 Only workout routes are read. The rest of the health archive is ignored.
 
+If your watch workouts already go to Strava, the Strava export above contains them too, and you
+can skip this.
+
 ### Connecting Strava
 
 Rilling can also fetch runs straight from Strava and pick up new ones each time you open it. Two

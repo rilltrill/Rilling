@@ -283,7 +283,7 @@ export function StravaSection() {
 export function StrandedCode({ code }: { code: string }) {
   const [copied, setCopied] = useState(false);
   return (
-    <div className="stranded">
+    <main className="stranded">
       <div className="stranded-card glass">
         <h1>One more step</h1>
         <p>
@@ -314,6 +314,6 @@ export function StrandedCode({ code }: { code: string }) {
         </div>
         <p className="fineprint">The code works once and expires within minutes.</p>
       </div>
-    </div>
+    </main>
   );
 }
