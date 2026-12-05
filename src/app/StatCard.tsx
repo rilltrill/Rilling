@@ -1,0 +1,38 @@
+import { openPanel } from '../data/actions';
+import { useApp } from '../data/store';
+import { formatArea, plural } from './format';
+import { LogoMark } from './icons';
+
+/** The headline: how much ground is yours. Always visible; opens the statistics. */
+export function StatCard() {
+  const territory = useApp((s) => s.territory);
+  const units = useApp((s) => s.settings.units);
+  const runs = useApp((s) => s.activities.length);
+  const ready = useApp((s) => s.ready);
+  const area = formatArea(territory.areaM2, units);
+  const withLoops = territory.contributions.length;
+
+  let sub: string;
+  if (!ready) sub = 'Loading…';
+  else if (runs === 0) sub = 'Add runs to claim your first ground';
+  else if (withLoops === 0) sub = `No loops yet in ${plural(runs, 'run')}`;
+  else sub = `${plural(territory.loopCount, 'loop')} from ${plural(withLoops, 'run')}`;
+
+  return (
+    <button
+      className="statcard glass"
+      onClick={() => openPanel('stats')}
+      aria-label={`Your territory: ${area.value} ${area.unit}. ${sub}. Open statistics.`}
+    >
+      <LogoMark size={40} />
+      <span className="statcard-text">
+        <span className="eyebrow">Your territory</span>
+        <span className="statcard-value">
+          {area.value}
+          <span className="statcard-unit">{area.unit}</span>
+        </span>
+        <span className="statcard-sub">{sub}</span>
+      </span>
+    </button>
+  );
+}

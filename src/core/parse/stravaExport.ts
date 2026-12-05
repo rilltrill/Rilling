@@ -1,0 +1,783 @@
+import type { ParsedActivity } from '../types';
+import { decodeText, gunzip, parseActivityBytes, sniffFormat, tooLargeReason } from './sniff';
+import { sportFromLabel } from './sport';
+import type { ImportSink, ZipArchive, ZipEntry } from './types';
+import { detachString, parseXmlNumber } from './xml';
+import { ZipError } from './zip';
+
+/*
+ * A Strava account export ("Download your account", export_<athlete id>.zip) in one paragraph.
+ *
+ * At the top of the archive sits activities.csv, a table with one line per activity: its id, date,
+ * name, type and about a hundred further columns. One of them, "Filename", says which file in the
+ * activities/ folder holds the recording (usually activities/<number>.fit.gz: the file exactly as
+ * the watch or phone uploaded it, gzipped). The file gives the route. The table gives what the
+ * file does not know: the Strava id (which lets a later sync through the Strava API recognise the
+ * activity), the title the runner typed and the type they picked. The archive also holds media/
+ * (photos and videos, easily a gigabyte) and routes/ (routes PLANNED in Strava's route builder,
+ * which nobody ran). Only activities.csv and members of activities/ are ever opened here.
+ */
+
+const CSV_NAME = 'activities.csv';
+const ACTIVITIES_FOLDER = 'activities';
+const ACTIVITY_URL = 'https://www.strava.com/activities/';
+
+const PROGRESS_LABEL = 'Reading Strava export';
+const PROGRESS_EVERY_ROWS = 50;
+
+/** Recordings are read into memory whole, so there has to be a limit (as for any ZIP member). */
+const MAX_MEMBER_BYTES = 256 * 1024 * 1024;
+/**
+ * The table is read into memory whole as well. A real one is about half a kilobyte per activity,
+ * so this is room for a lifetime of them; anything larger is not a table of activities.
+ */
+const MAX_CSV_BYTES = 128 * 1024 * 1024;
+
+/** Longer names are cut: they are shown in lists, and a damaged table can produce megabytes. */
+const MAX_NAME_LENGTH = 200;
+const MAX_SHOWN_PATH_LENGTH = 120;
+const MAX_FAILURE_DETAIL = 200;
+
+/**
+ * An activity id: digits only, and never turned into a number. Strava's ids are about to outgrow
+ * the 2^53 that JavaScript numbers hold exactly, and an id that is off by one is another
+ * activity. The length limit only keeps nonsense out.
+ */
+const ACTIVITY_ID = /^\d{1,32}$/;
+
+/** What a cell of the Filename column looks like: activities/<name>.gpx, .tcx or .fit, maybe .gz. */
+const ACTIVITY_FILE = /^(?:\.?\/)?activities\/.+\.(?:gpx|tcx|fit)(?:\.gz)?$/i;
+/** Cells longer than this are free text, whatever they end in. */
+const MAX_FILE_CELL_LENGTH = 300;
+
+function isCancelled(sink: ImportSink): boolean {
+  return sink.cancelled?.() === true;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Finding the export inside the archive
+// ---------------------------------------------------------------------------------------------
+
+/** A path as its folders and file name, without the "./" and doubled slashes some tools write. */
+function pathParts(path: string): string[] {
+  return path.split('/').filter((part) => part !== '' && part !== '.');
+}
+
+/**
+ * Clutter that operating systems add when a folder is zipped by hand: macOS keeps a shadow copy of
+ * every file under __MACOSX/ (named ._<file>, so there is a "._activities.csv" that is not a CSV),
+ * and dot-files such as .DS_Store. Paths that climb out of the archive ("..") are ignored too.
+ */
+function isSystemClutter(parts: readonly string[]): boolean {
+  return parts.some((part) => part === '__MACOSX' || part.startsWith('.'));
+}
+
+interface ExportLocation {
+  csv: ZipEntry;
+  /**
+   * '' when activities.csv is at the top of the archive (as Strava makes it), otherwise the
+   * lower-cased name of the one folder everything sits in (people unpack the export and zip the
+   * resulting folder again, which adds that level).
+   */
+  folder: string;
+}
+
+/** Looks through the member names for activities.csv with an activities/ folder next to it. */
+function locateExport(zip: ZipArchive): ExportLocation | undefined {
+  // Both keyed like ExportLocation.folder.
+  const csvIn = new Map<string, ZipEntry>();
+  const hasActivityFiles = new Set<string>();
+
+  for (const entry of zip.entries) {
+    if (entry.isDirectory) continue;
+    const parts = pathParts(entry.name);
+    if (isSystemClutter(parts)) continue;
+    const lower = parts.map((part) => part.toLowerCase());
+
+    if (lower[lower.length - 1] === CSV_NAME && parts.length <= 2) {
+      const folder = parts.length === 2 ? (lower[0] as string) : '';
+      if (!csvIn.has(folder)) csvIn.set(folder, entry);
+    }
+    if (parts.length >= 2 && lower[0] === ACTIVITIES_FOLDER) hasActivityFiles.add('');
+    if (parts.length >= 3 && lower[1] === ACTIVITIES_FOLDER)
+      hasActivityFiles.add(lower[0] as string);
+  }
+
+  // An export at the top of the archive wins over one that merely happens to be in a subfolder.
+  const atTop = csvIn.get('');
+  if (atTop && hasActivityFiles.has('')) return { csv: atTop, folder: '' };
+  for (const [folder, csv] of csvIn) {
+    if (folder !== '' && hasActivityFiles.has(folder)) return { csv, folder };
+  }
+  return undefined;
+}
+
+/**
+ * The files of the activities/ folder, findable by what the Filename column calls them.
+ *
+ * Nothing else of the archive is in here, which is what guarantees that neither media/ nor
+ * routes/ is ever read, whatever a table claims.
+ */
+class ActivityFiles {
+  /** Path relative to the folder of activities.csv, e.g. "activities/123.fit.gz". */
+  private readonly exact = new Map<string, ZipEntry>();
+  /** The same, lower-cased. */
+  private readonly folded = new Map<string, ZipEntry>();
+
+  constructor(zip: ZipArchive, folder: string) {
+    const depth = folder === '' ? 0 : 1;
+    for (const entry of zip.entries) {
+      if (entry.isDirectory) continue;
+      const parts = pathParts(entry.name);
+      if (isSystemClutter(parts)) continue;
+      if (depth === 1 && parts[0]?.toLowerCase() !== folder) continue;
+      if (parts.length < depth + 2 || parts[depth]?.toLowerCase() !== ACTIVITIES_FOLDER) continue;
+
+      const path = parts.slice(depth).join('/');
+      const lower = path.toLowerCase();
+      if (!this.exact.has(path)) this.exact.set(path, entry);
+      if (!this.folded.has(lower)) this.folded.set(lower, entry);
+    }
+  }
+
+  /**
+   * The member a Filename cell means. Tried in this order: the name as written; the name without
+   * regard to case (archives re-made on Windows or macOS); and both again with ".gz" taken off or
+   * put on, because the column is known to say "123.fit.gz" for a file stored as "123.fit" and
+   * the other way round.
+   */
+  find(fileName: string): ZipEntry | undefined {
+    const otherSuffix = /\.gz$/i.test(fileName) ? fileName.slice(0, -3) : `${fileName}.gz`;
+    for (const candidate of [fileName, otherSuffix]) {
+      const entry = this.exact.get(candidate) ?? this.folded.get(candidate.toLowerCase());
+      if (entry) return entry;
+    }
+    return undefined;
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// CSV
+// ---------------------------------------------------------------------------------------------
+
+const QUOTE = 0x22;
+const COMMA = 0x2c;
+const LINE_FEED = 0x0a;
+const CARRIAGE_RETURN = 0x0d;
+const BYTE_ORDER_MARK = 0xfeff;
+
+/**
+ * Reads a CSV text one record at a time, following RFC 4180, the closest thing CSV has to a
+ * standard: fields are separated by commas and records by line breaks; a field wrapped in double
+ * quotes may itself contain commas and line breaks, and a double quote inside it is written twice.
+ *
+ * Splitting lines at "\n" and fields at "," is therefore not enough: activity descriptions are
+ * free text with all of those in them, and one such cell would shift every column after it.
+ *
+ * Lenient where files from the wild are sloppy:
+ * - line breaks may be Windows (CR LF), Unix (LF) or old Mac (CR), and the last line needs none;
+ * - a byte-order mark at the start is skipped; lines with nothing on them are skipped;
+ * - records may have any number of fields (callers must expect short ones);
+ * - a quote in the middle of an unquoted field is an ordinary character (5" of snow);
+ * - text between a closing quote and the next comma is kept as part of the field;
+ * - a quoted field that is never closed runs to the end of the text.
+ *
+ * Every character is looked at once, so the time taken grows in proportion to the size of the
+ * text. One record is produced at a time so that a table of many megabytes is never held as rows.
+ */
+class CsvReader {
+  private readonly text: string;
+  private pos: number;
+
+  constructor(text: string) {
+    this.text = text;
+    this.pos = text.charCodeAt(0) === BYTE_ORDER_MARK ? 1 : 0;
+  }
+
+  /** The next record, or undefined at the end of the text. */
+  next(): string[] | undefined {
+    const { text } = this;
+    const end = text.length;
+    while (this.pos < end) {
+      const cells: string[] = [];
+      for (;;) {
+        cells.push(this.field());
+        if (this.pos >= end) break;
+        const endedBy = text.charCodeAt(this.pos);
+        this.pos += 1;
+        if (endedBy === COMMA) continue;
+        // A line break: Windows writes it as two characters.
+        if (endedBy === CARRIAGE_RETURN && text.charCodeAt(this.pos) === LINE_FEED) this.pos += 1;
+        break;
+      }
+      if (cells.length > 1 || cells[0] !== '') return cells;
+    }
+    return undefined;
+  }
+
+  /** Reads the field starting at `pos` and leaves `pos` on the comma or line break after it. */
+  private field(): string {
+    const { text } = this;
+    if (text.charCodeAt(this.pos) !== QUOTE) {
+      const start = this.pos;
+      this.pos = this.unquotedEnd(start);
+      return text.substring(start, this.pos);
+    }
+
+    // Collected in pieces and joined once: appending to a string piece by piece can take time
+    // proportional to the SQUARE of the length when a field contains many doubled quotes.
+    const pieces: string[] = [];
+    let from = this.pos + 1;
+    for (;;) {
+      const quote = text.indexOf('"', from);
+      if (quote < 0) {
+        pieces.push(text.substring(from));
+        this.pos = text.length;
+        break;
+      }
+      if (text.charCodeAt(quote + 1) === QUOTE) {
+        // A doubled quote stands for one: keep the text up to and including the first of the two.
+        pieces.push(text.substring(from, quote + 1));
+        from = quote + 2;
+        continue;
+      }
+      pieces.push(text.substring(from, quote));
+      this.pos = quote + 1;
+      const end = this.unquotedEnd(this.pos);
+      if (end > this.pos) pieces.push(text.substring(this.pos, end));
+      this.pos = end;
+      break;
+    }
+    return pieces.length === 1 ? (pieces[0] as string) : pieces.join('');
+  }
+
+  /** Index of the first comma or line break at or after `from` (the length of the text if none). */
+  private unquotedEnd(from: number): number {
+    const { text } = this;
+    const end = text.length;
+    let i = from;
+    while (i < end) {
+      const ch = text.charCodeAt(i);
+      if (ch === COMMA || ch === LINE_FEED || ch === CARRIAGE_RETURN) break;
+      i += 1;
+    }
+    return i;
+  }
+}
+
+/**
+ * All records of a CSV text (see `CsvReader` for what is understood). Lines with nothing on them
+ * are left out. Never throws.
+ */
+export function parseCsv(text: string): string[][] {
+  const rows: string[][] = [];
+  if (typeof text !== 'string') return rows;
+  const reader = new CsvReader(text);
+  for (let row = reader.next(); row !== undefined; row = reader.next()) rows.push(row);
+  return rows;
+}
+
+// ---------------------------------------------------------------------------------------------
+// The columns of activities.csv
+// ---------------------------------------------------------------------------------------------
+
+/** Where each thing we read is found in a row; -1 where the table does not have it. */
+interface Columns {
+  id: number;
+  date: number;
+  name: number;
+  type: number;
+  filename: number;
+  /** Metres. */
+  distance: number;
+  /** Seconds. */
+  movingTime: number;
+  /** Seconds. */
+  elapsedTime: number;
+}
+
+interface TableLayout {
+  /** Records after the header row. */
+  rowCount: number;
+  /** Undefined when the table has no column that could be the activity id or the file name. */
+  columns: Columns | undefined;
+}
+
+function cell(row: readonly string[], column: number): string {
+  return column >= 0 ? (row[column] ?? '') : '';
+}
+
+function activityId(text: string | undefined): string | undefined {
+  const id = text?.trim() ?? '';
+  return ACTIVITY_ID.test(id) ? id : undefined;
+}
+
+/**
+ * Works out which column is which, and counts the rows while it is at it.
+ *
+ * The header row cannot simply be trusted to name the columns:
+ *
+ * - It is written in the language of the Strava account ("Aktivitäts-ID", "Nom de l'activité").
+ *   What does not change with the language is the ORDER of the first columns: id, date, name,
+ *   type. So when the English titles are missing, those four are taken by position. The Filename
+ *   column sits much further right, among columns that have come and gone over the years, so it
+ *   is recognised by content instead: it is the column in which the most cells look like
+ *   "activities/123.fit.gz".
+ * - Some titles occur twice. The table repeats a few measurements, first in the units the athlete
+ *   sees on the website (kilometres or miles, depending on their settings) and further right in
+ *   metres and seconds. The LAST "Distance" is the one in metres. A table with only one
+ *   "Distance" column leaves its unit unknown, so that column is not used at all (the recording
+ *   knows the distance too). Distance and times are only ever taken from a table with English
+ *   titles: in other languages there is no telling which column holds them.
+ */
+function readTableLayout(text: string): TableLayout {
+  const reader = new CsvReader(text);
+  const titles = (reader.next() ?? []).map((title) =>
+    title.replace(/\s+/g, ' ').trim().toLowerCase(),
+  );
+  const titled = (title: string): number => titles.indexOf(title);
+  // The id's title decides how the whole header is read: by title or by position, never a mix
+  // of the two, which could take one column for two different things.
+  const english = titled('activity id') >= 0;
+  const filenameByTitle = titled('filename');
+
+  let rowCount = 0;
+  let rowsStartingWithId = 0;
+  /** Per column, how many cells look like the name of an activity file (sparse). */
+  const fileCells: number[] = [];
+  for (let row = reader.next(); row !== undefined; row = reader.next()) {
+    rowCount += 1;
+    if (!english && activityId(row[0]) !== undefined) rowsStartingWithId += 1;
+    if (filenameByTitle >= 0) continue;
+    for (let column = 0; column < row.length; column++) {
+      const value = row[column] as string;
+      if (value.length <= MAX_FILE_CELL_LENGTH && ACTIVITY_FILE.test(value.trim())) {
+        fileCells[column] = (fileCells[column] ?? 0) + 1;
+      }
+    }
+  }
+
+  let filename = filenameByTitle;
+  if (filename < 0) {
+    let most = 0;
+    fileCells.forEach((count, column) => {
+      if (count > most) {
+        most = count;
+        filename = column;
+      }
+    });
+  }
+  if (filename < 0) return { rowCount, columns: undefined };
+
+  if (!english) {
+    // By position, the first column only counts as the id if it really holds ids in most rows:
+    // otherwise this is some other table, and "importing" it would produce nonsense.
+    if (rowsStartingWithId === 0 || rowsStartingWithId * 2 < rowCount) {
+      return { rowCount, columns: undefined };
+    }
+    return {
+      rowCount,
+      columns: {
+        id: 0,
+        date: 1,
+        name: 2,
+        type: 3,
+        filename,
+        distance: -1,
+        movingTime: -1,
+        elapsedTime: -1,
+      },
+    };
+  }
+
+  const lastDistance = titles.lastIndexOf('distance');
+  return {
+    rowCount,
+    columns: {
+      id: titled('activity id'),
+      date: titled('activity date'),
+      name: titled('activity name'),
+      type: titled('activity type'),
+      filename,
+      distance: lastDistance > titled('distance') ? lastDistance : -1,
+      movingTime: titles.lastIndexOf('moving time'),
+      // Both "Elapsed Time" columns are in seconds; the later one is the more precise.
+      elapsedTime: titles.lastIndexOf('elapsed time'),
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Cell values
+// ---------------------------------------------------------------------------------------------
+
+const MONTH_NUMBERS = new Map<string, number>();
+[
+  'january',
+  'february',
+  'march',
+  'april',
+  'may',
+  'june',
+  'july',
+  'august',
+  'september',
+  'october',
+  'november',
+  'december',
+].forEach((month, index) => {
+  MONTH_NUMBERS.set(month, index + 1);
+  MONTH_NUMBERS.set(month.substring(0, 3), index + 1);
+});
+MONTH_NUMBERS.set('sept', 9);
+
+const CLOCK = String.raw`(?<hour>\d{1,2}):(?<minute>\d\d):(?<second>\d\d)(?: ?(?<meridiem>[ap])\.?m\.?)?`;
+const DATE_FORMS: readonly RegExp[] = [
+  // "Jan 5, 2025, 6:30:00 PM": what an account set to English (US) gets.
+  new RegExp(
+    String.raw`^(?<month>[a-z]+)\.? (?<day>\d{1,2}),? (?<year>\d{4}),? (?:at )?${CLOCK}$`,
+    'i',
+  ),
+  // "5 Jan 2025, 18:30:00": the same date as the rest of the English-speaking world writes it.
+  new RegExp(
+    String.raw`^(?<day>\d{1,2}) (?<month>[a-z]+)\.? (?<year>\d{4}),? (?:at )?${CLOCK}$`,
+    'i',
+  ),
+  // "2018-03-11 09:15:27": all numbers, year first. Not what current exports contain, but it
+  // cannot be misread either, and the earliest exports are said to have used it.
+  /^(?<year>\d{4})-(?<month>\d\d)-(?<day>\d\d)[ t](?<hour>\d\d):(?<minute>\d\d):(?<second>\d\d)(?:\.\d+)?(?: ?(?:z|utc))?$/i,
+];
+
+/**
+ * Reads the "Activity Date" column: epoch milliseconds, or undefined for anything that is not one
+ * of the forms above.
+ *
+ * The column says when the activity started, in UTC, formatted for humans in the language of the
+ * account. Only forms that cannot be misread are accepted: a month written as an English word, or
+ * year-month-day. Everything else ("05.01.2025, 18:30:00", "5 janv. 2025 à 18:30:00") comes back
+ * undefined, which costs little: the recording nearly always knows its own start time, and this
+ * column is only the fallback.
+ *
+ * `Date.parse` is deliberately not involved. It reads a date without a time zone as LOCAL time,
+ * so the same export would give different times on different computers, and what it makes of
+ * strings like these differs from browser to browser.
+ */
+export function parseActivityDate(text: string | undefined): number | undefined {
+  if (typeof text !== 'string' || text.length > 64) return undefined;
+  // Collapsing whitespace also turns the no-break spaces that newer date formatters put in front
+  // of "AM"/"PM" into plain ones.
+  const date = text.replace(/\s+/g, ' ').trim();
+  for (const form of DATE_FORMS) {
+    const parts = form.exec(date)?.groups;
+    if (parts) return utcMillis(parts);
+  }
+  return undefined;
+}
+
+/** The named parts of a DATE_FORMS match as epoch milliseconds; undefined if they are no date. */
+function utcMillis(parts: Readonly<Record<string, string | undefined>>): number | undefined {
+  const year = Number(parts.year);
+  // A word (looked up) or a number. Anything else becomes NaN and fails the check further down.
+  const monthText = (parts.month ?? '').toLowerCase();
+  const month = MONTH_NUMBERS.get(monthText) ?? Number(monthText);
+  const day = Number(parts.day);
+  let hour = Number(parts.hour);
+  const minute = Number(parts.minute);
+  const second = Number(parts.second);
+
+  // "a" or "p" for a 12-hour clock time, absent for a 24-hour one.
+  const meridiem = parts.meridiem;
+  if (meridiem !== undefined) {
+    if (hour < 1 || hour > 12) return undefined;
+    // 12 AM is midnight and 12 PM is noon: the 12 counts as 0.
+    hour = (hour % 12) + (meridiem.toLowerCase() === 'p' ? 12 : 0);
+  }
+  if (hour > 23 || minute > 59 || second > 59) return undefined;
+
+  const millis = Date.UTC(year, month - 1, day, hour, minute, second);
+  // Date.UTC does not reject impossible dates, it rolls them over (February 30 becomes March 2,
+  // month 13 becomes January), and it reads years below 100 as 19xx. Reading the date back shows
+  // whether that happened. Dates before 1970 are not GPS recordings.
+  const check = new Date(millis);
+  if (
+    !(millis >= 0) ||
+    check.getUTCFullYear() !== year ||
+    check.getUTCMonth() !== month - 1 ||
+    check.getUTCDate() !== day
+  ) {
+    return undefined;
+  }
+  return millis;
+}
+
+/** A cell holding a positive number written with a decimal point ("5012.3"), or undefined. */
+function positiveNumber(text: string): number | undefined {
+  // The strict decimal parser shared with the XML formats: "", "5,0", "1,234.5" and "10 km" are
+  // all rejected instead of guessed at.
+  const value = parseXmlNumber(text);
+  return value > 0 ? value : undefined;
+}
+
+/**
+ * Text from a cell made fit to be shown and kept: line breaks and control characters become
+ * spaces, the length is limited, and the result no longer refers to the text of the whole table
+ * (see `detachString`), which would otherwise stay in memory for as long as the name is kept.
+ */
+function tidy(text: string, maxLength: number): string {
+  // No real name or path is anywhere near this long; cutting first keeps the work below small.
+  const head = text.length > maxLength * 8 ? text.substring(0, maxLength * 8) : text;
+  let out = head.replace(/[\s\u0000-\u001f\u007f-\u009f]+/g, ' ').trim();
+  if (out.length > maxLength) {
+    // Not between the two halves of a character that takes two UTF-16 units (an emoji): a lone
+    // half is not valid text.
+    const last = out.charCodeAt(maxLength - 1);
+    const end = last >= 0xd800 && last <= 0xdbff ? maxLength - 1 : maxLength;
+    out = out.substring(0, end).trimEnd();
+  }
+  return detachString(out);
+}
+
+/**
+ * The Filename cell as a path relative to activities.csv, or '' when the row has no file: the
+ * cell is empty for activities entered by hand, and a bug on Strava's side sometimes writes the
+ * literal text "#error#" instead of a name.
+ */
+function fileNameOf(text: string): string {
+  const trimmed = text.trim();
+  if (trimmed === '' || trimmed.toLowerCase() === '#error#') return '';
+  return pathParts(trimmed.replace(/\\/g, '/')).join('/');
+}
+
+// ---------------------------------------------------------------------------------------------
+// Importing
+// ---------------------------------------------------------------------------------------------
+
+/** Words for the user when something unexpected went wrong with one row. */
+function failureReason(err: unknown): string {
+  // ZipError messages are written for the user and name the member they are about.
+  if (err instanceof ZipError) return err.message;
+  let detail = '';
+  if (typeof err === 'string') {
+    detail = err;
+  } else if (typeof err === 'object' && err !== null && 'message' in err) {
+    if (typeof err.message === 'string') detail = err.message;
+  }
+  detail = tidy(detail, MAX_FAILURE_DETAIL);
+  return detail ? `Could not be imported (${detail})` : 'Could not be imported';
+}
+
+function pointCount(activity: ParsedActivity): number {
+  let count = 0;
+  for (const segment of activity.segments) count += segment.lat.length;
+  return count;
+}
+
+/**
+ * True when the bytes are a GPX, TCX or FIT file (gzipped or not), whatever is inside. Follows
+ * the same steps as `parseActivityBytes`; only called for files that yielded no activity, to tell
+ * "a recording without positions" from "not a recording at all".
+ */
+function isActivityFile(bytes: Uint8Array): boolean {
+  let format = sniffFormat(bytes);
+  if (format === 'gzip') {
+    const unpacked = gunzip(bytes);
+    if (!unpacked.ok) return false;
+    format = sniffFormat(unpacked.bytes);
+  }
+  return format === 'fit' || format === 'gpx' || format === 'tcx';
+}
+
+/** What a row is called when it has to be reported: its title, else its id, else its file. */
+function rowLabel(row: readonly string[], columns: Columns): string {
+  const name = tidy(cell(row, columns.name), MAX_NAME_LENGTH);
+  if (name !== '') return name;
+  const id = activityId(cell(row, columns.id));
+  if (id !== undefined) return `Strava activity ${detachString(id)}`;
+  return tidy(fileNameOf(cell(row, columns.filename)), MAX_SHOWN_PATH_LENGTH) || CSV_NAME;
+}
+
+/**
+ * Reads the recording a row points to. Returns the activity found in it; `null` when the row
+ * counts as an activity without a route; and undefined when the row was reported as skipped.
+ */
+async function readRecording(
+  fileName: string,
+  label: string,
+  zip: ZipArchive,
+  files: ActivityFiles,
+  sink: ImportSink,
+): Promise<ParsedActivity | null | undefined> {
+  const shownPath = tidy(fileName, MAX_SHOWN_PATH_LENGTH);
+  const entry = files.find(fileName);
+  if (!entry) {
+    sink.skip({ name: label, reason: `${shownPath}: Not found in the export` });
+    return undefined;
+  }
+  if (entry.uncompressedSize > MAX_MEMBER_BYTES) {
+    const reason = tooLargeReason(entry.uncompressedSize, MAX_MEMBER_BYTES);
+    sink.skip({ name: label, reason: `${shownPath}: ${reason}` });
+    return undefined;
+  }
+
+  const bytes = await zip.read(entry);
+  const parsed = parseActivityBytes(bytes, entry.name);
+  if (parsed.activities.length === 0) {
+    // Two very different things end up here, and they are told apart by the kind of file, not by
+    // the wording of `parsed.reason` (which is free to change):
+    // - A genuine recording without positions: a treadmill run, a gym session or a swim recorded
+    //   on a watch. An account can hold hundreds of them and nothing is wrong with any, so they
+    //   are counted like activities entered by hand ("had no GPS route") and not listed one by one.
+    //   A recording damaged so badly that no position survives cannot be told apart from these and
+    //   is counted the same way.
+    // - Something that is no recording at all (a damaged .gz, a web page saved under the wrong
+    //   name): that is worth a line in the report, with the parser's own explanation.
+    if (isActivityFile(bytes)) return null;
+    const reason = parsed.reason ?? 'Not a GPX, TCX or FIT file';
+    sink.skip({ name: label, reason: `${shownPath}: ${reason}` });
+    return undefined;
+  }
+
+  // One row is one Strava activity. A file holding several (a triathlon recorded as one file) is
+  // reduced to its longest part rather than imported several times under the same id.
+  let best = parsed.activities[0] as ParsedActivity;
+  for (const candidate of parsed.activities) {
+    if (pointCount(candidate) > pointCount(best)) best = candidate;
+  }
+  return best;
+}
+
+async function importRow(
+  row: readonly string[],
+  columns: Columns,
+  zip: ZipArchive,
+  files: ActivityFiles,
+  sink: ImportSink,
+): Promise<void> {
+  const id = activityId(cell(row, columns.id));
+  const fileName = fileNameOf(cell(row, columns.filename));
+  // Neither an id nor a file: not an activity, just a stray or damaged line.
+  if (id === undefined && fileName === '') return;
+
+  // A row without a file (entered by hand, or hit by the "#error#" bug) is still handed on, with
+  // no route: that is how it gets counted for the user as "had no GPS route". These are not
+  // reported one by one, since a gym-goer's account has hundreds of them.
+  let recorded: ParsedActivity | null = null;
+  if (fileName !== '') {
+    const outcome = await readRecording(fileName, rowLabel(row, columns), zip, files, sink);
+    if (outcome === undefined) return;
+    recorded = outcome;
+  }
+
+  const activity: ParsedActivity = { segments: recorded?.segments ?? [], detail: 'full' };
+  if (id !== undefined) {
+    activity.sourceId = detachString(id);
+    activity.externalUrl = ACTIVITY_URL + activity.sourceId;
+  }
+
+  const name = tidy(cell(row, columns.name), MAX_NAME_LENGTH) || recorded?.name;
+  if (name !== undefined) activity.name = name;
+
+  // What the athlete chose on Strava beats what the device assumed. The file's own idea is the
+  // fallback for labels that are not understood (an account language without a word list).
+  const sport = sportFromLabel(cell(row, columns.type)) ?? recorded?.sport;
+  if (sport !== undefined) activity.sport = sport;
+
+  // The other way round for the start: the recording's own clock is exact and unambiguous, the
+  // table's date is formatted for reading.
+  const startTime = recorded?.startTime ?? parseActivityDate(cell(row, columns.date));
+  if (startTime !== undefined) activity.startTime = startTime;
+
+  const distanceM = positiveNumber(cell(row, columns.distance)) ?? recorded?.distanceM;
+  if (distanceM !== undefined) activity.distanceM = distanceM;
+
+  const durationS =
+    positiveNumber(cell(row, columns.movingTime)) ??
+    positiveNumber(cell(row, columns.elapsedTime)) ??
+    recorded?.durationS;
+  if (durationS !== undefined) activity.durationS = durationS;
+
+  await sink.activity(activity, 'strava');
+}
+
+/** The text of activities.csv, or undefined after reporting why it cannot be had. */
+async function readTable(
+  zip: ZipArchive,
+  csv: ZipEntry,
+  sink: ImportSink,
+): Promise<string | undefined> {
+  if (csv.uncompressedSize > MAX_CSV_BYTES) {
+    sink.skip({ name: csv.name, reason: tooLargeReason(csv.uncompressedSize, MAX_CSV_BYTES) });
+    return undefined;
+  }
+  try {
+    return decodeText(await zip.read(csv));
+  } catch (err) {
+    sink.skip({ name: csv.name, reason: failureReason(err) });
+    return undefined;
+  }
+}
+
+/** True when the archive looks like a Strava account export (activities.csv + activities/). */
+export function isStravaExport(zip: ZipArchive): boolean {
+  return locateExport(zip) !== undefined;
+}
+
+/**
+ * Import every activity of a Strava account export. Names, types and dates come from
+ * activities.csv (whose headers are localised and partly duplicated); the route comes from the
+ * file named in its Filename column (.gpx, .tcx, .fit, each possibly .gz). Activities are emitted
+ * with source 'strava' and `sourceId` = the Strava activity id, so a later API sync de-duplicates.
+ *
+ * Rows are handled strictly one after the other, and only the table plus one recording are in
+ * memory at any time. A row that cannot be imported is reported through `sink.skip` and the rest
+ * carries on; rows without a route are handed on with no segments so that they are counted.
+ */
+export async function importStravaExport(zip: ZipArchive, sink: ImportSink): Promise<void> {
+  if (isCancelled(sink)) return;
+  const location = locateExport(zip);
+  if (!location) {
+    sink.skip({ name: CSV_NAME, reason: 'No Strava activity list was found in this archive' });
+    return;
+  }
+  const csvName = location.csv.name;
+  // The table has to be read before the number of rows is known.
+  sink.progress({ label: PROGRESS_LABEL, done: 0, total: 0 });
+
+  const text = await readTable(zip, location.csv, sink);
+  if (text === undefined) return;
+  // The table is gone through twice: once to count the rows and settle the columns, then row by
+  // row for the import itself. That is cheaper than it sounds, and it means the rows never have
+  // to be kept.
+  const { rowCount, columns } = readTableLayout(text);
+  if (rowCount === 0) {
+    sink.skip({ name: csvName, reason: 'Lists no activities, so there was nothing to import' });
+    return;
+  }
+  if (!columns) {
+    sink.skip({
+      name: csvName,
+      reason: 'Unexpected layout: no activity ID or file name column was found',
+    });
+    return;
+  }
+
+  const files = new ActivityFiles(zip, location.folder);
+  const reader = new CsvReader(text);
+  reader.next(); // the header row
+  let done = 0;
+  for (let row = reader.next(); row !== undefined; row = reader.next(), done += 1) {
+    if (isCancelled(sink)) return;
+    if (done % PROGRESS_EVERY_ROWS === 0) {
+      sink.progress({ label: PROGRESS_LABEL, done, total: rowCount });
+    }
+    try {
+      await importRow(row, columns, zip, files, sink);
+    } catch (err) {
+      // An unreadable member (damaged, encrypted) or a sink that failed on this one activity:
+      // either way the other rows still get their turn.
+      sink.skip({ name: rowLabel(row, columns), reason: failureReason(err) });
+    }
+  }
+  if (isCancelled(sink)) return;
+  sink.progress({ label: PROGRESS_LABEL, done: rowCount, total: rowCount });
+}

@@ -1,0 +1,19 @@
+/** iPhones and iPads. (An iPad introduces itself as a Mac, but no Mac has a touch screen.) */
+export function isIOS(): boolean {
+  return (
+    /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
+  );
+}
+
+/**
+ * Whether the app runs as an installed app (opened from the home screen or dock) rather than in a
+ * browser tab. iOS versions disagree about which of these signals they set, so any of them counts.
+ */
+export function isInstalled(): boolean {
+  if ((navigator as Navigator & { standalone?: boolean }).standalone === true) return true;
+  if (typeof matchMedia !== 'function') return false;
+  return ['standalone', 'fullscreen', 'minimal-ui'].some(
+    (mode) => matchMedia(`(display-mode: ${mode})`).matches,
+  );
+}

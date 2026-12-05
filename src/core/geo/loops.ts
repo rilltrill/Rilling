@@ -13,6 +13,7 @@ import {
   type Paths64,
   type PolyPath64,
 } from 'clipper2-ts';
+import { MAX_BRIDGE_FRACTION } from '../keys';
 import type { LngLat, LoopParams, MultiPolygon, Polygon, Ring } from '../types';
 import {
   bboxOfPoints,
@@ -44,8 +45,8 @@ import {
  *   5. RESTORE corners that step 4 rounded off, by growing a little further and clipping to the
  *              result of step 3.
  *
- * Start/finish forgiveness is handled before step 1 by adding a straight "bridge" from the first
- * and last point of the run to the nearest other part of the route, when that is close enough.
+ * Start/finish forgiveness is handled before step 1: when a run finishes close enough to where it
+ * started, a straight "bridge" from finish to start is added to the route.
  *
  * All offsetting is done by Clipper2 on integer centimetres in a local flat projection, which makes
  * the result deterministic and immune to the floating-point degeneracies that plague polygon code.
@@ -54,7 +55,7 @@ import {
 /** Integer units per metre (centimetre grid). */
 const SCALE = 100;
 /** Enclosed ground narrower than this is never territory (roughly: wider than a street). */
-export const MIN_WIDTH_M = 25;
+export const MIN_WIDTH_M = 20;
 /** Route simplification before offsetting. Big speed-up, changes areas by ~0.1 %. */
 const PRE_SIMPLIFY_M = 2.5;
 /** How finely round joins are approximated. */
@@ -65,15 +66,24 @@ const OUT_SIMPLIFY_M = 0.6;
 const RESTORE_FACTOR = 0.75;
 /** Limits on user-tunable parameters so a bad setting cannot produce nonsense or stall. */
 const GAP_RANGE: [number, number] = [4, 150];
-const SNAP_RANGE: [number, number] = [0, 500];
+const SNAP_RANGE: [number, number] = [0, 2000];
 
 export interface LoopGeometry {
   polygons: MultiPolygon;
   /** Spherical area of each polygon in m², parallel to `polygons` (largest first). */
   areasM2: number[];
+  /** Straight-line distance from the first to the last point of the route, metres. */
+  endGapM: number;
+  /** The finish-to-start line that was added to close the loop, if any. */
+  bridge: [LngLat, LngLat] | null;
 }
 
-const EMPTY: LoopGeometry = { polygons: [], areasM2: [] };
+export interface LoopOptions {
+  /** Join finish to start whatever the distance (the user says this run was a loop). */
+  forceClose?: boolean;
+}
+
+const EMPTY: LoopGeometry = { polygons: [], areasM2: [], endGapM: 0, bridge: null };
 
 function clamp(v: number, [lo, hi]: [number, number]): number {
   return Number.isFinite(v) ? Math.max(lo, Math.min(hi, v)) : lo;
@@ -89,7 +99,11 @@ function offset(paths: Paths64, deltaM: number, endType: EndType): Paths64 {
 }
 
 /** Find the enclosed areas of one activity's cleaned track. */
-export function findLoops(segmentsIn: readonly LngLat[][], params: LoopParams): LoopGeometry {
+export function findLoops(
+  segmentsIn: readonly LngLat[][],
+  params: LoopParams,
+  options: LoopOptions = {},
+): LoopGeometry {
   const usable = segmentsIn.filter((s) => s.length >= 2);
   if (!usable.length) return EMPTY;
   const segments = unwrapLongitudes(usable);
@@ -118,7 +132,30 @@ export function findLoops(segmentsIn: readonly LngLat[][], params: LoopParams): 
   paths = paths.filter((p) => p.length >= 2);
   if (!paths.length) return EMPTY;
 
-  if (snapM > 0) paths = paths.concat(finishBridges(paths, snapM * SCALE));
+  // Start/finish forgiveness.
+  const start = paths[0]![0]!;
+  const lastPath = paths[paths.length - 1]!;
+  const finish = lastPath[lastPath.length - 1]!;
+  const endGap = Math.hypot(finish.x - start.x, finish.y - start.y);
+  const endGapM = endGap / SCALE;
+  let bridge: [LngLat, LngLat] | null = null;
+  if (endGap > 0) {
+    let routeLength = 0;
+    for (const path of paths) {
+      for (let i = 1; i < path.length; i++) {
+        routeLength += Math.hypot(path[i]!.x - path[i - 1]!.x, path[i]!.y - path[i - 1]!.y);
+      }
+    }
+    const allowed = endGapM <= snapM && endGap <= MAX_BRIDGE_FRACTION * routeLength;
+    if (options.forceClose || allowed) {
+      paths = paths.concat([[{ ...finish }, { ...start }]]);
+      bridge = [
+        proj.toLngLat(finish.x / SCALE, finish.y / SCALE),
+        proj.toLngLat(start.x / SCALE, start.y / SCALE),
+      ];
+    }
+  }
+  const none: LoopGeometry = { polygons: [], areasM2: [], endGapM, bridge: null };
 
   const d = gapM / 2;
   const w = Math.max(gapM, MIN_WIDTH_M) / 2 + 0.5;
@@ -126,14 +163,14 @@ export function findLoops(segmentsIn: readonly LngLat[][], params: LoopParams): 
   // 1 + 2: ribbon, then keep only its outer contours (i.e. fill every hole).
   const ribbon = offset(paths, d, EndType.Round);
   const outers = ribbon.filter((p) => pathArea(p) > 0);
-  if (!outers.length) return EMPTY;
+  if (!outers.length) return none;
   const filled = union(outers, FillRule.NonZero);
   // 3: back onto the route line.
   const closed = offset(filled, -d, EndType.Polygon);
-  if (!closed.length) return EMPTY;
+  if (!closed.length) return none;
   // 4: opening, first half. Anything narrower than 2w disappears here.
   const core = offset(closed, -w, EndType.Polygon);
-  if (!core.length) return EMPTY;
+  if (!core.length) return none;
   // 4 second half + 5: grow back past the original edge, then clip to `closed`.
   const grown = offset(core, w * (1 + RESTORE_FACTOR), EndType.Polygon);
   const tree = new PolyTree64();
@@ -182,85 +219,11 @@ export function findLoops(segmentsIn: readonly LngLat[][], params: LoopParams): 
   for (let i = 0; i < tree.count; i++) visitOuter(tree.child(i));
 
   found.sort((a, b) => b.areaM2 - a.areaM2);
-  return { polygons: found.map((f) => f.polygon), areasM2: found.map((f) => f.areaM2) };
-}
-
-/**
- * Start/finish forgiveness. For the very first and very last point of the route, find the nearest
- * point on the rest of the route (ignoring the stretch right next to the endpoint, which is always
- * "near") and, if it is within `snap`, return a two-point path joining them.
- */
-function finishBridges(paths: Paths64, snap: number): Paths64 {
-  // Flatten to edges with cumulative along-route distance.
-  const edges: { ax: number; ay: number; bx: number; by: number; s0: number; s1: number }[] = [];
-  let s = 0;
-  let prevEnd: { x: number; y: number } | null = null;
-  for (const path of paths) {
-    if (prevEnd) s += Math.hypot(path[0]!.x - prevEnd.x, path[0]!.y - prevEnd.y);
-    for (let i = 1; i < path.length; i++) {
-      const a = path[i - 1]!;
-      const b = path[i]!;
-      const len = Math.hypot(b.x - a.x, b.y - a.y);
-      edges.push({ ax: a.x, ay: a.y, bx: b.x, by: b.y, s0: s, s1: s + len });
-      s += len;
-    }
-    prevEnd = path[path.length - 1]!;
-  }
-  const total = s;
-  // Skip the part of the route adjacent to the endpoint: at least 150 m and twice the snap radius.
-  const skip = Math.max(2 * snap, 150 * SCALE);
-  if (total <= skip) return [];
-
-  const start = paths[0]![0]!;
-  const lastPath = paths[paths.length - 1]!;
-  const finish = lastPath[lastPath.length - 1]!;
-
-  const nearest = (
-    px: number,
-    py: number,
-    eligible: (e: (typeof edges)[number]) => { from: number; to: number } | null,
-  ): { x: number; y: number; d: number } | null => {
-    let best: { x: number; y: number; d: number } | null = null;
-    for (const e of edges) {
-      const range = eligible(e);
-      if (!range) continue;
-      const dx = e.bx - e.ax;
-      const dy = e.by - e.ay;
-      const len2 = dx * dx + dy * dy;
-      let t = len2 === 0 ? 0 : ((px - e.ax) * dx + (py - e.ay) * dy) / len2;
-      t = Math.max(range.from, Math.min(range.to, t));
-      const qx = e.ax + t * dx;
-      const qy = e.ay + t * dy;
-      const dist = Math.hypot(qx - px, qy - py);
-      if (!best || dist < best.d) best = { x: Math.round(qx), y: Math.round(qy), d: dist };
-    }
-    return best;
+  return {
+    polygons: found.map((f) => f.polygon),
+    areasM2: found.map((f) => f.areaM2),
+    endGapM,
+    // Only report the bridge when it actually produced territory.
+    bridge: found.length ? bridge : null,
   };
-
-  const bridges: Paths64 = [];
-  // Start: only the part of the route further than `skip` along from the start is eligible.
-  const fromStart = nearest(start.x, start.y, (e) => {
-    if (e.s1 <= skip) return null;
-    const len = e.s1 - e.s0;
-    return { from: len > 0 ? Math.max(0, (skip - e.s0) / len) : 0, to: 1 };
-  });
-  if (fromStart && fromStart.d > 0 && fromStart.d <= snap) {
-    bridges.push([
-      { x: start.x, y: start.y },
-      { x: fromStart.x, y: fromStart.y },
-    ]);
-  }
-  // Finish: only the part of the route more than `skip` before the end is eligible.
-  const fromFinish = nearest(finish.x, finish.y, (e) => {
-    if (e.s0 >= total - skip) return null;
-    const len = e.s1 - e.s0;
-    return { from: 0, to: len > 0 ? Math.min(1, (total - skip - e.s0) / len) : 1 };
-  });
-  if (fromFinish && fromFinish.d > 0 && fromFinish.d <= snap) {
-    bridges.push([
-      { x: finish.x, y: finish.y },
-      { x: fromFinish.x, y: fromFinish.y },
-    ]);
-  }
-  return bridges;
 }

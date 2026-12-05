@@ -239,9 +239,10 @@ describe('findLoops: geography', () => {
     });
   }
   it('handles a track whose longitudes wrap from +180 to -180', () => {
-    const pts = place(densify(rect(300, 200, -150, -100)), FIJI_ANTIMERIDIAN).map(
-      (p): LngLat => [p[0] > 180 ? p[0] - 360 : p[0], p[1]],
-    );
+    const pts = place(densify(rect(300, 200, -150, -100)), FIJI_ANTIMERIDIAN).map((p): LngLat => [
+      p[0] > 180 ? p[0] - 360 : p[0],
+      p[1],
+    ]);
     expect(pts.some((p) => p[0] < 0) && pts.some((p) => p[0] > 0)).toBe(true);
     const res = findLoops([pts], P);
     expect(res.polygons.length).toBe(1);
@@ -310,26 +311,65 @@ describe('findLoops: start/finish forgiveness', () => {
   it('does not close a 70 m miss with 50 m forgiveness', () => {
     expect(total(almost, { ...P, finishSnapM: 50 }).area).toBe(0);
   });
-  it('snaps a late start onto the loop it joins', () => {
-    // Start 60 m outside the loop (e.g. from the front door), run the loop, stop on the far side.
+  it('reports the start/finish gap and the bridge it added', () => {
+    const { res } = total(almost, { ...P, finishSnapM: 100 });
+    expect(res.endGapM).toBeCloseTo(70, 0);
+    expect(res.bridge).not.toBeNull();
+    const [from, to] = res.bridge!;
+    const route = place(almost[0]!, NYC);
+    expect(haversineM(from, route[route.length - 1]!)).toBeLessThan(1);
+    expect(haversineM(to, route[0]!)).toBeLessThan(1);
+    // No bridge is reported when none was needed or none helped.
+    expect(total([densify(rect(200, 100))], { ...P, finishSnapM: 100 }).res.bridge).toBeNull();
+    expect(total(almost, { ...P, finishSnapM: 0 }).res.bridge).toBeNull();
+    expect(total(almost, { ...P, finishSnapM: 0 }).res.endGapM).toBeCloseTo(70, 0);
+  });
+  it('does not call a short horseshoe a loop', () => {
+    // 520 m of running that ends 160 m from the start: within 200 m, but hardly "nearly closed".
+    const horseshoe = [
+      densify([
+        [0, 0],
+        [0, 180],
+        [160, 180],
+        [160, 0],
+      ]),
+    ];
+    expect(total(horseshoe, { ...P, finishSnapM: 200 }).area).toBe(0);
+  });
+  it('closes any gap when the runner insists', () => {
+    const open = [
+      densify([
+        [0, 0],
+        [600, 0],
+        [600, 500],
+        [0, 500],
+        [0, 320],
+      ]),
+    ];
+    expect(total(open, { ...P, finishSnapM: 200 }).area).toBe(0);
+    const forced = findLoops(
+      open.map((s) => place(s, NYC)),
+      { ...P, finishSnapM: 200 },
+      { forceClose: true },
+    );
+    expect(forced.areasM2[0]! / 300000).toBeCloseTo(1, 1);
+    expect(forced.bridge).not.toBeNull();
+  });
+  it('still finds loops in the middle of a run that ends far from its start', () => {
     const { area } = total(
       [
         densify([
-          [-60, 150],
-          [-60, 151],
-        ]).concat(
-          densify([
-            [0, 300],
-            [300, 300],
-            [300, 0],
-            [0, 0],
-            [0, 200],
-          ]),
-        ),
+          [0, 0],
+          [500, 0],
+          [500, 300],
+          [200, 300],
+          [200, -400],
+          [200, -2000],
+        ]),
       ],
-      { ...P, finishSnapM: 100 },
+      { ...P, finishSnapM: 200 },
     );
-    expect(area).toBeGreaterThan(0);
+    expect(Math.abs(area - 90000) / 90000).toBeLessThan(0.03);
   });
   it('never turns a plain out-and-back into territory', () => {
     const { area } = total(
@@ -379,6 +419,26 @@ describe('findLoops: parameters', () => {
   it('uses sensible defaults', () => {
     const { area } = total([densify(rect(200, 100))], DEFAULT_LOOP_PARAMS);
     expect(Math.abs(area - 20000) / 20000).toBeLessThan(0.03);
+    // A loop that ends 150 m short still counts (forgiving, like the game this replaces)...
+    const short = densify([
+      [0, 0],
+      [600, 0],
+      [600, 500],
+      [0, 500],
+      [0, 150],
+    ]);
+    expect(total([short], DEFAULT_LOOP_PARAMS).area / 300000).toBeCloseTo(1, 1);
+    // ...while out-and-backs never do, on the same pavement or the opposite one.
+    for (const offset of [0, 6, 14]) {
+      const outBack = densify([
+        [0, 0],
+        [1500, 0],
+        [1500, offset],
+        [0, offset],
+      ]);
+      expect(total([outBack], DEFAULT_LOOP_PARAMS).area).toBe(0);
+      expect(total([jitter(outBack, 4, offset + 1)], DEFAULT_LOOP_PARAMS).area).toBe(0);
+    }
   });
 });
 
@@ -409,9 +469,11 @@ describe('findLoops: degenerate input', () => {
     const S = 84.39;
     for (let lap = 0; lap < 5; lap++) {
       for (let x = 0; x <= S; x += 4) p.push([x, -R]);
-      for (let a = -Math.PI / 2; a <= Math.PI / 2; a += 0.1) p.push([S + R * Math.cos(a), R * Math.sin(a)]);
+      for (let a = -Math.PI / 2; a <= Math.PI / 2; a += 0.1)
+        p.push([S + R * Math.cos(a), R * Math.sin(a)]);
       for (let x = S; x >= 0; x -= 4) p.push([x, R]);
-      for (let a = Math.PI / 2; a <= 1.5 * Math.PI; a += 0.1) p.push([R * Math.cos(a), R * Math.sin(a)]);
+      for (let a = Math.PI / 2; a <= 1.5 * Math.PI; a += 0.1)
+        p.push([R * Math.cos(a), R * Math.sin(a)]);
     }
     const { area, count } = total([p]);
     const infield = 2 * R * S + Math.PI * R * R;

@@ -1,0 +1,344 @@
+import * as maplibregl from 'maplibre-gl';
+import 'maplibre-gl/dist/maplibre-gl.css';
+// MapLibre 6 does its heavy lifting in a worker whose file the bundler must be told about.
+import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url';
+import type { BBox, LngLat } from '../core/types';
+import type { MapTheme, ViewMode } from '../data/settings';
+import { EMPTY, type FeatureCollection } from './geojson';
+import { blankStyle, labelLayerId, loadBasemap, wantsBlankMap } from './style';
+
+maplibregl.setWorkerUrl(workerUrl);
+
+export interface MapAppearance {
+  theme: MapTheme;
+  /** Territory colour, #rrggbb. */
+  color: string;
+  showRoutes: boolean;
+  viewMode: ViewMode;
+}
+
+export interface MapData {
+  territory: FeatureCollection;
+  loops: FeatureCollection;
+  routes: FeatureCollection;
+  selected: FeatureCollection;
+}
+
+export interface Padding {
+  top: number;
+  bottom: number;
+  left: number;
+  right: number;
+}
+
+const SOURCES: Record<keyof MapData, string> = {
+  territory: 'rl-territory',
+  loops: 'rl-loops',
+  routes: 'rl-routes',
+  selected: 'rl-selected',
+};
+
+const RAD = Math.PI / 180;
+/** How close (in screen pixels) a tap has to be to a route to mean that route. */
+const TAP_RADIUS_PX = 14;
+
+/** Blend two #rrggbb colours: t = 0 gives `a`, t = 1 gives `b`. */
+function mix(a: string, b: string, t: number): string {
+  const pa = parseInt(a.slice(1), 16);
+  const pb = parseInt(b.slice(1), 16);
+  const ch = (shift: number) => {
+    const x = (pa >> shift) & 255;
+    const y = (pb >> shift) & 255;
+    return Math.round(x + (y - x) * t);
+  };
+  return `#${((1 << 24) | (ch(16) << 16) | (ch(8) << 8) | ch(0)).toString(16).slice(1)}`;
+}
+
+function kind(name: string): maplibregl.FilterSpecification {
+  return ['==', ['get', 'kind'], name];
+}
+
+/** Our layers, bottom to top. Colours and visibility are filled in by `applyAppearance`. */
+const LAYERS: maplibregl.AddLayerObject[] = [
+  { id: 'rl-heat', type: 'fill', source: SOURCES.loops, paint: { 'fill-antialias': false } },
+  { id: 'rl-territory-fill', type: 'fill', source: SOURCES.territory, paint: {} },
+  {
+    id: 'rl-routes',
+    type: 'line',
+    source: SOURCES.routes,
+    layout: { 'line-join': 'round', 'line-cap': 'round' },
+    paint: { 'line-width': ['interpolate', ['linear'], ['zoom'], 8, 0.6, 13, 1.2, 17, 2.4] },
+  },
+  {
+    id: 'rl-territory-glow',
+    type: 'line',
+    source: SOURCES.territory,
+    layout: { 'line-join': 'round' },
+    paint: { 'line-width': 12, 'line-blur': 10 },
+  },
+  {
+    id: 'rl-territory-line',
+    type: 'line',
+    source: SOURCES.territory,
+    layout: { 'line-join': 'round' },
+    paint: { 'line-width': ['interpolate', ['linear'], ['zoom'], 8, 1, 14, 1.8, 18, 2.6] },
+  },
+  {
+    id: 'rl-sel-loops-fill',
+    type: 'fill',
+    source: SOURCES.selected,
+    filter: kind('loops'),
+    paint: {},
+  },
+  {
+    id: 'rl-sel-route-case',
+    type: 'line',
+    source: SOURCES.selected,
+    filter: kind('route'),
+    layout: { 'line-join': 'round', 'line-cap': 'round' },
+    paint: { 'line-width': 6.5 },
+  },
+  {
+    id: 'rl-sel-route',
+    type: 'line',
+    source: SOURCES.selected,
+    filter: kind('route'),
+    layout: { 'line-join': 'round', 'line-cap': 'round' },
+    paint: { 'line-width': 3 },
+  },
+  {
+    id: 'rl-sel-loops-line',
+    type: 'line',
+    source: SOURCES.selected,
+    filter: kind('loops'),
+    layout: { 'line-join': 'round' },
+    paint: { 'line-width': 2 },
+  },
+  {
+    id: 'rl-sel-bridge',
+    type: 'line',
+    source: SOURCES.selected,
+    filter: kind('bridge'),
+    paint: { 'line-width': 2.5, 'line-dasharray': [1.2, 1.6] },
+  },
+  {
+    id: 'rl-sel-finish',
+    type: 'circle',
+    source: SOURCES.selected,
+    filter: kind('finish'),
+    paint: { 'circle-radius': 6, 'circle-stroke-width': 2.5 },
+  },
+  {
+    id: 'rl-sel-start',
+    type: 'circle',
+    source: SOURCES.selected,
+    filter: kind('start'),
+    paint: { 'circle-radius': 4.5, 'circle-stroke-width': 2.5 },
+  },
+];
+
+/**
+ * Owns the MapLibre map. Knows nothing about runs or settings: it is handed GeoJSON and an
+ * appearance, and reports taps.
+ */
+export class MapController {
+  readonly map: maplibregl.Map;
+  /** Called with the tapped position and how many metres of slack the tap deserves. */
+  onTap: (point: LngLat, toleranceM: number) => void = () => undefined;
+  /** Called when it is known whether a real background map could be loaded. */
+  onBasemap: (online: boolean) => void = () => undefined;
+  onLocateError: (reason: 'denied' | 'unavailable') => void = () => undefined;
+
+  private data: MapData = { territory: EMPTY, loops: EMPTY, routes: EMPTY, selected: EMPTY };
+  private appearance: MapAppearance;
+  private basemapRequest = 0;
+  private readonly geolocate: maplibregl.GeolocateControl;
+  private destroyed = false;
+
+  /** Throws when the browser cannot provide WebGL 2. */
+  constructor(container: HTMLElement, appearance: MapAppearance) {
+    this.appearance = appearance;
+    const testing = wantsBlankMap();
+    this.map = new maplibregl.Map({
+      container,
+      // Start on a plain background so the territory shows at once; the real map follows.
+      style: blankStyle(appearance.theme),
+      center: [0, 25],
+      zoom: 1.2,
+      attributionControl: { compact: true },
+      dragRotate: false,
+      pitchWithRotate: false,
+      touchPitch: false,
+      maxPitch: 0,
+      fadeDuration: testing ? 0 : 300,
+    });
+    const map = this.map;
+    map.touchZoomRotate.disableRotation();
+    map.keyboard.disableRotation();
+
+    this.geolocate = new maplibregl.GeolocateControl({
+      positionOptions: { enableHighAccuracy: true, timeout: 15_000 },
+      trackUserLocation: true,
+      fitBoundsOptions: { maxZoom: 15 },
+    });
+    this.geolocate.on('error', (e: { code?: number }) =>
+      this.onLocateError(e.code === 1 ? 'denied' : 'unavailable'),
+    );
+    // The control's own button is hidden by our stylesheet; `locate()` presses it for us.
+    map.addControl(this.geolocate, 'top-right');
+
+    map.on('style.load', () => this.ensureLayers());
+    map.on('click', (e) => {
+      const metresPerPixel =
+        (40_075_016.686 * Math.cos(e.lngLat.lat * RAD)) / (512 * 2 ** map.getZoom());
+      this.onTap([e.lngLat.lng, e.lngLat.lat], TAP_RADIUS_PX * metresPerPixel);
+    });
+    map.on('error', (e) => console.warn('Map error', e.error ?? e));
+
+    void this.loadTheme(appearance.theme);
+    if (testing) (window as unknown as { __rillingMap?: maplibregl.Map }).__rillingMap = map;
+  }
+
+  destroy(): void {
+    this.destroyed = true;
+    this.map.remove();
+  }
+
+  // -------------------------------------------------------------------------------------------
+  // Style
+  // -------------------------------------------------------------------------------------------
+
+  private async loadTheme(theme: MapTheme): Promise<void> {
+    const request = ++this.basemapRequest;
+    const basemap = await loadBasemap(theme);
+    if (this.destroyed || request !== this.basemapRequest) return;
+    this.onBasemap(basemap.online);
+    this.map.setStyle(basemap.style, { diff: false });
+  }
+
+  /**
+   * (Re)create our sources and layers. Everything that touches the style funnels through here, and
+   * it runs after every style load: first load, theme switch, and the rebuild MapLibre does when a
+   * phone takes the graphics context away from a backgrounded tab.
+   */
+  private ensureLayers(): void {
+    const map = this.map;
+    let before: string | undefined;
+    try {
+      before = labelLayerId(map.getStyle().layers);
+    } catch {
+      return; // style torn down under us; the next style.load comes back here
+    }
+    for (const key of Object.keys(SOURCES) as (keyof MapData)[]) {
+      const id = SOURCES[key];
+      const source = map.getSource(id) as maplibregl.GeoJSONSource | undefined;
+      if (source) void source.setData(this.data[key]);
+      else
+        map.addSource(id, { type: 'geojson', data: this.data[key], maxzoom: 15, tolerance: 0.3 });
+    }
+    for (const layer of LAYERS) {
+      if (!map.getLayer(layer.id))
+        map.addLayer(layer, before && map.getLayer(before) ? before : undefined);
+    }
+    this.applyAppearance();
+  }
+
+  setAppearance(next: MapAppearance): void {
+    const themeChanged = next.theme !== this.appearance.theme;
+    this.appearance = next;
+    if (themeChanged) void this.loadTheme(next.theme);
+    this.applyAppearance();
+  }
+
+  private applyAppearance(): void {
+    const map = this.map;
+    if (!map.getLayer('rl-territory-fill')) return;
+    const { theme, color, showRoutes, viewMode } = this.appearance;
+    const dark = theme === 'dark';
+    // On a light map the bright territory colours wash out, so they are deepened a little.
+    const fill = dark ? color : mix(color, '#000000', 0.18);
+    const edge = dark ? color : mix(color, '#000000', 0.42);
+    const ink = dark ? '#ffffff' : '#14181d';
+    const paper = dark ? '#0b0d10' : '#ffffff';
+    const paint = (layer: string, name: string, value: unknown) =>
+      map.setPaintProperty(layer, name as never, value as never);
+    const show = (layer: string, visible: boolean) =>
+      map.setLayoutProperty(layer, 'visibility', visible ? 'visible' : 'none');
+
+    paint('rl-territory-fill', 'fill-color', fill);
+    paint('rl-territory-fill', 'fill-opacity', dark ? 0.26 : 0.34);
+    paint('rl-heat', 'fill-color', fill);
+    // Each run's loops are drawn separately here, so ground circled often comes out stronger.
+    paint('rl-heat', 'fill-opacity', dark ? 0.15 : 0.2);
+    paint('rl-territory-glow', 'line-color', edge);
+    paint('rl-territory-glow', 'line-opacity', dark ? 0.5 : 0.3);
+    paint('rl-territory-line', 'line-color', edge);
+    paint('rl-routes', 'line-color', ink);
+    paint('rl-routes', 'line-opacity', [
+      'case',
+      ['==', ['get', 'c'], 1],
+      dark ? 0.34 : 0.5,
+      dark ? 0.16 : 0.24,
+    ]);
+    paint('rl-sel-loops-fill', 'fill-color', ink);
+    paint('rl-sel-loops-fill', 'fill-opacity', dark ? 0.14 : 0.1);
+    paint('rl-sel-loops-line', 'line-color', ink);
+    paint('rl-sel-route-case', 'line-color', paper);
+    paint('rl-sel-route-case', 'line-opacity', 0.85);
+    paint('rl-sel-route', 'line-color', ink);
+    paint('rl-sel-bridge', 'line-color', ink);
+    paint('rl-sel-start', 'circle-color', paper);
+    paint('rl-sel-start', 'circle-stroke-color', ink);
+    paint('rl-sel-finish', 'circle-color', ink);
+    paint('rl-sel-finish', 'circle-stroke-color', paper);
+
+    show('rl-heat', viewMode === 'heat');
+    show('rl-territory-fill', viewMode !== 'heat');
+    show('rl-routes', showRoutes);
+  }
+
+  // -------------------------------------------------------------------------------------------
+  // Data and camera
+  // -------------------------------------------------------------------------------------------
+
+  setData(patch: Partial<MapData>): void {
+    for (const key of Object.keys(patch) as (keyof MapData)[]) {
+      const value = patch[key];
+      if (!value || value === this.data[key]) continue;
+      this.data[key] = value;
+      // No source right now (style loading, or the graphics context was lost): `ensureLayers`
+      // picks the data up when the style is back.
+      const source = this.map.getSource(SOURCES[key]) as maplibregl.GeoJSONSource | undefined;
+      if (source) void source.setData(value);
+    }
+  }
+
+  fit(bbox: BBox, padding: Padding, animate: boolean): void {
+    const [w, s, e, n] = bbox;
+    if (![w, s, e, n].every(Number.isFinite)) return;
+    const size = this.map.getContainer().getBoundingClientRect();
+    // Never let the padding eat the whole map (small windows, tall cards).
+    const fitsX = padding.left + padding.right < size.width - 80;
+    const fitsY = padding.top + padding.bottom < size.height - 80;
+    this.map.fitBounds(
+      [
+        [w, Math.max(-85, s)],
+        [e, Math.min(85, n)],
+      ],
+      {
+        padding: fitsX && fitsY ? padding : 24,
+        maxZoom: 16.5,
+        duration: animate ? 800 : 0,
+      },
+    );
+  }
+
+  zoomBy(delta: number): void {
+    this.map.easeTo({ zoom: this.map.getZoom() + delta, duration: 250 });
+  }
+
+  /** Show (and follow) the user's position. Asks for permission the first time. */
+  locate(): void {
+    this.geolocate.trigger();
+  }
+}

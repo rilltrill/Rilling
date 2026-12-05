@@ -1,0 +1,98 @@
+import { DEFAULT_LOOP_PARAMS, type LoopParams, type Sport } from '../core/types';
+
+export type Units = 'metric' | 'imperial';
+export type MapTheme = 'dark' | 'light';
+export type ViewMode = 'territory' | 'heat';
+
+export interface Settings {
+  units: Units;
+  /** Territory colour (also the app's accent), as #rrggbb. */
+  color: string;
+  /** Which sports claim territory. */
+  countedSports: Sport[];
+  loopParams: LoopParams;
+  mapTheme: MapTheme;
+  showRoutes: boolean;
+  viewMode: ViewMode;
+}
+
+export const TERRITORY_COLORS: { name: string; value: string }[] = [
+  { name: 'Volt', value: '#c6ff3d' },
+  { name: 'Cyan', value: '#35e0ff' },
+  { name: 'Magenta', value: '#ff4fd8' },
+  { name: 'Ember', value: '#ff7a3d' },
+  { name: 'Violet', value: '#a78bff' },
+  { name: 'Mint', value: '#3dffb0' },
+];
+
+export const DEFAULT_SETTINGS: Settings = {
+  units: defaultUnits(),
+  color: TERRITORY_COLORS[0]!.value,
+  countedSports: ['run', 'trail-run'],
+  loopParams: { ...DEFAULT_LOOP_PARAMS },
+  mapTheme: 'dark',
+  showRoutes: true,
+  viewMode: 'territory',
+};
+
+function defaultUnits(): Units {
+  try {
+    const region = new Intl.Locale(navigator.language).maximize().region;
+    return region === 'US' || region === 'LR' || region === 'MM' ? 'imperial' : 'metric';
+  } catch {
+    return 'metric';
+  }
+}
+
+const KEY = 'rilling.settings.v1';
+const SPORTS: Sport[] = ['run', 'trail-run', 'walk', 'hike', 'ride', 'other'];
+
+function num(v: unknown, fallback: number, lo: number, hi: number): number {
+  return typeof v === 'number' && Number.isFinite(v) ? Math.max(lo, Math.min(hi, v)) : fallback;
+}
+
+/** Accepts anything (old versions, hand-edited backups) and returns valid settings. */
+export function sanitizeSettings(raw: unknown): Settings {
+  const d = DEFAULT_SETTINGS;
+  const r = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  const lp = (r.loopParams && typeof r.loopParams === 'object' ? r.loopParams : {}) as Record<
+    string,
+    unknown
+  >;
+  const sports = Array.isArray(r.countedSports)
+    ? SPORTS.filter((s) => (r.countedSports as unknown[]).includes(s))
+    : d.countedSports;
+  return {
+    units: r.units === 'imperial' || r.units === 'metric' ? r.units : d.units,
+    color:
+      typeof r.color === 'string' && /^#[0-9a-f]{6}$/i.test(r.color)
+        ? r.color.toLowerCase()
+        : d.color,
+    countedSports: sports.length ? sports : d.countedSports,
+    loopParams: {
+      gapM: num(lp.gapM, d.loopParams.gapM, 5, 100),
+      finishSnapM: num(lp.finishSnapM, d.loopParams.finishSnapM, 0, 300),
+      minAreaM2: num(lp.minAreaM2, d.loopParams.minAreaM2, 0, 100000),
+    },
+    mapTheme: r.mapTheme === 'light' || r.mapTheme === 'dark' ? r.mapTheme : d.mapTheme,
+    showRoutes: typeof r.showRoutes === 'boolean' ? r.showRoutes : d.showRoutes,
+    viewMode: r.viewMode === 'heat' || r.viewMode === 'territory' ? r.viewMode : d.viewMode,
+  };
+}
+
+export function loadSettings(): Settings {
+  try {
+    const text = localStorage.getItem(KEY);
+    return sanitizeSettings(text ? JSON.parse(text) : null);
+  } catch {
+    return sanitizeSettings(null);
+  }
+}
+
+export function saveSettings(settings: Settings): void {
+  try {
+    localStorage.setItem(KEY, JSON.stringify(settings));
+  } catch {
+    // Private browsing or a full disk: the app still works, it just forgets on reload.
+  }
+}

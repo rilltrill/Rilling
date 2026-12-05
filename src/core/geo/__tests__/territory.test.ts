@@ -113,7 +113,9 @@ describe('buildTerritory', () => {
       expect(c.gainedM2).toBeLessThanOrEqual(c.loopAreaM2 * 1.0001 + 1);
     }
     for (let i = 1; i < t.contributions.length; i++) {
-      expect(t.contributions[i]!.totalAfterM2).toBeGreaterThanOrEqual(t.contributions[i - 1]!.totalAfterM2);
+      expect(t.contributions[i]!.totalAfterM2).toBeGreaterThanOrEqual(
+        t.contributions[i - 1]!.totalAfterM2,
+      );
     }
   });
 
@@ -143,8 +145,14 @@ describe('TerritoryBuilder', () => {
     const r = rng(9);
     const inputs: TerritoryInput[] = [];
     for (let i = 0; i < 30; i++) {
-      const shape = jitter(densify(rect(150 + r() * 300, 120 + r() * 300, r() * 900, r() * 900)), 3, i);
-      inputs.push(input(`r${String(i).padStart(2, '0')}`, i, findLoops([place(shape, NYC)], P).polygons));
+      const shape = jitter(
+        densify(rect(150 + r() * 300, 120 + r() * 300, r() * 900, r() * 900)),
+        3,
+        i,
+      );
+      inputs.push(
+        input(`r${String(i).padStart(2, '0')}`, i, findLoops([place(shape, NYC)], P).polygons),
+      );
     }
     const full = buildTerritory(inputs);
     const first = buildTerritory(inputs.slice(0, 20));

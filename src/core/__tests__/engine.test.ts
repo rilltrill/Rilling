@@ -7,6 +7,7 @@ import {
   isSameRun,
   loopCacheKey,
   mergeDecision,
+  toLite,
 } from '../engine';
 import { NYC, densify, place, rect, type XY } from '../geo/__tests__/helpers';
 import type { Activity, LngLat, ParsedActivity, RawSegment } from '../types';
@@ -14,7 +15,11 @@ import { DEFAULT_LOOP_PARAMS } from '../types';
 
 function raw(pts: XY[], origin: LngLat = NYC, t0 = 1_700_000_000, dt = 1): RawSegment {
   const ll = place(pts, origin);
-  return { lat: ll.map((p) => p[1]), lng: ll.map((p) => p[0]), time: ll.map((_, i) => t0 + i * dt) };
+  return {
+    lat: ll.map((p) => p[1]),
+    lng: ll.map((p) => p[0]),
+    time: ll.map((_, i) => t0 + i * dt),
+  };
 }
 
 const NOW = 1_800_000_000_000;
@@ -162,21 +167,20 @@ describe('duplicates', () => {
   });
 
   it('skips an exact re-import', () => {
-    expect(mergeDecision(stravaSummary, [stravaSummary])).toEqual({ action: 'skip', existingId: 'strava:1' });
+    expect(mergeDecision(stravaSummary, [stravaSummary])).toEqual({
+      action: 'skip',
+      existingId: 'strava:1',
+    });
   });
 
-  it('upgrades a summary track with a full one but keeps the original identity', () => {
-    const d = mergeDecision(appleFull, [stravaSummary]);
-    expect(d.action).toBe('replace-track');
-    if (d.action !== 'replace-track') return;
-    expect(d.existingId).toBe('strava:1');
-    expect(d.merged.id).toBe('strava:1');
-    expect(d.merged.name).toBe('Morning Run');
-    expect(d.merged.trackDetail).toBe('full');
-    expect(d.merged.track).toEqual(appleFull.track);
+  it('replaces a summary copy with a recorded track from another source', () => {
+    expect(mergeDecision(appleFull, [stravaSummary])).toEqual({
+      action: 'replace',
+      existingId: 'strava:1',
+    });
   });
 
-  it('keeps the full track when a summary of the same run arrives later', () => {
+  it('keeps the recorded track when a summary of the same run arrives later', () => {
     expect(mergeDecision(stravaSummary, [appleFull])).toEqual({
       action: 'skip',
       existingId: appleFull.id,
@@ -184,13 +188,23 @@ describe('duplicates', () => {
   });
 
   it('replaces a same-id summary with its full version', () => {
-    const full = ingestActivity(parsed({ sourceId: '1', name: 'Morning Run', sport: 'run' }), 'strava', NOW + 1)!;
-    const d = mergeDecision(full, [stravaSummary]);
-    expect(d.action).toBe('replace-track');
-    if (d.action === 'replace-track') {
-      expect(d.merged.trackDetail).toBe('full');
-      expect(d.merged.importedAt).toBe(stravaSummary.importedAt);
-    }
+    const full = ingestActivity(
+      parsed({ sourceId: '1', name: 'Morning Run', sport: 'run' }),
+      'strava',
+      NOW + 1,
+    )!;
+    expect(mergeDecision(full, [stravaSummary])).toEqual({
+      action: 'replace',
+      existingId: 'strava:1',
+    });
+    expect(mergeDecision(stravaSummary, [full])).toEqual({
+      action: 'skip',
+      existingId: 'strava:1',
+    });
+  });
+
+  it('works on the lightweight form too', () => {
+    expect(mergeDecision(toLite(other), [toLite(stravaSummary)])).toEqual({ action: 'add' });
   });
 });
 

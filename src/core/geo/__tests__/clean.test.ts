@@ -47,7 +47,10 @@ describe('cleanTrack', () => {
         const a = kept[k - 1]!;
         const b = kept[k]!;
         for (let t = 0; t <= 1; t += 0.05) {
-          best = Math.min(best, haversineM(p, [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]));
+          best = Math.min(
+            best,
+            haversineM(p, [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]),
+          );
         }
       }
       expect(best).toBeLessThan(4);
@@ -218,7 +221,10 @@ describe('cleanTrack', () => {
   });
 
   it('collapses standing still into (almost) nothing', () => {
-    const still: XY[] = Array.from({ length: 300 }, (_, i) => [Math.sin(i) * 0.7, Math.cos(i * 1.3) * 0.7]);
+    const still: XY[] = Array.from({ length: 300 }, (_, i) => [
+      Math.sin(i) * 0.7,
+      Math.cos(i * 1.3) * 0.7,
+    ]);
     const out = cleanTrack([raw(still)], 'full', 'run');
     expect(out.pointCount).toBeLessThanOrEqual(3);
   });

@@ -1,0 +1,91 @@
+/**
+ * What the Strava plugin remembers, all of it in this browser's localStorage and nowhere else.
+ *
+ * The Client ID and Client Secret belong to the user's own Strava API application ("bring your own
+ * key"): Strava's OAuth needs the secret to trade a sign-in code for a token, and a page with no
+ * server has nowhere to keep one of its own.
+ */
+export interface StravaSession {
+  clientId: string;
+  clientSecret: string;
+  accessToken?: string;
+  refreshToken?: string;
+  /** Epoch seconds. */
+  expiresAt?: number;
+  athleteName?: string;
+  /** Scopes Strava says were granted, comma separated. */
+  scope?: string;
+  /** Epoch ms of the last completed sync. */
+  lastSyncAt?: number;
+  /** The API address that last worked (Strava is moving hosts in 2027). */
+  apiBase?: string;
+  /** An address typed in by the user under Advanced; tried first when set. */
+  customApiBase?: string;
+}
+
+const KEY = 'rilling.strava.v1';
+const PENDING_KEY = 'rilling.strava.pending';
+
+export function loadSession(): StravaSession | null {
+  try {
+    const text = localStorage.getItem(KEY);
+    if (!text) return null;
+    const s = JSON.parse(text) as StravaSession;
+    return s && typeof s.clientId === 'string' && typeof s.clientSecret === 'string' ? s : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveSession(session: StravaSession | null): void {
+  try {
+    if (session) localStorage.setItem(KEY, JSON.stringify(session));
+    else localStorage.removeItem(KEY);
+  } catch {
+    // Storage unavailable: the connection will not survive a reload, nothing else breaks.
+  }
+}
+
+/** Read-modify-write so two tabs do not clobber each other's fields. */
+export function patchSession(patch: Partial<StravaSession>): StravaSession | null {
+  const current = loadSession();
+  if (!current) return null;
+  const next = { ...current, ...patch };
+  for (const key of Object.keys(next) as (keyof StravaSession)[]) {
+    if (next[key] === undefined) delete next[key];
+  }
+  saveSession(next);
+  return next;
+}
+
+export function isConnected(session: StravaSession | null): boolean {
+  return !!session?.refreshToken;
+}
+
+/** A sign-in that has been started and not yet finished: the anti-forgery value we expect back. */
+export interface PendingSignIn {
+  state: string;
+  startedAt: number;
+}
+
+const PENDING_MAX_AGE_MS = 30 * 60_000;
+
+export function loadPending(): PendingSignIn | null {
+  try {
+    const p = JSON.parse(localStorage.getItem(PENDING_KEY) ?? 'null') as PendingSignIn | null;
+    if (!p || typeof p.state !== 'string' || Date.now() - p.startedAt > PENDING_MAX_AGE_MS)
+      return null;
+    return p;
+  } catch {
+    return null;
+  }
+}
+
+export function savePending(pending: PendingSignIn | null): void {
+  try {
+    if (pending) localStorage.setItem(PENDING_KEY, JSON.stringify(pending));
+    else localStorage.removeItem(PENDING_KEY);
+  } catch {
+    // see saveSession
+  }
+}

@@ -1,0 +1,319 @@
+import { useState } from 'react';
+import { useApp } from '../data/store';
+import {
+  beginConnect,
+  disconnectStrava,
+  dismissStrandedCode,
+  forgetStrava,
+  saveCredentials,
+  setCustomApiBase,
+  storedCredentials,
+  stravaSetupInfo,
+  submitPastedCode,
+  syncStrava,
+} from '../sources/strava';
+import { relativeTimeText } from './format';
+import { IconCheck, IconSync } from './icons';
+
+function CopyField({ label, value }: { label: string; value: string }) {
+  const [copied, setCopied] = useState(false);
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1800);
+    } catch {
+      // Clipboard blocked: the text is on screen and can be selected by hand.
+    }
+  };
+  return (
+    <div className="copyfield">
+      <span className="copyfield-label">{label}</span>
+      <code>{value}</code>
+      <button className="btn small" onClick={() => void copy()}>
+        {copied ? <IconCheck size={15} /> : null}
+        {copied ? 'Copied' : 'Copy'}
+      </button>
+    </div>
+  );
+}
+
+/**
+ * The way in for a sign-in that finished somewhere else. When Rilling is installed on an iPhone
+ * home screen, Strava's page can end up in Safari, which shares nothing with the installed app:
+ * that window shows a code (see StrandedCode below) and this is where it goes.
+ */
+function PasteCode({ waiting }: { waiting: boolean }) {
+  const [code, setCode] = useState('');
+  const form = (
+    <form
+      className="inline-form"
+      onSubmit={(e) => {
+        e.preventDefault();
+        void submitPastedCode(code).then(() => setCode(''));
+      }}
+    >
+      <input
+        type="text"
+        value={code}
+        onChange={(e) => setCode(e.target.value)}
+        placeholder="Sign-in code or link"
+        aria-label="Sign-in code or link"
+        autoCapitalize="off"
+        autoCorrect="off"
+        spellCheck={false}
+      />
+      <button className="btn" type="submit" disabled={!code.trim()}>
+        Use code
+      </button>
+    </form>
+  );
+  if (waiting) {
+    return (
+      <div className="note">
+        <p>
+          <strong>Waiting for Strava.</strong> If the sign-in finished in Safari or another window
+          and showed you a code, paste it here. It expires within minutes.
+        </p>
+        {form}
+      </div>
+    );
+  }
+  return (
+    <details className="more">
+      <summary>Signed in at Strava but still not connected?</summary>
+      <p>
+        If Rilling is installed on your home screen, Strava&rsquo;s sign-in can open in the browser
+        instead and show you a code. Paste it here.
+      </p>
+      {form}
+    </details>
+  );
+}
+
+function Setup({ onDone }: { onDone: () => void }) {
+  const info = stravaSetupInfo();
+  const stored = storedCredentials();
+  const [clientId, setClientId] = useState(stored.clientId);
+  const [clientSecret, setClientSecret] = useState(stored.clientSecret);
+  const [problem, setProblem] = useState<string | null>(null);
+  return (
+    <div className="setup">
+      <p className="note">
+        Heads-up: since June 2026 Strava only lets a personal API application read activities while
+        your Strava account has a subscription. Without one, use the Strava export file further
+        down: it is free and more detailed.
+      </p>
+      <ol className="steps">
+        <li>
+          Open{' '}
+          <a href="https://www.strava.com/settings/api" target="_blank" rel="noreferrer noopener">
+            strava.com/settings/api
+          </a>{' '}
+          and create an application. Name and category are up to you (Strava asks you not to put
+          &ldquo;Strava&rdquo; in the name). These two fields matter:
+          <CopyField label="Website" value={info.website} />
+          <CopyField label="Authorization Callback Domain" value={info.callbackDomain} />
+        </li>
+        <li>
+          Copy the two keys from the page Strava shows next:
+          <label className="field">
+            <span>Client ID</span>
+            <input
+              inputMode="numeric"
+              value={clientId}
+              onChange={(e) => setClientId(e.target.value)}
+              autoComplete="off"
+              placeholder="e.g. 123456"
+            />
+          </label>
+          <label className="field">
+            <span>Client Secret</span>
+            <input
+              type="password"
+              value={clientSecret}
+              onChange={(e) => setClientSecret(e.target.value)}
+              autoComplete="off"
+              placeholder="40 letters and digits"
+            />
+          </label>
+        </li>
+      </ol>
+      {problem && <p className="error-text">{problem}</p>}
+      <div className="row">
+        <button
+          className="btn strava"
+          onClick={() => {
+            const error = saveCredentials(clientId, clientSecret);
+            setProblem(error);
+            if (!error) {
+              onDone();
+              beginConnect();
+            }
+          }}
+        >
+          Connect with Strava
+        </button>
+        <button className="btn quiet" onClick={onDone}>
+          Cancel
+        </button>
+      </div>
+      <p className="fineprint">
+        The keys are saved in this browser only and are sent to Strava and nowhere else. They let
+        this copy of Rilling read your activities; it never writes to Strava.
+      </p>
+    </div>
+  );
+}
+
+function Advanced() {
+  const [base, setBase] = useState(storedCredentials().customApiBase);
+  const [confirm, setConfirm] = useState(false);
+  return (
+    <details className="more">
+      <summary>Advanced</summary>
+      <label className="field">
+        <span>Strava API address (leave empty for the standard one)</span>
+        <input
+          type="url"
+          value={base}
+          placeholder="https://www.strava.com/api/v3"
+          onChange={(e) => setBase(e.target.value)}
+          onBlur={() => setCustomApiBase(base)}
+        />
+      </label>
+      <p className="fineprint">
+        Strava is moving its API to a new address during 2027. Rilling tries the new ones by itself;
+        this box is for the day that is not enough.
+      </p>
+      {confirm ? (
+        <button className="btn danger" onClick={() => void forgetStrava()}>
+          Really forget my Strava keys
+        </button>
+      ) : (
+        <button className="btn quiet" onClick={() => setConfirm(true)}>
+          Forget my Strava keys
+        </button>
+      )}
+    </details>
+  );
+}
+
+export function StravaSection() {
+  const strava = useApp((s) => s.strava);
+  const busy = useApp((s) => s.job !== null);
+  const [setup, setSetup] = useState(false);
+
+  return (
+    <section className="card">
+      <h3>Strava</h3>
+      {setup ? (
+        <Setup onDone={() => setSetup(false)} />
+      ) : strava.connected ? (
+        <>
+          <p>
+            Connected{strava.athleteName ? ` as ${strava.athleteName}` : ''}.{' '}
+            {strava.lastSyncAt
+              ? `Last sync ${relativeTimeText(strava.lastSyncAt, Date.now())}.`
+              : 'Not synced yet.'}
+          </p>
+          {strava.error && <p className="error-text">{strava.error}</p>}
+          <div className="row">
+            <button
+              className="btn primary"
+              onClick={() => void syncStrava()}
+              disabled={busy || strava.syncing}
+            >
+              <IconSync size={18} /> {strava.syncing ? 'Syncing…' : 'Sync now'}
+            </button>
+            <button
+              className="btn quiet"
+              onClick={() => void disconnectStrava()}
+              disabled={strava.syncing}
+            >
+              Disconnect
+            </button>
+          </div>
+          <p className="fineprint">
+            New runs arrive each time you open Rilling. Strava&rsquo;s rules let data fetched this
+            way be kept for seven days, so synced runs are re-fetched at every sync and cleared
+            after a week without one, or when you disconnect. Runs imported from files are kept for
+            good and replace their synced copies.
+          </p>
+          <Advanced />
+        </>
+      ) : strava.configured ? (
+        <>
+          <p>Your Strava keys are saved. Sign in to fetch your runs.</p>
+          {strava.error && <p className="error-text">{strava.error}</p>}
+          <div className="row">
+            <button className="btn strava" onClick={beginConnect} disabled={strava.syncing}>
+              {strava.syncing ? 'Connecting…' : 'Connect with Strava'}
+            </button>
+            <button className="btn quiet" onClick={() => setSetup(true)}>
+              Change keys
+            </button>
+          </div>
+          <PasteCode waiting={strava.awaitingCode} />
+          <Advanced />
+        </>
+      ) : (
+        <>
+          <p>
+            Fetch your runs straight from Strava and pick up new ones automatically. Takes about
+            five minutes to set up, once: Strava wants every personal app to register for its own
+            keys.
+          </p>
+          <div className="row">
+            <button className="btn strava" onClick={() => setSetup(true)}>
+              Set up Strava
+            </button>
+          </div>
+        </>
+      )}
+      <p className="powered">Powered by Strava</p>
+    </section>
+  );
+}
+
+/**
+ * Shown instead of the app when Strava sent the browser back to a window that did not start the
+ * sign-in: the code has to be carried to the window (the installed app) that did.
+ */
+export function StrandedCode({ code }: { code: string }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <div className="stranded">
+      <div className="stranded-card glass">
+        <h1>One more step</h1>
+        <p>
+          Strava signed you in, but in a different window from the one where you pressed
+          &ldquo;Connect&rdquo;. This happens when Rilling is installed on your home screen.
+        </p>
+        <p>
+          Copy this code, go back to the Rilling app (close Strava&rsquo;s page there if it is still
+          showing), open <strong>Add runs</strong> and paste it into the box under{' '}
+          <strong>Strava</strong>.
+        </p>
+        <code className="stranded-code">{code}</code>
+        <div className="row">
+          <button
+            className="btn primary"
+            onClick={() =>
+              void navigator.clipboard.writeText(code).then(
+                () => setCopied(true),
+                () => undefined,
+              )
+            }
+          >
+            {copied ? 'Copied' : 'Copy code'}
+          </button>
+          <button className="btn quiet" onClick={dismissStrandedCode}>
+            Stay in this window
+          </button>
+        </div>
+        <p className="fineprint">The code works once and expires within minutes.</p>
+      </div>
+    </div>
+  );
+}

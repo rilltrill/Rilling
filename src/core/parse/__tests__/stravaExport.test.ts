@@ -1,0 +1,1346 @@
+import { gzipSync, strToU8, zipSync } from 'fflate';
+import type { Zippable } from 'fflate';
+import { describe, expect, it } from 'vitest';
+import type { ParsedActivity, SourceKind } from '../../types';
+import { importStravaExport, isStravaExport } from '../stravaExport';
+import type { ImportProgress, ImportSink, ImportSkip, ZipArchive, ZipEntry } from '../types';
+import { ZipError, openZip } from '../zip';
+
+// Nothing is mocked here: archives are built in memory, opened with the real ZIP reader and their
+// members go through the real GPX, TCX and FIT parsers, because the point of this importer is how
+// those pieces fit together.
+
+// ---------------------------------------------------------------------------------------------
+// Recordings
+// ---------------------------------------------------------------------------------------------
+
+interface GpxOptions {
+  /** ISO time of the first point; one point per second after it. Omit for a file without times. */
+  start?: string;
+  points?: number;
+  name?: string;
+  type?: string;
+}
+
+function gpx(opts: GpxOptions = {}): string {
+  const startMs = opts.start === undefined ? undefined : Date.parse(opts.start);
+  let points = '';
+  for (let i = 0; i < (opts.points ?? 4); i++) {
+    const time =
+      startMs === undefined ? '' : `<time>${new Date(startMs + i * 1000).toISOString()}</time>`;
+    points += `<trkpt lat="${(48.1 + i * 0.0001).toFixed(4)}" lon="${(11.5 + i * 0.0001).toFixed(4)}">${time}</trkpt>`;
+  }
+  const name = opts.name === undefined ? '' : `<name>${opts.name}</name>`;
+  const type = opts.type === undefined ? '' : `<type>${opts.type}</type>`;
+  return (
+    '<?xml version="1.0" encoding="UTF-8"?>\n' +
+    '<gpx version="1.1" creator="test" xmlns="http://www.topografix.com/GPX/1/1">' +
+    `<trk>${name}${type}<trkseg>${points}</trkseg></trk></gpx>\n`
+  );
+}
+
+interface TcxActivity {
+  /** ISO time: the activity's <Id> and the time of its first point. */
+  start: string;
+  points?: number;
+  sport?: string;
+  distanceM?: number;
+  seconds?: number;
+}
+
+function tcx(...activities: TcxActivity[]): string {
+  const body = activities
+    .map((a) => {
+      const startMs = Date.parse(a.start);
+      let points = '';
+      for (let i = 0; i < (a.points ?? 4); i++) {
+        points +=
+          `<Trackpoint><Time>${new Date(startMs + i * 1000).toISOString()}</Time>` +
+          `<Position><LatitudeDegrees>${(52.1 + i * 0.0001).toFixed(4)}</LatitudeDegrees>` +
+          `<LongitudeDegrees>${(4.5 + i * 0.0001).toFixed(4)}</LongitudeDegrees></Position></Trackpoint>`;
+      }
+      const totals =
+        (a.seconds === undefined ? '' : `<TotalTimeSeconds>${a.seconds}</TotalTimeSeconds>`) +
+        (a.distanceM === undefined ? '' : `<DistanceMeters>${a.distanceM}</DistanceMeters>`);
+      return (
+        `<Activity Sport="${a.sport ?? 'Running'}"><Id>${a.start}</Id>` +
+        `<Lap StartTime="${a.start}">${totals}<Track>${points}</Track></Lap></Activity>`
+      );
+    })
+    .join('');
+  // The run of spaces in front is how Strava's own exported TCX files begin.
+  return (
+    '          <?xml version="1.0" encoding="UTF-8"?>\n' +
+    '<TrainingCenterDatabase xmlns="http://www.garmin.com/xmlschemas/TrainingCenterDatabase/v2">' +
+    `<Activities>${body}</Activities></TrainingCenterDatabase>\n`
+  );
+}
+
+/** Seconds from the Unix epoch (1970) to the FIT epoch (1989-12-31). */
+const FIT_EPOCH_S = 631065600;
+
+interface FitOptions {
+  /** ISO time of the first record; one record per second after it. */
+  start: string;
+  points?: number;
+  /** FIT sport number: 1 running, 2 cycling. */
+  sport?: number;
+  /** False for an indoor recording: records carry the "no position" filler. */
+  positions?: boolean;
+}
+
+/** A minimal FIT file: 12-byte header, records (timestamp, lat, lng) and one session. */
+function fit(opts: FitOptions): Uint8Array {
+  const u32 = (v: number) => [v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 0xff];
+  const fitStart = Date.parse(opts.start) / 1000 - FIT_EPOCH_S;
+  const points = opts.points ?? 4;
+  // definition: local type 0, little endian, global 20 (record): timestamp, lat, lng
+  const messages = [0x40, 0, 0, 20, 0, 3, 253, 4, 0x86, 0, 4, 0x85, 1, 4, 0x85];
+  for (let i = 0; i < points; i++) {
+    const hasPosition = opts.positions !== false;
+    messages.push(
+      0,
+      ...u32(fitStart + i),
+      ...u32(hasPosition ? 573_000_000 + i * 1000 : 0x7fffffff),
+      ...u32(hasPosition ? 137_000_000 + i * 1000 : 0x7fffffff),
+    );
+  }
+  // definition: local type 1, global 18 (session): sport; then one session message
+  messages.push(0x41, 0, 0, 18, 0, 1, 5, 1, 0x00, 1, opts.sport ?? 1);
+  const header = [12, 0x20, 0x54, 0x08, ...u32(messages.length), 0x2e, 0x46, 0x49, 0x54];
+  return Uint8Array.from([...header, ...messages, 0, 0]); // the checksum is not checked
+}
+
+// ---------------------------------------------------------------------------------------------
+// activities.csv
+// ---------------------------------------------------------------------------------------------
+
+/** The columns of a real export that matter here, in their real order (a real one has 100 more). */
+const ENGLISH_HEADER = [
+  'Activity ID',
+  'Activity Date',
+  'Activity Name',
+  'Activity Type',
+  'Activity Description',
+  'Elapsed Time',
+  'Distance',
+  'Max Heart Rate',
+  'Relative Effort',
+  'Commute',
+  'Activity Private Note',
+  'Activity Gear',
+  'Filename',
+  'Athlete Weight',
+  'Bike Weight',
+  'Elapsed Time',
+  'Moving Time',
+  'Distance',
+  'Max Speed',
+] as const;
+
+/** The same columns as an account set to German gets them. */
+const GERMAN_HEADER = [
+  'Aktivitäts-ID',
+  'Aktivitätsdatum',
+  'Name der Aktivität',
+  'Aktivitätsart',
+  'Beschreibung der Aktivität',
+  'Verstrichene Zeit',
+  'Distanz',
+  'Max. Herzfrequenz',
+  'Relative Anstrengung',
+  'Arbeitsweg',
+  'Private Notiz zur Aktivität',
+  'Ausrüstung',
+  'Dateiname',
+  'Gewicht des Athleten',
+  'Fahrradgewicht',
+  'Verstrichene Zeit',
+  'Bewegungszeit',
+  'Distanz',
+  'Höchstgeschwindigkeit',
+] as const;
+
+interface Row {
+  id?: string;
+  date?: string;
+  name?: string;
+  type?: string;
+  description?: string;
+  /** First block: what the website shows (seconds, kilometres). */
+  shownElapsed?: string;
+  shownDistance?: string;
+  file?: string;
+  /** Second block: seconds and metres. */
+  elapsed?: string;
+  moving?: string;
+  distance?: string;
+}
+
+/** The cells of one row, in the order of the two headers above. */
+function cells(row: Row): string[] {
+  return [
+    row.id ?? '',
+    row.date ?? '',
+    row.name ?? '',
+    row.type ?? '',
+    row.description ?? '',
+    row.shownElapsed ?? '',
+    row.shownDistance ?? '',
+    '',
+    '',
+    'false',
+    '',
+    '',
+    row.file ?? '',
+    '',
+    '',
+    row.elapsed ?? '',
+    row.moving ?? '',
+    row.distance ?? '',
+    '',
+  ];
+}
+
+/** Writes CSV the way RFC 4180 asks for: quotes only where needed, doubled inside. */
+function csvText(lines: readonly (readonly string[])[], lineBreak = '\n'): string {
+  return (
+    lines
+      .map((line) =>
+        line.map((c) => (/[",\r\n]/.test(c) ? `"${c.replace(/"/g, '""')}"` : c)).join(','),
+      )
+      .join(lineBreak) + lineBreak
+  );
+}
+
+function englishCsv(...rows: Row[]): string {
+  return csvText([ENGLISH_HEADER, ...rows.map(cells)]);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Archives and sinks
+// ---------------------------------------------------------------------------------------------
+
+type Files = Record<string, string | Uint8Array>;
+
+async function archive(files: Files, opts: { stored?: boolean } = {}): Promise<ZipArchive> {
+  const zippable: Zippable = {};
+  for (const [name, content] of Object.entries(files)) {
+    const bytes = typeof content === 'string' ? strToU8(content) : content;
+    zippable[name] = opts.stored ? [bytes, { level: 0 }] : bytes;
+  }
+  return openZip(new Blob([zipSync(zippable).slice()]));
+}
+
+/** The same archive, with a note of every member that is opened. */
+function watched(zip: ZipArchive): { zip: ZipArchive; opened: string[] } {
+  const opened: string[] = [];
+  return {
+    opened,
+    zip: {
+      entries: zip.entries,
+      read(entry) {
+        opened.push(entry.name);
+        return zip.read(entry);
+      },
+      stream(entry, onChunk) {
+        opened.push(entry.name);
+        return zip.stream(entry, onChunk);
+      },
+    },
+  };
+}
+
+interface Recorder {
+  sink: ImportSink;
+  activities: ParsedActivity[];
+  sources: SourceKind[];
+  skips: ImportSkip[];
+  progress: ImportProgress[];
+}
+
+function recorder(overrides: Partial<ImportSink> = {}): Recorder {
+  const rec: Recorder = {
+    activities: [],
+    sources: [],
+    skips: [],
+    progress: [],
+    sink: {
+      activity(parsed, source) {
+        rec.activities.push(parsed);
+        rec.sources.push(source);
+      },
+      skip(skip) {
+        rec.skips.push(skip);
+      },
+      progress(progress) {
+        rec.progress.push(progress);
+      },
+      ...overrides,
+    },
+  };
+  return rec;
+}
+
+async function run(files: Files, overrides: Partial<ImportSink> = {}): Promise<Recorder> {
+  const rec = recorder(overrides);
+  await importStravaExport(await archive(files), rec.sink);
+  return rec;
+}
+
+function pointCount(activity: ParsedActivity): number {
+  return activity.segments.reduce((n, s) => n + s.lat.length, 0);
+}
+
+/** What matters about an emitted activity, small enough to compare at a glance. */
+function brief(activity: ParsedActivity) {
+  return {
+    id: activity.sourceId,
+    name: activity.name,
+    sport: activity.sport,
+    start:
+      activity.startTime === undefined ? undefined : new Date(activity.startTime).toISOString(),
+    distanceM: activity.distanceM,
+    durationS: activity.durationS,
+    points: pointCount(activity),
+  };
+}
+
+const utc = (iso: string) => new Date(iso).toISOString();
+
+// ---------------------------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------------------------
+
+describe('isStravaExport', () => {
+  const names = async (...members: string[]) =>
+    archive(Object.fromEntries(members.map((m) => [m, m.endsWith('/') ? new Uint8Array(0) : 'x'])));
+
+  it('recognises activities.csv next to a filled activities folder', async () => {
+    expect(isStravaExport(await names('activities.csv', 'activities/1.fit.gz'))).toBe(true);
+    expect(
+      isStravaExport(
+        await names(
+          'profile.csv',
+          'media/a.jpg',
+          'routes/1.gpx',
+          'activities/1.gpx',
+          'activities.csv',
+        ),
+      ),
+    ).toBe(true);
+  });
+
+  it('accepts one folder around everything, and ignores the case of the two names', async () => {
+    expect(
+      isStravaExport(await names('export_123/activities.csv', 'export_123/activities/1.fit.gz')),
+    ).toBe(true);
+    expect(isStravaExport(await names('Activities.CSV', 'ACTIVITIES/1.fit.gz'))).toBe(true);
+    expect(
+      isStravaExport(await names('My Export/Activities.csv', 'my export/Activities/1.gpx')),
+    ).toBe(true);
+  });
+
+  it('wants both the table and at least one file in the folder', async () => {
+    expect(isStravaExport(await names('activities.csv'))).toBe(false);
+    expect(isStravaExport(await names('activities/1.fit.gz', 'activities/2.gpx'))).toBe(false);
+    expect(isStravaExport(await names('activities.csv', 'activities/'))).toBe(false);
+    expect(isStravaExport(await names('activities.csv', 'media/1.jpg', 'routes/1.gpx'))).toBe(
+      false,
+    );
+    expect(isStravaExport(await names('run1.gpx', 'run2.gpx'))).toBe(false);
+    expect(isStravaExport(await names('readme.txt'))).toBe(false);
+  });
+
+  it('wants them next to each other, no more than one folder deep', async () => {
+    expect(isStravaExport(await names('a/activities.csv', 'b/activities/1.gpx'))).toBe(false);
+    expect(isStravaExport(await names('activities.csv', 'old/activities/1.gpx'))).toBe(false);
+    expect(isStravaExport(await names('a/b/activities.csv', 'a/b/activities/1.gpx'))).toBe(false);
+    expect(isStravaExport(await names('my-activities.csv', 'activities/1.gpx'))).toBe(false);
+  });
+
+  it('is not fooled by what macOS adds to a hand-made archive', async () => {
+    expect(
+      isStravaExport(
+        await names('__MACOSX/activities.csv', '__MACOSX/activities/._1.gpx', 'notes.txt'),
+      ),
+    ).toBe(false);
+    expect(isStravaExport(await names('activities.csv', 'activities/.DS_Store'))).toBe(false);
+    expect(
+      isStravaExport(
+        await names(
+          '__MACOSX/export_9/._activities.csv',
+          '__MACOSX/export_9/activities/._1.gpx',
+          'export_9/.DS_Store',
+          'export_9/activities.csv',
+          'export_9/activities/1.gpx',
+        ),
+      ),
+    ).toBe(true);
+  });
+
+  it('copes with an archive that has no members', async () => {
+    expect(isStravaExport(await archive({}))).toBe(false);
+  });
+});
+
+describe('importStravaExport: an English export', () => {
+  it('imports gzipped and plain files of all three formats', async () => {
+    const rec = await run({
+      'activities.csv': englishCsv(
+        { id: '1001', name: 'Plain GPX', type: 'Run', file: 'activities/1001.gpx' },
+        { id: '1002', name: 'Zipped GPX', type: 'Trail Run', file: 'activities/1002.gpx.gz' },
+        { id: '1003', name: 'Plain TCX', type: 'Ride', file: 'activities/1003.tcx' },
+        { id: '1004', name: 'Zipped TCX', type: 'Walk', file: 'activities/1004.tcx.gz' },
+        { id: '1005', name: 'Plain FIT', type: 'Hike', file: 'activities/1005.fit' },
+        { id: '1006', name: 'Zipped FIT', type: 'Run', file: 'activities/1006.fit.gz' },
+      ),
+      'profile.csv': 'Athlete ID\n42\n',
+      'activities/1001.gpx': gpx({ start: '2025-01-01T07:00:01Z', points: 3 }),
+      'activities/1002.gpx.gz': gzipSync(
+        strToU8(gpx({ start: '2025-01-02T07:00:02Z', points: 4 })),
+      ),
+      'activities/1003.tcx': tcx({ start: '2025-01-03T07:00:03Z', points: 5 }),
+      'activities/1004.tcx.gz': gzipSync(
+        strToU8(tcx({ start: '2025-01-04T07:00:04Z', points: 6 })),
+      ),
+      'activities/1005.fit': fit({ start: '2025-01-05T07:00:05Z', points: 7 }),
+      'activities/1006.fit.gz': gzipSync(fit({ start: '2025-01-06T07:00:06Z', points: 8 })),
+    });
+
+    expect(rec.skips).toEqual([]);
+    expect(rec.activities.map(brief)).toEqual([
+      {
+        id: '1001',
+        name: 'Plain GPX',
+        sport: 'run',
+        start: utc('2025-01-01T07:00:01Z'),
+        points: 3,
+      },
+      {
+        id: '1002',
+        name: 'Zipped GPX',
+        sport: 'trail-run',
+        start: utc('2025-01-02T07:00:02Z'),
+        points: 4,
+      },
+      {
+        id: '1003',
+        name: 'Plain TCX',
+        sport: 'ride',
+        start: utc('2025-01-03T07:00:03Z'),
+        points: 5,
+      },
+      {
+        id: '1004',
+        name: 'Zipped TCX',
+        sport: 'walk',
+        start: utc('2025-01-04T07:00:04Z'),
+        points: 6,
+      },
+      {
+        id: '1005',
+        name: 'Plain FIT',
+        sport: 'hike',
+        start: utc('2025-01-05T07:00:05Z'),
+        points: 7,
+      },
+      {
+        id: '1006',
+        name: 'Zipped FIT',
+        sport: 'run',
+        start: utc('2025-01-06T07:00:06Z'),
+        points: 8,
+      },
+    ]);
+    expect(rec.sources).toEqual(Array(6).fill('strava'));
+    for (const activity of rec.activities) {
+      expect(activity.detail).toBe('full');
+      expect(activity.externalUrl).toBe(`https://www.strava.com/activities/${activity.sourceId}`);
+    }
+  });
+
+  it('reads members that are stored without compression just the same', async () => {
+    const rec = recorder();
+    const zip = await archive(
+      {
+        'activities.csv': englishCsv(
+          { id: '1', type: 'Run', file: 'activities/1.gpx' },
+          { id: '2', type: 'Run', file: 'activities/2.fit.gz' },
+        ),
+        'activities/1.gpx': gpx({ start: '2025-02-01T10:00:00Z' }),
+        'activities/2.fit.gz': gzipSync(fit({ start: '2025-02-02T10:00:00Z' })),
+      },
+      { stored: true },
+    );
+    await importStravaExport(zip, rec.sink);
+    expect(rec.skips).toEqual([]);
+    expect(rec.activities.map((a) => [a.sourceId, pointCount(a)])).toEqual([
+      ['1', 4],
+      ['2', 4],
+    ]);
+  });
+
+  it('keeps ids of any length exactly as written', async () => {
+    const rec = await run({
+      'activities.csv': englishCsv(
+        { id: '9007199254740993', type: 'Run', file: 'activities/a.gpx' },
+        { id: '12345678901234567890123', type: 'Run', file: 'activities/a.gpx' },
+        { id: ' 98765432109876543210 ', name: 'No file' },
+      ),
+      'activities/a.gpx': gpx({ start: '2025-02-01T10:00:00Z' }),
+    });
+    expect(rec.activities.map((a) => a.sourceId)).toEqual([
+      '9007199254740993',
+      '12345678901234567890123',
+      '98765432109876543210',
+    ]);
+    expect(rec.activities.map((a) => a.externalUrl)).toEqual([
+      'https://www.strava.com/activities/9007199254740993',
+      'https://www.strava.com/activities/12345678901234567890123',
+      'https://www.strava.com/activities/98765432109876543210',
+    ]);
+  });
+
+  it('takes name and type from the table, and falls back to the file for both', async () => {
+    const file = gpx({ start: '2025-03-01T08:00:00Z', name: 'Name in the file', type: 'cycling' });
+    const rec = await run({
+      'activities.csv': englishCsv(
+        { id: '1', name: 'Name in the table', type: 'Run', file: 'activities/1.gpx' },
+        { id: '2', name: '', type: '', file: 'activities/1.gpx' },
+        { id: '3', name: 'Odd type', type: 'Quidditch', file: 'activities/1.gpx' },
+        { id: '4', name: 'Not on real ground', type: 'Virtual Ride', file: 'activities/1.gpx' },
+        // Neither says anything: both are left for the engine to fill in.
+        { id: '5', name: '', type: '', file: 'activities/555.gpx' },
+      ),
+      'activities/1.gpx': file,
+      'activities/555.gpx': gpx({ start: '2025-03-01T08:00:00Z' }),
+    });
+    expect(rec.activities.map((a) => [a.sourceId, a.name, a.sport])).toEqual([
+      ['1', 'Name in the table', 'run'],
+      ['2', 'Name in the file', 'ride'],
+      ['3', 'Odd type', 'ride'],
+      ['4', 'Not on real ground', 'other'],
+      ['5', undefined, undefined],
+    ]);
+  });
+
+  it('prefers the start time of the recording over the Activity Date column', async () => {
+    const rec = await run({
+      'activities.csv': englishCsv(
+        {
+          id: '1',
+          date: 'Jan 5, 2025, 6:30:00 PM',
+          type: 'Run',
+          file: 'activities/timed.gpx',
+        },
+        {
+          id: '2',
+          date: 'Jan 5, 2025, 6:30:00 PM',
+          type: 'Run',
+          file: 'activities/untimed.gpx',
+        },
+        { id: '3', date: 'Dec 31, 2024, 12:00:00 AM', type: 'Workout' },
+        { id: '4', date: 'not a date', type: 'Run', file: 'activities/untimed.gpx' },
+      ),
+      'activities/timed.gpx': gpx({ start: '2025-01-05T18:30:09Z' }),
+      'activities/untimed.gpx': gpx(),
+    });
+    expect(rec.activities.map((a) => [a.sourceId, a.startTime])).toEqual([
+      ['1', Date.parse('2025-01-05T18:30:09Z')],
+      ['2', Date.parse('2025-01-05T18:30:00Z')],
+      ['3', Date.parse('2024-12-31T00:00:00Z')],
+      ['4', undefined],
+    ]);
+  });
+
+  it('uses the LAST Distance and Elapsed Time columns, and Moving Time before either', async () => {
+    const recording = tcx({ start: '2025-04-01T06:00:00Z', distanceM: 4990, seconds: 1490 });
+    const rec = await run({
+      'activities.csv': englishCsv(
+        {
+          id: '1',
+          file: 'activities/1.tcx',
+          shownElapsed: '1600',
+          shownDistance: '5.01',
+          elapsed: '1620.0',
+          moving: '1500.5',
+          distance: '5012.3',
+        },
+        // No moving time: the later of the two elapsed times.
+        {
+          id: '2',
+          file: 'activities/1.tcx',
+          shownElapsed: '1600',
+          shownDistance: '5.01',
+          elapsed: '1620.0',
+          distance: '5012.3',
+        },
+        // Nothing usable in the second block: what the recording says, not the first block.
+        {
+          id: '3',
+          file: 'activities/1.tcx',
+          shownElapsed: '1600',
+          shownDistance: '5.01',
+          elapsed: '0',
+          moving: '',
+          distance: '0.0',
+        },
+        { id: '4', file: 'activities/1.tcx', moving: 'n/a', distance: '5,012.3' },
+        // No file to fall back on.
+        { id: '5', moving: '1800', distance: '6000' },
+        { id: '6' },
+      ),
+      'activities/1.tcx': recording,
+    });
+    expect(rec.activities.map((a) => [a.sourceId, a.distanceM, a.durationS])).toEqual([
+      ['1', 5012.3, 1500.5],
+      ['2', 5012.3, 1620],
+      ['3', 4990, 1490],
+      ['4', 4990, 1490],
+      ['5', 6000, 1800],
+      ['6', undefined, undefined],
+    ]);
+  });
+
+  it('does not trust a single Distance column, whose unit is unknown', async () => {
+    const rec = await run({
+      'activities.csv': csvText([
+        ['Activity ID', 'Activity Name', 'Activity Type', 'Elapsed Time', 'Distance', 'Filename'],
+        ['1', 'Short table', 'Run', '1600', '5.01', 'activities/1.tcx'],
+        ['2', 'No file', 'Run', '1700', '6.2', ''],
+      ]),
+      'activities/1.tcx': tcx({ start: '2025-04-01T06:00:00Z', distanceM: 4990, seconds: 1490 }),
+    });
+    expect(rec.activities.map((a) => [a.sourceId, a.name, a.distanceM, a.durationS])).toEqual([
+      ['1', 'Short table', 4990, 1600],
+      ['2', 'No file', undefined, 1700],
+    ]);
+  });
+
+  it('finds the columns whatever the case and spacing of the titles', async () => {
+    const rec = await run({
+      'activities.csv': csvText([
+        ['filename', ' ACTIVITY  NAME ', 'activity id', 'Activity type'],
+        ['activities/1.gpx', 'Reordered', '77', 'Hike'],
+      ]),
+      'activities/1.gpx': gpx({ start: '2025-04-01T06:00:00Z' }),
+    });
+    expect(rec.activities.map(brief)).toEqual([
+      { id: '77', name: 'Reordered', sport: 'hike', start: utc('2025-04-01T06:00:00Z'), points: 4 },
+    ]);
+  });
+
+  it('keeps names with commas, quotes and line breaks in one piece', async () => {
+    const description =
+      'Felt great, mostly.\r\nSecond line with "quotes", commas, and a trailing quote"\n\n' +
+      '99,Jan 1, 2020, 1:00:00 AM,Fake row,Run,,,,,,,,,activities/1.gpx';
+    const rec = await run({
+      'activities.csv': englishCsv(
+        {
+          id: '1',
+          name: 'Lunch "Run", part 2\nwith a second line',
+          type: 'Run',
+          description,
+          file: 'activities/1.gpx',
+        },
+        { id: '2', name: '"Quoted"', type: 'Ride', description: '"', file: 'activities/1.gpx' },
+        { id: '3', name: ',', type: 'Walk', description: ',\n,', file: 'activities/1.gpx' },
+      ),
+      'activities/1.gpx': gpx({ start: '2025-04-01T06:00:00Z' }),
+    });
+    expect(rec.skips).toEqual([]);
+    expect(rec.activities.map((a) => [a.sourceId, a.name, a.sport])).toEqual([
+      ['1', 'Lunch "Run", part 2 with a second line', 'run'],
+      ['2', '"Quoted"', 'ride'],
+      ['3', ',', 'walk'],
+    ]);
+  });
+
+  it('reads a table with a byte-order mark, Windows line breaks and no final line break', async () => {
+    const table = csvText(
+      [ENGLISH_HEADER, cells({ id: '1', name: 'First', type: 'Run', file: 'activities/1.gpx' })],
+      '\r\n',
+    );
+    const rec = await run({
+      'activities.csv': `﻿${table}${cells({ id: '2', name: 'Last', type: 'Run' }).join(',')}`,
+      'activities/1.gpx': gpx({ start: '2025-04-01T06:00:00Z' }),
+    });
+    expect(rec.activities.map((a) => [a.sourceId, a.name, pointCount(a)])).toEqual([
+      ['1', 'First', 4],
+      ['2', 'Last', 0],
+    ]);
+  });
+
+  it('cuts absurdly long names without splitting a character', async () => {
+    const rec = await run({
+      'activities.csv': englishCsv(
+        { id: '1', name: `${'x'.repeat(199)}😀 and so on`, file: 'activities/1.gpx' },
+        { id: '2', name: `  ${'long '.repeat(100_000)}`, file: 'activities/1.gpx' },
+      ),
+      'activities/1.gpx': gpx({ start: '2025-04-01T06:00:00Z' }),
+    });
+    expect(rec.activities[0]?.name).toBe('x'.repeat(199));
+    expect(rec.activities[1]?.name?.length).toBeLessThanOrEqual(200);
+    expect(rec.activities[1]?.name?.startsWith('long long')).toBe(true);
+  });
+});
+
+describe('importStravaExport: rows without a usable file', () => {
+  it('hands on rows with an empty or "#error#" Filename with no route, and reports none', async () => {
+    const rec = await run({
+      'activities.csv': englishCsv(
+        {
+          id: '1',
+          date: 'Mar 3, 2024, 7:15:00 AM',
+          name: 'Gym',
+          type: 'Weight Training',
+          moving: '3600',
+        },
+        { id: '2', name: 'Export bug', type: 'Run', file: '#error#' },
+        { id: '3', name: 'Export bug, shouting', type: 'Run', file: ' #ERROR# ' },
+        { id: '4', name: 'Real one', type: 'Run', file: 'activities/4.gpx' },
+      ),
+      'activities/4.gpx': gpx({ start: '2025-04-01T06:00:00Z' }),
+    });
+    expect(rec.skips).toEqual([]);
+    expect(rec.activities).toEqual([
+      {
+        sourceId: '1',
+        externalUrl: 'https://www.strava.com/activities/1',
+        name: 'Gym',
+        sport: 'other',
+        startTime: Date.parse('2024-03-03T07:15:00Z'),
+        durationS: 3600,
+        segments: [],
+        detail: 'full',
+      },
+      {
+        sourceId: '2',
+        externalUrl: 'https://www.strava.com/activities/2',
+        name: 'Export bug',
+        sport: 'run',
+        segments: [],
+        detail: 'full',
+      },
+      expect.objectContaining({ sourceId: '3', segments: [] }),
+      expect.objectContaining({ sourceId: '4', name: 'Real one' }),
+    ]);
+    expect(pointCount(rec.activities[3]!)).toBe(4);
+  });
+
+  it('ignores lines that are neither an activity nor a file', async () => {
+    const rec = await run({
+      'activities.csv':
+        englishCsv({ id: '1', name: 'Kept' }) +
+        '\n\n' +
+        ',,A name but nothing else,Run\n' +
+        'not-an-id,,Still nothing\n' +
+        '   \n' +
+        '2,,Short row\n',
+      'activities/x.gpx': gpx(),
+    });
+    expect(rec.skips).toEqual([]);
+    expect(rec.activities.map((a) => [a.sourceId, a.name])).toEqual([
+      ['1', 'Kept'],
+      ['2', 'Short row'],
+    ]);
+  });
+
+  it('imports a file whose row has lost its id, without inventing one', async () => {
+    const rec = await run({
+      'activities.csv': englishCsv(
+        { id: '', name: 'No id', type: 'Run', file: 'activities/1.gpx' },
+        { id: '1.23457E+16', name: 'Spreadsheet id', type: 'Run', file: 'activities/1.gpx' },
+      ),
+      'activities/1.gpx': gpx({ start: '2025-04-01T06:00:00Z' }),
+    });
+    expect(rec.skips).toEqual([]);
+    expect(rec.activities).toHaveLength(2);
+    for (const activity of rec.activities) {
+      expect(activity.sourceId).toBeUndefined();
+      expect(activity.externalUrl).toBeUndefined();
+      expect(pointCount(activity)).toBe(4);
+    }
+  });
+
+  it('finds a file when the column and the archive disagree about ".gz" or about case', async () => {
+    const rec = await run({
+      'activities.csv': englishCsv(
+        { id: '1', name: 'Named .gz, stored plain', file: 'activities/1.fit.gz' },
+        { id: '2', name: 'Named plain, stored .gz', file: 'activities/2.gpx' },
+        { id: '3', name: 'Other case', file: 'Activities/3.GPX' },
+        { id: '4', name: 'Other case and suffix', file: 'ACTIVITIES/4.TCX' },
+        { id: '5', name: 'Exact wins', file: 'activities/5.GPX' },
+        { id: '6', name: 'Sloppy path', file: ' ./activities//6.gpx ' },
+        { id: '7', name: 'Backslash', file: 'activities\\6.gpx' },
+      ),
+      'activities/1.fit': fit({ start: '2025-05-01T06:00:00Z', points: 2 }),
+      'activities/2.gpx.gz': gzipSync(strToU8(gpx({ start: '2025-05-02T06:00:00Z', points: 3 }))),
+      'activities/3.gpx': gpx({ start: '2025-05-03T06:00:00Z', points: 4 }),
+      'activities/4.tcx.gz': gzipSync(strToU8(tcx({ start: '2025-05-04T06:00:00Z', points: 5 }))),
+      'activities/5.gpx': gpx({ start: '2025-05-05T06:00:00Z', points: 9 }),
+      'activities/5.GPX': gpx({ start: '2025-05-05T06:00:00Z', points: 6 }),
+      'activities/6.gpx': gpx({ start: '2025-05-06T06:00:00Z', points: 7 }),
+    });
+    expect(rec.skips).toEqual([]);
+    expect(rec.activities.map((a) => [a.sourceId, pointCount(a)])).toEqual([
+      ['1', 2],
+      ['2', 3],
+      ['3', 4],
+      ['4', 5],
+      ['5', 6],
+      ['6', 7],
+      ['7', 7],
+    ]);
+  });
+
+  it('reports a row whose file is not in the archive and carries on', async () => {
+    const rec = await run({
+      'activities.csv': englishCsv(
+        { id: '1', name: 'Lost Run', type: 'Run', file: 'activities/3001.fit.gz' },
+        { id: '2', name: '', type: 'Run', file: 'activities/3002.gpx' },
+        { id: '', name: '', type: 'Run', file: 'activities/3003.tcx.gz' },
+        { id: '4', name: 'Still here', type: 'Run', file: 'activities/4.gpx' },
+      ),
+      'activities/4.gpx': gpx({ start: '2025-04-01T06:00:00Z' }),
+    });
+    expect(rec.skips).toEqual([
+      { name: 'Lost Run', reason: 'activities/3001.fit.gz: Not found in the export' },
+      { name: 'Strava activity 2', reason: 'activities/3002.gpx: Not found in the export' },
+      { name: 'activities/3003.tcx.gz', reason: 'activities/3003.tcx.gz: Not found in the export' },
+    ]);
+    expect(rec.activities.map((a) => a.sourceId)).toEqual(['4']);
+  });
+
+  it('tells files that are no recordings from recordings without positions', async () => {
+    const rec = await run({
+      'activities.csv': englishCsv(
+        { id: '1', name: 'Treadmill', type: 'Run', file: 'activities/1.fit.gz' },
+        { id: '2', name: 'Empty track', type: 'Walk', file: 'activities/2.gpx' },
+        { id: '3', name: 'Indoor TCX', type: 'Ride', file: 'activities/3.tcx.gz' },
+        { id: '4', name: 'Gibberish', type: 'Run', file: 'activities/4.fit.gz' },
+        { id: '5', name: 'Broken gzip', type: 'Run', file: 'activities/5.gpx.gz' },
+        { id: '6', name: 'Web page', type: 'Run', file: 'activities/6.gpx' },
+        { id: '7', name: 'Nothing in it', type: 'Run', file: 'activities/7.fit' },
+        { id: '8', name: 'Fine', type: 'Run', file: 'activities/8.gpx' },
+      ),
+      'activities/1.fit.gz': gzipSync(
+        fit({ start: '2025-06-01T06:00:00Z', points: 30, positions: false }),
+      ),
+      'activities/2.gpx':
+        '<?xml version="1.0"?><gpx version="1.1" creator="t"><trk><name>x</name></trk></gpx>',
+      'activities/3.tcx.gz': gzipSync(strToU8(tcx({ start: '2025-06-03T06:00:00Z', points: 0 }))),
+      'activities/4.fit.gz': gzipSync(strToU8('this is not an activity file at all')),
+      'activities/5.gpx.gz': Uint8Array.from([0x1f, 0x8b, 0x08, 0x00, 0xff, 0xff, 0xff, 0xff]),
+      'activities/6.gpx': '<!DOCTYPE html><html><body>Sign in to continue</body></html>',
+      'activities/7.fit': new Uint8Array(0),
+      'activities/8.gpx': gpx({ start: '2025-06-08T06:00:00Z' }),
+    });
+
+    expect(rec.activities.map((a) => [a.sourceId, a.name, a.sport, pointCount(a)])).toEqual([
+      ['1', 'Treadmill', 'run', 0],
+      ['2', 'Empty track', 'walk', 0],
+      ['3', 'Indoor TCX', 'ride', 0],
+      ['8', 'Fine', 'run', 4],
+    ]);
+    expect(rec.skips.map((s) => s.name)).toEqual([
+      'Gibberish',
+      'Broken gzip',
+      'Web page',
+      'Nothing in it',
+    ]);
+    // The parsers' own explanations, with the file they are about in front.
+    expect(rec.skips[0]?.reason).toBe('activities/4.fit.gz: Not a GPX, TCX or FIT file');
+    expect(rec.skips[1]?.reason).toMatch(/^activities\/5\.gpx\.gz: Could not be unpacked/);
+    expect(rec.skips[2]?.reason).toMatch(/^activities\/6\.gpx: This is a web page/);
+    expect(rec.skips[3]?.reason).toBe('activities/7.fit: The file is empty');
+  });
+
+  it('keeps the largest activity of a file that holds several', async () => {
+    const rec = await run({
+      'activities.csv': englishCsv(
+        { id: '1', name: 'Triathlon', type: '', file: 'activities/1.tcx' },
+        { id: '2', name: 'Triathlon, typed', type: 'Run', file: 'activities/1.tcx' },
+      ),
+      'activities/1.tcx': tcx(
+        { start: '2025-07-01T06:00:00Z', points: 3, sport: 'Other' },
+        { start: '2025-07-01T07:00:00Z', points: 9, sport: 'Biking', distanceM: 40000 },
+        { start: '2025-07-01T09:00:00Z', points: 5, sport: 'Running', distanceM: 10000 },
+      ),
+    });
+    expect(rec.activities.map(brief)).toEqual([
+      {
+        id: '1',
+        name: 'Triathlon',
+        sport: 'ride',
+        start: utc('2025-07-01T07:00:00Z'),
+        distanceM: 40000,
+        points: 9,
+      },
+      {
+        id: '2',
+        name: 'Triathlon, typed',
+        sport: 'run',
+        start: utc('2025-07-01T07:00:00Z'),
+        distanceM: 40000,
+        points: 9,
+      },
+    ]);
+  });
+
+  it('skips a member that claims to be enormous without reading it', async () => {
+    const real = await archive({
+      'activities.csv': englishCsv(
+        { id: '1', name: 'Huge', type: 'Run', file: 'activities/1.gpx' },
+        { id: '2', name: 'Normal', type: 'Run', file: 'activities/2.gpx' },
+      ),
+      'activities/1.gpx': gpx({ start: '2025-04-01T06:00:00Z' }),
+      'activities/2.gpx': gpx({ start: '2025-04-02T06:00:00Z' }),
+    });
+    const { zip, opened } = watched({
+      entries: real.entries.map((e): ZipEntry =>
+        e.name === 'activities/1.gpx' ? { ...e, uncompressedSize: 300 * 1024 * 1024 } : e,
+      ),
+      read: (entry) => real.read(entry),
+      stream: (entry, onChunk) => real.stream(entry, onChunk),
+    });
+    const rec = recorder();
+    await importStravaExport(zip, rec.sink);
+    expect(rec.skips).toEqual([
+      {
+        name: 'Huge',
+        reason: 'activities/1.gpx: Too large to import (300 MB; the limit is 256 MB)',
+      },
+    ]);
+    expect(rec.activities.map((a) => a.sourceId)).toEqual(['2']);
+    expect(opened).toEqual(['activities.csv', 'activities/2.gpx']);
+  });
+
+  it('survives a member that cannot be read, and a sink that fails on one activity', async () => {
+    const real = await archive({
+      'activities.csv': englishCsv(
+        { id: '1', name: 'Damaged', type: 'Run', file: 'activities/1.gpx' },
+        { id: '2', name: 'Exploding', type: 'Run', file: 'activities/2.gpx' },
+        { id: '3', name: 'Rejected', type: 'Run', file: 'activities/3.gpx' },
+        { id: '4', name: 'Fine', type: 'Run', file: 'activities/4.gpx' },
+      ),
+      'activities/1.gpx': gpx({ start: '2025-04-01T06:00:00Z' }),
+      'activities/2.gpx': gpx({ start: '2025-04-02T06:00:00Z' }),
+      'activities/3.gpx': gpx({ start: '2025-04-03T06:00:00Z' }),
+      'activities/4.gpx': gpx({ start: '2025-04-04T06:00:00Z' }),
+    });
+    const zip: ZipArchive = {
+      entries: real.entries,
+      async read(entry) {
+        if (entry.name === 'activities/1.gpx') {
+          throw new ZipError('"activities/1.gpx" is damaged and could not be unpacked');
+        }
+        // Not even an Error: anything can be thrown.
+        if (entry.name === 'activities/2.gpx') throw undefined;
+        return real.read(entry);
+      },
+      stream: (entry, onChunk) => real.stream(entry, onChunk),
+    };
+    const rec: Recorder = recorder({
+      activity(parsed) {
+        if (parsed.sourceId === '3') throw new Error('The database\nis full');
+        rec.activities.push(parsed);
+      },
+    });
+    await importStravaExport(zip, rec.sink);
+    expect(rec.skips).toEqual([
+      { name: 'Damaged', reason: '"activities/1.gpx" is damaged and could not be unpacked' },
+      { name: 'Exploding', reason: 'Could not be imported' },
+      { name: 'Rejected', reason: 'Could not be imported (The database is full)' },
+    ]);
+    expect(rec.activities.map((a) => a.sourceId)).toEqual(['4']);
+    expect(rec.progress.at(-1)).toEqual({ label: 'Reading Strava export', done: 4, total: 4 });
+  });
+});
+
+describe('importStravaExport: other account languages', () => {
+  it('reads a German table by column position and finds the file column by its content', async () => {
+    const rec = await run({
+      'activities.csv': csvText([
+        GERMAN_HEADER,
+        cells({
+          id: '501',
+          date: '05.01.2025, 18:30:00',
+          name: 'Morgenlauf',
+          type: 'Lauf',
+          description: 'Kalt, aber schön',
+          shownElapsed: '1.600',
+          shownDistance: '5,01',
+          file: 'activities/501.tcx.gz',
+          elapsed: '1620.0',
+          moving: '1500.0',
+          distance: '5012.3',
+        }),
+        cells({
+          id: '502',
+          date: '06.01.2025, 07:00:00',
+          name: 'Zur Arbeit',
+          type: 'Radfahrt',
+          file: 'activities/502.fit.gz',
+        }),
+        cells({
+          id: '503',
+          date: '07.01.2025, 07:00:00',
+          name: 'Unbekannt',
+          type: 'Quidditch',
+          file: 'activities/503.gpx',
+        }),
+        cells({
+          id: '504',
+          date: '08.01.2025, 19:00:00',
+          name: 'Im Studio',
+          type: 'Krafttraining',
+          moving: '3600.0',
+          distance: '0.0',
+        }),
+      ]),
+      'activities/501.tcx.gz': gzipSync(
+        strToU8(tcx({ start: '2025-01-05T18:30:02Z', distanceM: 4990, seconds: 1490 })),
+      ),
+      'activities/502.fit.gz': gzipSync(fit({ start: '2025-01-06T07:00:03Z', sport: 1 })),
+      'activities/503.gpx': gpx({ start: '2025-01-07T07:00:04Z', type: 'hiking' }),
+    });
+
+    expect(rec.skips).toEqual([]);
+    expect(rec.activities.map(brief)).toEqual([
+      // Distance and duration come from the recording: in a table whose titles cannot be read
+      // there is no telling which of the many number columns holds them.
+      {
+        id: '501',
+        name: 'Morgenlauf',
+        sport: 'run',
+        start: utc('2025-01-05T18:30:02Z'),
+        distanceM: 4990,
+        durationS: 1490,
+        points: 4,
+      },
+      // The type chosen on Strava beats the sport the watch wrote into the file (running).
+      {
+        id: '502',
+        name: 'Zur Arbeit',
+        sport: 'ride',
+        start: utc('2025-01-06T07:00:03Z'),
+        points: 4,
+      },
+      // A type that is not understood: the file decides.
+      {
+        id: '503',
+        name: 'Unbekannt',
+        sport: 'hike',
+        start: utc('2025-01-07T07:00:04Z'),
+        points: 4,
+      },
+      // No file, and a date that cannot be read reliably: the start stays unknown.
+      { id: '504', name: 'Im Studio', sport: 'other', points: 0 },
+    ]);
+  });
+
+  it('finds the file column wherever it is, even when few rows have a file', async () => {
+    const rec = await run({
+      'activities.csv': csvText([
+        ['ID', 'Datum', 'Naam', 'Type', 'Omschrijving', 'Uitrusting', 'Bestandsnaam', 'Afstand'],
+        ['1', '5 jan 2025 18:30:00', 'Ochtendloop', 'Hardloopsessie', '', '', '', '5012'],
+        ['2', '6 jan 2025 18:30:00', 'Wandeling', 'Wandeling', 'activities/2.gpx', '', '', ''],
+        ['3', '7 mrt 2025 18:30:00', 'Rit', 'Fietsrit', '', '', 'activities/3.gpx', '20000'],
+        ['4', '8 jan 2025 18:30:00', 'Rit 2', 'Fietsrit', '', '', 'activities/4.gpx.gz', ''],
+      ]),
+      'activities/2.gpx': gpx({ start: '2025-01-06T18:30:00Z' }),
+      'activities/3.gpx': gpx(),
+      'activities/4.gpx.gz': gzipSync(strToU8(gpx({ start: '2025-01-08T18:30:01Z' }))),
+    });
+    expect(rec.skips).toEqual([]);
+    expect(rec.activities.map(brief)).toEqual([
+      // Day-first dates with a month that is spelt as in English are safe to read...
+      { id: '1', name: 'Ochtendloop', sport: 'run', start: utc('2025-01-05T18:30:00Z'), points: 0 },
+      // A file name in the description column does not make that the file column.
+      { id: '2', name: 'Wandeling', sport: 'walk', start: utc('2025-01-06T18:30:00Z'), points: 0 },
+      // ...and "mrt" is not, so a recording without times leaves the start unknown.
+      { id: '3', name: 'Rit', sport: 'ride', points: 4 },
+      { id: '4', name: 'Rit 2', sport: 'ride', start: utc('2025-01-08T18:30:01Z'), points: 4 },
+    ]);
+  });
+
+  it('gives one clear reason when the table is not a list of activities', async () => {
+    const noIds = await run({
+      'activities.csv': csvText([
+        ['Name', 'Date', 'Comment'],
+        ['Morning Run', 'yesterday', 'activities/1.gpx'],
+        ['Evening Run', 'today', 'activities/1.gpx'],
+      ]),
+      'activities/1.gpx': gpx({ start: '2025-01-06T18:30:00Z' }),
+    });
+    expect(noIds.activities).toEqual([]);
+    expect(noIds.skips).toEqual([
+      {
+        name: 'activities.csv',
+        reason: 'Unexpected layout: no activity ID or file name column was found',
+      },
+    ]);
+
+    const noFiles = await run({
+      'activities.csv': csvText([
+        ['Aktivitäts-ID', 'Aktivitätsdatum', 'Name der Aktivität', 'Aktivitätsart'],
+        ['1', '05.01.2025, 18:30:00', 'Morgenlauf', 'Lauf'],
+      ]),
+      'activities/1.gpx': gpx({ start: '2025-01-06T18:30:00Z' }),
+    });
+    expect(noFiles.activities).toEqual([]);
+    expect(noFiles.skips).toHaveLength(1);
+    expect(noFiles.skips[0]?.reason).toMatch(/^Unexpected layout/);
+
+    // Everything in one column: what a spreadsheet program makes of the file in some locales.
+    const oneColumn = await run({
+      'activities.csv': '"Activity ID,Activity Name,Filename"\n"1,Run,activities/1.gpx"\n',
+      'activities/1.gpx': gpx({ start: '2025-01-06T18:30:00Z' }),
+    });
+    expect(oneColumn.activities).toEqual([]);
+    expect(oneColumn.skips).toHaveLength(1);
+  });
+
+  it('says so when the table lists nothing', async () => {
+    for (const table of ['', '﻿', '\n\n', csvText([ENGLISH_HEADER])]) {
+      const rec = await run({ 'activities.csv': table, 'activities/1.gpx': gpx() });
+      expect(rec.activities).toEqual([]);
+      expect(rec.skips).toEqual([
+        { name: 'activities.csv', reason: 'Lists no activities, so there was nothing to import' },
+      ]);
+    }
+  });
+});
+
+describe('importStravaExport: the archive around the table', () => {
+  it('reads an export that was unpacked and zipped again on a Mac', async () => {
+    const real = await archive({
+      '__MACOSX/export_12345/._activities.csv': Uint8Array.from([0, 5, 22, 7, 0, 2, 0, 0]),
+      '__MACOSX/export_12345/activities/._1.gpx': Uint8Array.from([0, 5, 22, 7, 0, 2, 0, 0]),
+      'export_12345/.DS_Store': Uint8Array.from([0, 0, 0, 1, 66, 117, 100, 49]),
+      'export_12345/activities/.DS_Store': Uint8Array.from([0, 0, 0, 1, 66, 117, 100, 49]),
+      'export_12345/activities/1.gpx': gpx({ start: '2025-01-06T18:30:00Z' }),
+      'export_12345/activities/2.fit.gz': gzipSync(fit({ start: '2025-01-07T18:30:00Z' })),
+      'export_12345/activities.csv': englishCsv(
+        { id: '1', name: 'In a folder', type: 'Run', file: 'activities/1.gpx' },
+        { id: '2', name: 'Also in a folder', type: 'Ride', file: 'activities/2.fit.gz' },
+        { id: '3', name: 'Mac clutter is no file', type: 'Run', file: 'activities/._1.gpx' },
+      ),
+      'export_12345/media/photo.jpg': Uint8Array.from([0xff, 0xd8, 0xff, 0xe0]),
+    });
+    expect(isStravaExport(real)).toBe(true);
+
+    const { zip, opened } = watched(real);
+    const rec = recorder();
+    await importStravaExport(zip, rec.sink);
+    expect(rec.activities.map((a) => [a.sourceId, a.name, pointCount(a)])).toEqual([
+      ['1', 'In a folder', 4],
+      ['2', 'Also in a folder', 4],
+    ]);
+    expect(rec.skips).toEqual([
+      { name: 'Mac clutter is no file', reason: 'activities/._1.gpx: Not found in the export' },
+    ]);
+    expect(opened).toEqual([
+      'export_12345/activities.csv',
+      'export_12345/activities/1.gpx',
+      'export_12345/activities/2.fit.gz',
+    ]);
+  });
+
+  it('never opens planned routes or media, even when the table points at them', async () => {
+    const real = await archive({
+      'activities.csv': englishCsv(
+        { id: '1', name: 'A real run', type: 'Run', file: 'activities/1.gpx' },
+        { id: '2', name: 'Points at a route', type: 'Run', file: 'routes/900.gpx' },
+        { id: '3', name: 'Points at a photo', type: 'Run', file: 'media/photo.gpx' },
+        { id: '4', name: 'Climbs out', type: 'Run', file: 'activities/../routes/900.gpx' },
+        { id: '5', name: 'Points at the table', type: 'Run', file: 'activities.csv' },
+      ),
+      'activities/1.gpx': gpx({ start: '2025-01-06T18:30:00Z' }),
+      'routes/900.gpx': gpx({ name: 'Planned: round the lake', points: 50 }),
+      'routes/901.gpx': gpx({ name: 'Planned: hill repeats', points: 50 }),
+      'media/photo.gpx': gpx({ name: 'Not a photo at all', points: 50 }),
+      'media/video.mp4': new Uint8Array(1000),
+      'profile.csv': 'Athlete ID\n42\n',
+    });
+    const { zip, opened } = watched(real);
+    const rec = recorder();
+    await importStravaExport(zip, rec.sink);
+
+    expect(rec.activities.map((a) => a.name)).toEqual(['A real run']);
+    expect(rec.skips.map((s) => [s.name, s.reason])).toEqual([
+      ['Points at a route', 'routes/900.gpx: Not found in the export'],
+      ['Points at a photo', 'media/photo.gpx: Not found in the export'],
+      ['Climbs out', 'activities/../routes/900.gpx: Not found in the export'],
+      ['Points at the table', 'activities.csv: Not found in the export'],
+    ]);
+    expect(opened).toEqual(['activities.csv', 'activities/1.gpx']);
+  });
+
+  it('prefers the export at the top of the archive over a copy in a folder', async () => {
+    const rec = await run({
+      'backup/activities.csv': englishCsv({ id: '1', name: 'Copy', file: 'activities/1.gpx' }),
+      'backup/activities/1.gpx': gpx({ points: 2 }),
+      'activities.csv': englishCsv({ id: '2', name: 'Original', file: 'activities/1.gpx' }),
+      'activities/1.gpx': gpx({ points: 5 }),
+    });
+    expect(rec.activities.map((a) => [a.name, pointCount(a)])).toEqual([['Original', 5]]);
+  });
+
+  it('explains itself when handed an archive that is no export', async () => {
+    const rec = await run({ 'run.gpx': gpx() });
+    expect(rec.activities).toEqual([]);
+    expect(rec.skips).toHaveLength(1);
+    expect(rec.progress).toEqual([]);
+  });
+
+  it('reports an unreadable table once and stops', async () => {
+    const real = await archive({
+      'activities.csv': englishCsv({ id: '1', file: 'activities/1.gpx' }),
+      'activities/1.gpx': gpx(),
+    });
+    const rec = recorder();
+    await importStravaExport(
+      {
+        entries: real.entries,
+        read: async () => {
+          throw new ZipError('"activities.csv" is password-protected and cannot be read');
+        },
+        stream: (entry, onChunk) => real.stream(entry, onChunk),
+      },
+      rec.sink,
+    );
+    expect(rec.activities).toEqual([]);
+    expect(rec.skips).toEqual([
+      {
+        name: 'activities.csv',
+        reason: '"activities.csv" is password-protected and cannot be read',
+      },
+    ]);
+  });
+});
+
+describe('importStravaExport: progress, order and cancelling', () => {
+  /** `count` rows without files, plus the one member that makes the archive an export. */
+  const manyRows = (count: number): Files => ({
+    'activities.csv': englishCsv(
+      ...Array.from({ length: count }, (_, i): Row => ({
+        id: String(i + 1),
+        name: `Row ${i + 1}`,
+      })),
+    ),
+    'activities/unused.gpx': gpx(),
+  });
+
+  it('reports progress over the rows: now and then, and once at the end', async () => {
+    const rec = await run(manyRows(120));
+    const label = 'Reading Strava export';
+    expect(rec.progress).toEqual([
+      { label, done: 0, total: 0 },
+      { label, done: 0, total: 120 },
+      { label, done: 50, total: 120 },
+      { label, done: 100, total: 120 },
+      { label, done: 120, total: 120 },
+    ]);
+    expect(rec.activities).toHaveLength(120);
+  });
+
+  it('waits for a sink that works asynchronously, one activity at a time and in order', async () => {
+    const log: string[] = [];
+    let inFlight = 0;
+    const rec = await run(
+      {
+        'activities.csv': englishCsv(
+          { id: '1', name: 'A', file: 'activities/1.gpx' },
+          { id: '2', name: 'B' },
+          { id: '3', name: 'C', file: 'activities/3.fit.gz' },
+          { id: '4', name: 'D', file: 'activities/missing.gpx' },
+          { id: '5', name: 'E' },
+        ),
+        'activities/1.gpx': gpx({ start: '2025-01-06T18:30:00Z' }),
+        'activities/3.fit.gz': gzipSync(fit({ start: '2025-01-07T18:30:00Z' })),
+      },
+      {
+        async activity(parsed) {
+          inFlight += 1;
+          expect(inFlight).toBe(1);
+          log.push(`start ${parsed.name}`);
+          // The first ones take longest: if nothing waited, the order would turn around.
+          await new Promise((resolve) => setTimeout(resolve, 25 - 5 * Number(parsed.sourceId)));
+          log.push(`end ${parsed.name}`);
+          inFlight -= 1;
+        },
+        skip(skip) {
+          log.push(`skip ${skip.name}`);
+        },
+      },
+    );
+    expect(log).toEqual([
+      'start A',
+      'end A',
+      'start B',
+      'end B',
+      'start C',
+      'end C',
+      'skip D',
+      'start E',
+      'end E',
+    ]);
+    expect(rec.progress.at(-1)).toEqual({ label: 'Reading Strava export', done: 5, total: 5 });
+  });
+
+  it('stops quietly when cancelled between rows', async () => {
+    const rec: Recorder = recorder({ cancelled: () => rec.activities.length >= 3 });
+    await importStravaExport(await archive(manyRows(200)), rec.sink);
+    expect(rec.activities.map((a) => a.sourceId)).toEqual(['1', '2', '3']);
+    expect(rec.skips).toEqual([]);
+    // No "all done" at the end.
+    expect(rec.progress.at(-1)).toEqual({ label: 'Reading Strava export', done: 0, total: 200 });
+  });
+
+  it('does nothing at all when cancelled before it starts', async () => {
+    const { zip, opened } = watched(await archive(manyRows(5)));
+    const rec = recorder({ cancelled: () => true });
+    await importStravaExport(zip, rec.sink);
+    expect(rec.activities).toEqual([]);
+    expect(rec.skips).toEqual([]);
+    expect(rec.progress).toEqual([]);
+    expect(opened).toEqual([]);
+  });
+
+  it('gets through a long table of rows quickly', async () => {
+    const rows = Array.from({ length: 20_000 }, (_, i): Row => ({
+      id: String(10_000_000_000 + i),
+      date: 'Jan 5, 2025, 6:30:00 PM',
+      name: `Run number ${i}`,
+      type: 'Run',
+      description: 'A description, with "quotes" and\na second line. '.repeat(3),
+      moving: '1500.0',
+      distance: '5012.3',
+    }));
+    const zip = await archive({ 'activities.csv': englishCsv(...rows), 'activities/x.gpx': gpx() });
+    const rec = recorder();
+    const started = performance.now();
+    await importStravaExport(zip, rec.sink);
+    const elapsedMs = performance.now() - started;
+
+    expect(rec.activities).toHaveLength(20_000);
+    expect(rec.activities.at(-1)).toEqual({
+      sourceId: '10000019999',
+      externalUrl: 'https://www.strava.com/activities/10000019999',
+      name: 'Run number 19999',
+      sport: 'run',
+      startTime: Date.parse('2025-01-05T18:30:00Z'),
+      distanceM: 5012.3,
+      durationS: 1500,
+      segments: [],
+      detail: 'full',
+    });
+    expect(rec.progress).toHaveLength(2 + 20_000 / 50);
+    // Generous: it takes a fraction of a second; a mistake that makes the work grow with the
+    // square of the table would take minutes.
+    expect(elapsedMs).toBeLessThan(5000);
+  });
+});

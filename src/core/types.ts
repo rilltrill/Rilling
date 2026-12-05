@@ -63,6 +63,8 @@ export interface Activity {
   sport: Sport;
   /** True when `sport` was inferred from speed rather than stated by the source. */
   sportGuessed: boolean;
+  /** True when the user corrected the sport by hand; their choice then survives re-syncs. */
+  sportEdited?: boolean;
   /** Epoch milliseconds (UTC). */
   startTime: number;
   distanceM: number;
@@ -74,7 +76,23 @@ export interface Activity {
   bbox: BBox;
   importedAt: number;
   externalUrl?: string;
+  /**
+   * Set (epoch ms) only for records fetched through the Strava API. Strava's API terms allow such
+   * data to be cached for at most seven days, so these records are refreshed on every sync and
+   * dropped when they have not been refreshed for a week. Imported files never carry this.
+   */
+  cachedAt?: number;
+  /** The user's own decision that this run does not claim territory. Survives re-syncs. */
+  excluded?: boolean;
+  /** True: always join finish to start, however far apart ("I did close that loop"). */
+  forceClose?: boolean;
 }
+
+/** The few fields needed to recognise duplicates without shipping whole tracks around. */
+export type ActivityLite = Pick<
+  Activity,
+  'id' | 'startTime' | 'distanceM' | 'bbox' | 'trackDetail' | 'importedAt'
+>;
 
 /** Tunable rules for what counts as a loop. See `src/core/geo/loops.ts` for the algorithm. */
 export interface LoopParams {
@@ -84,8 +102,8 @@ export interface LoopParams {
    */
   gapM: number;
   /**
-   * Start/finish forgiveness in metres: if the first or last point of a run is within this distance
-   * of another part of the route, the loop is closed with a straight line.
+   * Start/finish forgiveness in metres: if a run finishes within this distance of where it started
+   * (and the gap is small compared with the run), the loop is closed with a straight line.
    */
   finishSnapM: number;
   /** Enclosed areas smaller than this (square metres) are ignored. */
@@ -94,7 +112,7 @@ export interface LoopParams {
 
 export const DEFAULT_LOOP_PARAMS: LoopParams = {
   gapM: 25,
-  finishSnapM: 60,
+  finishSnapM: 200,
   minAreaM2: 1000,
 };
 
@@ -109,6 +127,10 @@ export interface ActivityLoops {
   areasM2: number[];
   /** Sum of `areasM2`. */
   areaM2: number;
+  /** Straight-line distance between the first and last point of the run, metres. */
+  endGapM: number;
+  /** The straight line that was added from finish to start to close the loop, if one was. */
+  bridge: [LngLat, LngLat] | null;
 }
 
 /** Per-activity contribution to the overall territory. */

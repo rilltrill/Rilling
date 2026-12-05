@@ -148,7 +148,10 @@ export function unwrapLongitudes(segments: LngLat[][]): LngLat[][] {
 }
 
 /** Ramer–Douglas–Peucker on planar points (iterative; safe for very long tracks). */
-export function simplifyXY(points: readonly (readonly [number, number])[], tolerance: number): number[] {
+export function simplifyXY(
+  points: readonly (readonly [number, number])[],
+  tolerance: number,
+): number[] {
   const n = points.length;
   if (n <= 2) return Array.from({ length: n }, (_, i) => i);
   const keep = new Uint8Array(n);
