@@ -183,7 +183,9 @@ code {
   pointer-events: none;
 }
 
-@media (min-width: 900px) {
+/* From 700px (tablets, phones held sideways, computers) the column sits at the side of the map.
+   The same number is in src/data/platform.ts. */
+@media (min-width: 700px) {
   :root {
     --edge: 16px;
   }
@@ -209,7 +211,7 @@ code {
   text-align: left;
 }
 
-@media (min-width: 900px) {
+@media (min-width: 700px) {
   .statcard {
     max-width: 100%;
     min-width: 260px;
@@ -443,7 +445,7 @@ code {
 }
 
 /* On a phone an open sheet reaches up past the lower buttons, so they step aside while it is open. */
-@media (max-width: 899px) {
+@media (max-width: 699px) {
   .sheet-open .mapctl-layers,
   .sheet-open .zoom-buttons {
     display: none;
@@ -462,7 +464,7 @@ code {
   animation: rise 0.22s ease-out;
 }
 
-@media (min-width: 900px) {
+@media (min-width: 700px) {
   .sheet {
     max-height: 100%;
   }
@@ -1419,13 +1421,15 @@ details.more[open] > summary {
   pointer-events: none;
 }
 
-@media (min-width: 900px) {
+/* Beside the column: centred over what is left of the map. */
+@media (min-width: 700px) {
   .toasts {
-    top: calc(env(safe-area-inset-top) + 16px);
-    left: calc(440px + (100vw - 440px) / 2);
-    right: auto;
-    transform: translateX(-50%);
-    width: min(calc(100vw - 24px), 430px);
+    left: calc(440px + 8px);
+    right: calc(env(safe-area-inset-right) + var(--edge) + var(--mapctl-w) + 16px);
+    justify-items: center;
+  }
+  .toast {
+    width: min(100%, 430px);
   }
 }
 
@@ -1492,7 +1496,7 @@ details.more[open] > summary {
   z-index: 1;
 }
 
-@media (max-width: 899px) {
+@media (max-width: 699px) {
   .maplibregl-ctrl-bottom-right {
     bottom: calc(env(safe-area-inset-bottom) + var(--edge) + var(--dock-h) + 4px);
   }

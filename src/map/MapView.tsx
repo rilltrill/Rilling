@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { bboxOfPoints, unionBBox } from '../core/geo/measure';
 import type { BBox } from '../core/types';
 import { isCounted, selectRun } from '../data/actions';
+import { isWideLayout } from '../data/platform';
 import { getState, setState, toast, useApp } from '../data/store';
 import { onMapCommand } from './commands';
 import { MapController, type Padding } from './controller';
@@ -11,8 +12,9 @@ import { runsAt } from './pick';
 /** Room to leave around whatever the map is asked to show, so the app's own cards do not cover it. */
 function padding(): Padding {
   const s = getState();
-  const wide = window.innerWidth >= 900;
-  if (wide) {
+  if (isWideLayout()) {
+    // A phone held sideways has no room above or below the cards: stay beside them.
+    if (window.innerHeight < 560) return { top: 30, bottom: 30, left: 470, right: 90 };
     const sideOpen = s.panel !== 'none' || s.selectedId !== null;
     return { top: 150, bottom: 60, left: sideOpen ? 470 : 60, right: 90 };
   }
@@ -65,7 +67,7 @@ export default function MapView() {
       const ids = runsAt(point, toleranceM, now.activities, now.loops);
       if (!ids.length) {
         if (now.selectedId) selectRun(null);
-        else if (now.panel !== 'none' && window.innerWidth < 900) setState({ panel: 'none' });
+        else if (now.panel !== 'none' && !isWideLayout()) setState({ panel: 'none' });
         return;
       }
       // Tapping the same place again steps through the runs that pass there.

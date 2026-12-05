@@ -17,3 +17,11 @@ export function isInstalled(): boolean {
     (mode) => matchMedia(`(display-mode: ${mode})`).matches,
   );
 }
+
+/**
+ * Whether the cards sit in a column at the side of the map (tablets, phones held sideways,
+ * computers) rather than over it. The same number is in src/app/app.css.
+ */
+export function isWideLayout(): boolean {
+  return window.innerWidth >= 700;
+}
