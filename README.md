@@ -65,8 +65,8 @@ can skip this.
 
 ### Connecting Strava
 
-Rilling can also fetch runs straight from Strava and pick up new ones each time you open it. Two
-things to know first:
+Rilling can also fetch runs straight from Strava and pick up new ones when you open it or come back
+to it. Two things to know first:
 
 - **Strava requires a subscription for this.** Since June 2026 a personal API application can only
   read activities while the Strava account that owns it has an active subscription. The export file
@@ -82,11 +82,20 @@ at [strava.com/settings/api](https://www.strava.com/settings/api) and paste its 
 Client Secret into Rilling. The keys are stored in your browser only and are sent to Strava and
 nowhere else. Rilling only ever reads; it never writes to Strava.
 
+**Disconnect** makes the device forget the sign-in and removes the synced runs. Strava keeps its
+own list of apps with access to your account at
+[strava.com/settings/apps](https://www.strava.com/settings/apps); removing Rilling there is the
+way to be certain the access is gone.
+
 ### Single files
 
 GPX, TCX and FIT files (also gzipped, also zipped together) from Garmin, COROS, Suunto, Polar,
 Wahoo and most other watches and apps work too. On a computer you can drop them anywhere on the
 page.
+
+A file that carries no times (a route drawn in a planner, say) is added as an undated route. If a
+file does not say what kind of activity it holds, the type is guessed from the pace and marked as
+a guess on the run's card, where you can correct it.
 
 ## On an iPhone: install it first
 

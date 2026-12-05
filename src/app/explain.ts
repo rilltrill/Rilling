@@ -1,4 +1,4 @@
-import { MAX_BRIDGE_FRACTION, loopCacheKey } from '../core/keys';
+import { loopCacheKey } from '../core/keys';
 import type { Activity, ActivityContribution, ActivityLoops } from '../core/types';
 import type { Settings } from '../data/settings';
 import { SPORT_LABEL, SPORT_PLURAL, areaText, shortLengthText } from './format';
@@ -32,12 +32,14 @@ export function explainRun(
   }
   if (!settings.countedSports.includes(activity.sport)) {
     const what = SPORT_PLURAL[activity.sport];
+    // With no times in the file there is no pace to guess from: "Run" is only the fallback.
+    const guess = activity.durationS ? 'The type was guessed from the pace' : 'The type is a guess';
     return {
       state: 'off',
       short: 'Not counted',
       detail: `${what} do not claim territory at the moment. ${
         activity.sportGuessed
-          ? 'The type was guessed from the pace; correct it below if it is wrong, or'
+          ? `${guess}; correct it below if it is wrong, or`
           : 'Change the type below, or'
       } switch ${what.toLowerCase()} on in Settings.`,
       canForceClose: false,
@@ -53,22 +55,36 @@ export function explainRun(
       : '';
 
   if (!loops.polygons.length) {
+    const rules = settings.loopParams;
     const gap = loops.endGapM;
-    const snap = settings.loopParams.finishSnapM;
+    // Ground the route did go round, but which is smaller than the smallest loop that counts.
+    const small = loops.tooSmallM2
+      ? `${areaText(loops.tooSmallM2, u)}, and loops smaller than ${areaText(rules.minAreaM2, u)} are left out (“Smallest loop” in Settings)`
+      : '';
     let why: string;
     let offer = false;
     if (activity.forceClose) {
-      why = 'Even with finish joined to start, the route encloses no ground wider than a street.';
-    } else if (gap > snap) {
-      why = `You finished ${shortLengthText(gap, u)} from where you started; a loop closes when that gap is ${shortLengthText(snap, u)} or less.`;
+      why = small
+        ? `Even with finish joined to start, the route only goes round ${small}.`
+        : 'Even with finish joined to start, the route encloses no ground wider than a street.';
+    } else if (loops.unjoined === 'far') {
+      // The loop finder says why it left the two ends apart; the reason is not worked out again
+      // here, where only the distance the source reported would be at hand.
+      why =
+        rules.finishSnapM > 0
+          ? `You finished ${overText(gap, rules.finishSnapM, u)} from where you started; a loop closes when that gap is ${shortLengthText(rules.finishSnapM, u)} or less.`
+          : `You finished ${shortLengthText(gap, u)} from where you started, and joining finish to start is switched off (“Start and finish” in Settings is at zero).`;
       offer = true;
-    } else if (gap > MAX_BRIDGE_FRACTION * activity.distanceM && gap > settings.loopParams.gapM) {
+    } else if (loops.unjoined === 'long') {
       why = `Start and finish are ${shortLengthText(gap, u)} apart, which is too much of a run this short to call it a closed loop.`;
       offer = true;
+    } else if (small) {
+      why = `The route goes round ${small}.`;
     } else {
       why =
-        'The route never goes all the way round anything: out and back along the same streets encloses no ground.';
+        'The route never goes all the way round anything wider than a street: out and back along the same streets encloses no ground.';
     }
+    if (offer && small) why += ` On the way it goes round ${small}.`;
     return {
       state: 'none',
       short: 'No loop',
@@ -108,8 +124,10 @@ export function explainRun(
   const extra = gained - loops.areaM2;
   let what: string;
   if (extra > Math.max(50, loops.areaM2 * 0.01)) {
-    // Joining a loop to its neighbours also claims the sliver of street between them.
-    what = `${around}, all of it new ground, plus ${areaText(extra, u)} of street between it and ground you already held (gaps narrower than ${shortLengthText(settings.loopParams.gapM, u)} are closed up).`;
+    // Joining a loop to its neighbours also claims the sliver of street between them. How the
+    // gain splits between the two is not known here (part of the loop may have been held
+    // already), so only the total is stated.
+    what = `${around}. It added ${areaText(gained, u)} in all: the new ground inside, plus the street between it and ground you already held (gaps narrower than ${shortLengthText(settings.loopParams.gapM, u)} are closed up).`;
   } else if (gained >= loops.areaM2 * 0.995) {
     what = `${around}, all of it new ground.`;
   } else {
@@ -121,4 +139,10 @@ export function explainRun(
     detail: `${what}${closed}${preview}${guessed}`,
     canForceClose: false,
   };
+}
+
+/** A length that exceeds `limit`, written so that it also reads as more than the limit. */
+function overText(m: number, limit: number, units: Settings['units']): string {
+  const text = shortLengthText(m, units);
+  return text === shortLengthText(limit, units) ? `just over ${text}` : text;
 }

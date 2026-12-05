@@ -176,26 +176,11 @@ export async function init(): Promise<void> {
     return;
   }
 
-  // Strava's API terms: data fetched through the API may not be kept for more than seven days
-  // unless it is refreshed. Anything older goes; the next sync brings it back.
-  const now = Date.now();
-  const expired = stored.activities.filter(
-    (a) => a.cachedAt !== undefined && now - a.cachedAt > STRAVA_CACHE_MS,
-  );
-  const gone = new Set(expired.map((a) => a.id));
-  const activities = sortActivities(stored.activities.filter((a) => !gone.has(a.id)));
+  const activities = sortActivities(stored.activities);
   const ids = new Set(activities.map((a) => a.id));
   const loops = new Map<string, ActivityLoops>();
   for (const l of stored.loops) if (ids.has(l.activityId)) loops.set(l.activityId, l);
   setState({ activities, loops });
-  if (expired.length) {
-    await persist(() => writeActivities([], [...gone]));
-    toast(
-      `${expired.length} run${expired.length === 1 ? '' : 's'} fetched from Strava more than a week ago ${expired.length === 1 ? 'was' : 'were'} cleared (Strava's caching rule). Syncing brings them back.`,
-      'info',
-      10_000,
-    );
-  }
 
   // Show the stored territory straight away when it still matches what is on disk.
   const signature = signatureOf(territoryInputs());
@@ -207,6 +192,31 @@ export async function init(): Promise<void> {
   setState({ ready: true });
   await refreshTerritory();
   if (activities.length) setState({ persistent: await requestPersistence() });
+}
+
+/**
+ * Strava's API terms: data fetched through the API may not be kept for more than seven days
+ * unless it is refreshed. Anything older goes; the next sync brings it back.
+ *
+ * Called by the Strava plugin after it has had its chance to refresh the cache (a sync renews
+ * every run Strava still lists), so that opening the app after a week away does not empty the map
+ * only to fill it again a moment later. Returns how many runs were cleared.
+ */
+export async function purgeExpiredStrava(): Promise<number> {
+  if (isBusy()) return 0;
+  const now = Date.now();
+  const expired = getState()
+    .activities.filter((a) => a.cachedAt !== undefined && now - a.cachedAt > STRAVA_CACHE_MS)
+    .map((a) => a.id);
+  if (!expired.length) return 0;
+  // The user's decisions about these runs are kept for when they come back.
+  await removeActivities(expired, false);
+  toast(
+    `${expired.length.toLocaleString()} run${expired.length === 1 ? '' : 's'} fetched from Strava more than a week ago ${expired.length === 1 ? 'was' : 'were'} cleared (Strava's caching rule). Syncing brings them back.`,
+    'info',
+    10_000,
+  );
+  return expired.length;
 }
 
 function isTerritory(t: unknown): t is Territory {
@@ -722,7 +732,8 @@ function sanitizeActivity(raw: unknown): Activity | null {
   if (typeof r.sourceId !== 'string' || !r.sourceId) return null;
   if (!Array.isArray(r.track) || !r.track.length || !r.track.every((t) => typeof t === 'string'))
     return null;
-  if (typeof r.startTime !== 'number' || !Number.isFinite(r.startTime)) return null;
+  // Finite is not enough: beyond ±8.64e15 ms no calendar date exists, and one would be shown.
+  if (typeof r.startTime !== 'number' || Number.isNaN(new Date(r.startTime).getTime())) return null;
   if (typeof r.distanceM !== 'number' || !Number.isFinite(r.distanceM) || r.distanceM < 0)
     return null;
   if (!isBBox(r.bbox)) return null;
@@ -838,10 +849,16 @@ export function exportGeoJSON(): void {
       geometry: { type: 'MultiPolygon', coordinates: s.territory.polygons },
     });
   }
+  let synced = 0;
   for (const a of s.activities) {
     const contribution = s.contributions.get(a.id);
     const loops = s.loops.get(a.id);
     if (!contribution || !loops || !loops.polygons.length) continue;
+    // Like the backup: what came through Strava's API is a seven-day cache, not for keeping.
+    if (a.cachedAt !== undefined) {
+      synced++;
+      continue;
+    }
     features.push({
       type: 'Feature',
       properties: {
@@ -860,12 +877,25 @@ export function exportGeoJSON(): void {
     JSON.stringify({ type: 'FeatureCollection', features }),
     'application/geo+json',
   );
+  if (synced) {
+    toast(
+      `The file lists your territory and the runs imported from files. ${synced.toLocaleString()} run${synced === 1 ? '' : 's'} synced from Strava ${synced === 1 ? 'is' : 'are'} not listed one by one (Strava's caching rule).`,
+      'info',
+      10_000,
+    );
+  }
 }
 
 /** Delete every run and everything derived from it. Settings stay. */
 export async function deleteEverything(): Promise<void> {
   if (isBusy()) cancelJob();
-  decisions = {};
+  // While Strava stays connected its runs come back at the next sync. What was decided about
+  // them (not counted, closed by hand, type corrected) must still hold then.
+  const s = getState();
+  const returning = new Set(
+    s.strava.connected ? s.activities.filter((a) => a.cachedAt !== undefined).map((a) => a.id) : [],
+  );
+  decisions = Object.fromEntries(Object.entries(decisions).filter(([id]) => returning.has(id)));
   setState({
     activities: [],
     loops: new Map(),
@@ -874,6 +904,7 @@ export async function deleteEverything(): Promise<void> {
     importReport: null,
   });
   await persist(() => clearAll());
+  if (Object.keys(decisions).length) await persist(() => kvSet('decisions', decisions));
   await refreshTerritory();
   toast('All runs deleted from this device.');
 }

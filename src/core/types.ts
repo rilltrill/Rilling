@@ -142,6 +142,14 @@ export interface ActivityLoops {
   endGapM: number;
   /** The straight line that was added from finish to start to close the loop, if one was. */
   bridge: [LngLat, LngLat] | null;
+  /**
+   * Why finish and start were left apart, when they were and do not touch as it is. `far`: beyond
+   * the finish setting. `long`: the joining line would be more than a quarter of the route.
+   * `passed`: the route had already come back past its start, so the line had little left to close.
+   */
+  unjoined?: 'far' | 'long' | 'passed';
+  /** The largest area the route does go round that the smallest-loop setting threw out, m². */
+  tooSmallM2?: number;
 }
 
 /** Per-activity contribution to the overall territory. */

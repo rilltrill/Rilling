@@ -8,7 +8,7 @@ import { decodePolyline } from './geo/polyline';
  */
 
 /** Bump when the loop algorithm changes in a way that should invalidate cached results. */
-export const ENGINE_VERSION = 2;
+export const ENGINE_VERSION = 3;
 
 export const TRACK_PRECISION = 6;
 

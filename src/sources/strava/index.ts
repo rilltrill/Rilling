@@ -3,6 +3,7 @@ import {
   endJob,
   ingestParsed,
   isBusy,
+  purgeExpiredStrava,
   removeActivities,
   summaryText,
   updateJob,
@@ -12,6 +13,7 @@ import {
   StravaError,
   authorizeUrl,
   exchangeCode,
+  isStravaAddress,
   listActivities,
   redirectUri,
   revokeAccess,
@@ -34,14 +36,26 @@ import {
  */
 
 const STATE_PREFIX = 'rl';
-const AUTO_SYNC_AFTER_MS = 60 * 60_000;
+/**
+ * How old the last sync must be before the app syncs by itself (on opening, on coming back to the
+ * front, on coming back online). A sync costs one request per 200 activities, and Strava allows a
+ * personal application 100 requests per quarter of an hour.
+ */
+const AUTO_SYNC_AFTER_MS = 15 * 60_000;
 
 /** Parts of the status that are not in the stored session. */
-let transient: Pick<StravaStatus, 'syncing' | 'error' | 'strandedCode'> = {
+let transient: Pick<StravaStatus, 'syncing' | 'error' | 'errorKind' | 'strandedCode'> = {
   syncing: false,
   error: null,
+  errorKind: null,
   strandedCode: null,
 };
+
+const NO_ERROR = { error: null, errorKind: null } as const;
+
+function failure(err: unknown): Pick<StravaStatus, 'error' | 'errorKind'> {
+  return { error: text(err), errorKind: err instanceof StravaError ? err.kind : null };
+}
 
 function publish(patch: Partial<typeof transient> = {}): void {
   transient = { ...transient, ...patch };
@@ -91,14 +105,45 @@ export async function initStrava(): Promise<void> {
   window.addEventListener('storage', (e) => {
     if (e.key === null || e.key.startsWith('rilling.strava')) publish();
   });
-  if (handled) return;
-  const session = loadSession();
-  if (
-    isConnected(session) &&
-    navigator.onLine !== false &&
-    Date.now() - (session?.lastSyncAt ?? 0) > AUTO_SYNC_AFTER_MS
-  ) {
-    void syncStrava({ quiet: true });
+  // An installed phone app is hardly ever loaded afresh, only brought back to the front.
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') void autoSync();
+  });
+  window.addEventListener('pageshow', (e) => {
+    if (e.persisted) void autoSync();
+  });
+  window.addEventListener('online', () => void autoSync());
+  if (handled) {
+    await purgeExpiredStrava();
+    return;
+  }
+  await autoSync();
+}
+
+let autoSyncing = false;
+
+/**
+ * Fetch what is new when the last sync is a while ago, then clear whatever is older than Strava's
+ * rules allow. In that order: the sync renews the runs Strava still lists, so a week away does
+ * not empty the map first and fill it again a moment later.
+ */
+async function autoSync(): Promise<void> {
+  if (autoSyncing) return;
+  autoSyncing = true;
+  try {
+    const session = loadSession();
+    if (
+      isConnected(session) &&
+      navigator.onLine !== false &&
+      !transient.syncing &&
+      !isBusy() &&
+      Date.now() - (session?.lastSyncAt ?? 0) > AUTO_SYNC_AFTER_MS
+    ) {
+      await syncStrava({ quiet: true });
+    }
+    await purgeExpiredStrava();
+  } finally {
+    autoSyncing = false;
   }
 }
 
@@ -118,6 +163,9 @@ async function handleRedirect(): Promise<boolean> {
 
   const pending = loadPending();
   if (error || !code) {
+    // Only the sign-in this browser started can be called off. Anybody can make a link that
+    // says "cancelled"; it must not throw away a sign-in that is under way.
+    if (pending?.state !== state) return true;
     savePending(null);
     publish();
     toast('Strava sign-in was cancelled.', 'info');
@@ -137,7 +185,7 @@ async function handleRedirect(): Promise<boolean> {
 }
 
 async function completeSignIn(code: string, scope: string | null): Promise<void> {
-  publish({ syncing: true, error: null });
+  publish({ syncing: true, ...NO_ERROR });
   try {
     const session = await exchangeCode(code, scope);
     publish({ syncing: false });
@@ -148,7 +196,7 @@ async function completeSignIn(code: string, scope: string | null): Promise<void>
       'success',
     );
   } catch (err) {
-    publish({ syncing: false, error: text(err) });
+    publish({ syncing: false, ...failure(err) });
     toast(text(err), 'error');
     return;
   }
@@ -175,7 +223,7 @@ export function saveCredentials(clientId: string, clientSecret: string): string 
     clientSecret: secret,
     ...(current?.customApiBase ? { customApiBase: current.customApiBase } : {}),
   });
-  publish({ error: null });
+  publish(NO_ERROR);
   return null;
 }
 
@@ -189,13 +237,14 @@ function randomState(): string {
 export function beginConnect(): void {
   const session = loadSession();
   if (!session) return;
-  // Reuse a sign-in started moments ago, so a code obtained in another window still matches.
-  const pending = loadPending() ?? { state: randomState(), startedAt: Date.now() };
+  // Reuse the state of a sign-in already under way, so a code obtained in another window still
+  // matches; the half hour it is good for starts again with this press.
+  const pending = { state: loadPending()?.state ?? randomState(), startedAt: Date.now() };
   savePending(pending);
   // An installed iPhone app stays alive underneath Strava's sign-in sheet: have the "paste the
   // code" box showing for the case where the sheet hands the sign-in over to Safari.
-  publish({ error: null });
-  location.assign(authorizeUrl(session.clientId, pending.state));
+  publish(NO_ERROR);
+  location.assign(authorizeUrl(session.clientId, pending.state, session.askAgain === true));
 }
 
 /**
@@ -245,10 +294,22 @@ export function dismissStrandedCode(): void {
   publish({ strandedCode: null });
 }
 
-export function setCustomApiBase(url: string): void {
+/**
+ * Use another address for Strava's API (empty: the standard ones). Returns what is wrong with the
+ * address, or null when it was taken. Whatever is stored here is sent the Strava sign-in with
+ * every request, so only Strava's own hosts are accepted.
+ */
+export function setCustomApiBase(url: string): string | null {
   const clean = url.trim();
-  patchSession({ customApiBase: /^https:\/\/\S+$/.test(clean) ? clean : undefined });
-  publish();
+  if (clean && !isStravaAddress(clean)) {
+    return 'Only https addresses on strava.com are accepted here: your Strava sign-in is sent to this address.';
+  }
+  if ((loadSession()?.customApiBase ?? '') !== clean) {
+    // The remembered "address that worked" belongs to the old setting.
+    patchSession({ customApiBase: clean || undefined, apiBase: undefined });
+    publish();
+  }
+  return null;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -264,7 +325,7 @@ export async function syncStrava(options: { quiet?: boolean } = {}): Promise<voi
   }
   const abort = new AbortController();
   beginJob('Asking Strava for your activities', () => abort.abort());
-  publish({ syncing: true, error: null });
+  publish({ syncing: true, ...NO_ERROR });
   try {
     const listed = await listActivities(
       (count) => updateJob(`Fetched ${count.toLocaleString()} activities from Strava`, 0, 0),
@@ -291,7 +352,7 @@ export async function syncStrava(options: { quiet?: boolean } = {}): Promise<voi
       cachedAt: now,
     });
     if (!summary) {
-      publish({ syncing: false, error: 'The sync did not finish.' });
+      publish({ syncing: false, error: 'The sync did not finish.', errorKind: null });
       return;
     }
     if (summary.cancelled) {
@@ -327,7 +388,7 @@ export async function syncStrava(options: { quiet?: boolean } = {}): Promise<voi
       return;
     }
     console.error('Strava sync failed', err);
-    publish({ syncing: false, error: text(err) });
+    publish({ syncing: false, ...failure(err) });
     // A background sync that merely could not get online is not worth interrupting anyone for.
     const silent = quiet && err instanceof StravaError && err.kind === 'network';
     if (!silent) toast(text(err), 'error', 14_000);
@@ -348,9 +409,17 @@ function cachedStravaIds(): string[] {
 
 /** Sign out of Strava and drop everything that came through its API. The API keys stay for next time. */
 export async function disconnectStrava(): Promise<void> {
+  await signOut(false);
+}
+
+/** Disconnect and also forget the Client ID and Secret. */
+export async function forgetStrava(): Promise<void> {
+  await signOut(true);
+}
+
+async function signOut(forgetKeys: boolean): Promise<void> {
   const session = loadSession();
   if (!session) return;
-  revokeAccess(session);
   patchSession({
     accessToken: undefined,
     refreshToken: undefined,
@@ -358,21 +427,38 @@ export async function disconnectStrava(): Promise<void> {
     athleteName: undefined,
     scope: undefined,
     lastSyncAt: undefined,
+    apiBase: undefined,
+    askAgain: undefined,
   });
   savePending(null);
   const ids = cachedStravaIds();
   await removeActivities(ids, false);
-  publish({ error: null, syncing: false });
+  publish({ ...NO_ERROR, syncing: false });
+  // This device has forgotten the sign-in. Whether Strava has too cannot always be told from a
+  // page, so say so unless Strava confirmed it. The keys are needed for the asking, which is why
+  // they are only dropped afterwards.
+  const wasConnected = isConnected(session);
+  const confirmed = wasConnected ? await revokeAccess(session) : true;
+  if (forgetKeys) {
+    saveSession(null);
+    publish(NO_ERROR);
+  }
+  const removed = ids.length
+    ? ` ${ids.length.toLocaleString()} synced run${ids.length === 1 ? '' : 's'} removed; imported files are untouched.`
+    : '';
+  const keys = forgetKeys ? ' Your API keys are gone from this device too.' : '';
+  if (!wasConnected) {
+    toast(
+      forgetKeys ? `Strava keys removed from this device.${removed}` : `Signed out.${removed}`,
+      'info',
+    );
+    return;
+  }
   toast(
-    ids.length
-      ? `Disconnected from Strava. ${ids.length.toLocaleString()} synced run${ids.length === 1 ? '' : 's'} removed; imported files are untouched.`
-      : 'Disconnected from Strava.',
+    confirmed
+      ? `Disconnected from Strava.${removed}${keys}`
+      : `Disconnected on this device.${removed}${keys} To be certain Strava has forgotten the app too, remove it under strava.com/settings/apps.`,
+    'info',
+    confirmed ? 5000 : 16_000,
   );
-}
-
-/** Disconnect and also forget the Client ID and Secret. */
-export async function forgetStrava(): Promise<void> {
-  await disconnectStrava();
-  saveSession(null);
-  publish({ error: null });
 }

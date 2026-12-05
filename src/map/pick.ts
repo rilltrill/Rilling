@@ -64,22 +64,28 @@ export function runsAt(
   // Longitudes of drawn tracks are continuous; bring the tap into the usual range for comparison.
   const p: LngLat = [((((point[0] + 180) % 360) + 360) % 360) - 180, point[1]];
   const kx = M_PER_DEG * Math.cos(p[1] * RAD);
-  const padLat = toleranceM / M_PER_DEG;
-  const padLng = toleranceM / Math.max(1, kx);
+  // A tolerance that is not a number matches no route, but loops around the point still count.
+  const reach = Number.isFinite(toleranceM) ? Math.max(0, toleranceM) : 0;
+  const padLat = reach / M_PER_DEG;
+  const padLng = reach / Math.max(1, kx);
 
   const near: { id: string; d: number }[] = [];
   const around: { id: string; area: number }[] = [];
   for (const a of activities) {
     const [w, s, e, n] = a.bbox;
     if (p[1] < s - padLat || p[1] > n + padLat) continue;
-    // A run across the antimeridian has a box as wide as the world, and its drawn route and loops
-    // continue past 180 degrees: compare against every copy of the tapped point.
+    // The tap has a twin one whole turn of the globe away on either side, and near the
+    // antimeridian the twin is the one that counts: a run that stops just short of the line is a
+    // few metres from a tap just across it, and a run across the line has a box as wide as the
+    // world, with a drawn route and loops that continue past 180 degrees.
     const crosses = e - w > 180;
-    if (!crosses && (p[0] < w - padLng || p[0] > e + padLng)) continue;
+    const copies = [p[0], p[0] + 360, p[0] - 360];
+    const tries = crosses ? copies : copies.filter((lng) => lng >= w - padLng && lng <= e + padLng);
+    if (!tries.length) continue;
     const l = loops.get(a.id);
     let d = Infinity;
     let area = Infinity;
-    for (const lng of crosses ? [p[0], p[0] + 360, p[0] - 360] : [p[0]]) {
+    for (const lng of tries) {
       const q: LngLat = [lng, p[1]];
       for (const segment of trackOf(a)) d = Math.min(d, distanceToLineM(q, segment, kx));
       if (!l) continue;

@@ -21,6 +21,11 @@ export interface StravaSession {
   apiBase?: string;
   /** An address typed in by the user under Advanced; tried first when set. */
   customApiBase?: string;
+  /**
+   * The last sign-in came back without access to activities: show Strava's consent page again
+   * next time instead of letting Strava wave the same grant through.
+   */
+  askAgain?: boolean;
 }
 
 const KEY = 'rilling.strava.v1';
@@ -73,8 +78,11 @@ const PENDING_MAX_AGE_MS = 30 * 60_000;
 export function loadPending(): PendingSignIn | null {
   try {
     const p = JSON.parse(localStorage.getItem(PENDING_KEY) ?? 'null') as PendingSignIn | null;
-    if (!p || typeof p.state !== 'string' || Date.now() - p.startedAt > PENDING_MAX_AGE_MS)
-      return null;
+    if (!p || typeof p.state !== 'string' || !Number.isFinite(p.startedAt)) return null;
+    // A start time in the future means the clock was changed; a minute of slack for small
+    // adjustments, no more, or the entry would stay good for as long as the clock was ahead.
+    const age = Date.now() - p.startedAt;
+    if (age > PENDING_MAX_AGE_MS || age < -60_000) return null;
     return p;
   } catch {
     return null;

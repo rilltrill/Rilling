@@ -33,7 +33,10 @@ export function RunCard({ id }: { id: string }) {
   const newer = activities[index - 1];
   const older = activities[index + 1];
   const time = durationText(activity.durationS);
-  const fromStrava = activity.source === 'strava';
+  // Fetched through Strava's API: a cache that the next sync would bring straight back, so there
+  // is nothing to delete; "Don't count this run" is the way to keep it out. Runs from files
+  // (the Strava export among them) are the user's own copies and can be deleted.
+  const synced = activity.cachedAt !== undefined;
   const counted = verdict.state !== 'off';
 
   return (
@@ -132,7 +135,7 @@ export function RunCard({ id }: { id: string }) {
               ))}
             </select>
           </label>
-          {fromStrava && activity.externalUrl && (
+          {activity.source === 'strava' && activity.externalUrl && (
             <a
               className="strava-link"
               href={activity.externalUrl}
@@ -142,7 +145,7 @@ export function RunCard({ id }: { id: string }) {
               View on Strava <IconExternal size={15} />
             </a>
           )}
-          {!fromStrava &&
+          {!synced &&
             (confirmDelete ? (
               <button className="btn danger" onClick={() => void removeActivities([id])}>
                 <IconTrash size={18} /> Really delete
@@ -153,6 +156,7 @@ export function RunCard({ id }: { id: string }) {
               </button>
             ))}
         </div>
+        {synced && <p className="powered">Powered by Strava</p>}
       </div>
     </section>
   );

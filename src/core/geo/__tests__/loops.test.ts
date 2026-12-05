@@ -383,6 +383,47 @@ describe('findLoops: start/finish forgiveness', () => {
       ]),
     ];
     expect(total(horseshoe, { ...P, finishSnapM: 200 }).area).toBe(0);
+    expect(total(horseshoe, { ...P, finishSnapM: 200 }).res.unjoined).toBe('long');
+  });
+  it('says why finish and start were left apart', () => {
+    // Beyond the finish setting.
+    expect(total(almost, { ...P, finishSnapM: 50 }).res.unjoined).toBe('far');
+    expect(total(almost, { ...P, finishSnapM: 0 }).res.unjoined).toBe('far');
+    // Joined: nothing to explain. Nor when the ends meet or touch as they are.
+    expect(total(almost, { ...P, finishSnapM: 100 }).res.unjoined).toBeUndefined();
+    expect(
+      total([densify(rect(200, 100))], { ...P, finishSnapM: 100 }).res.unjoined,
+    ).toBeUndefined();
+    const touching = [
+      densify([
+        [0, 0],
+        [300, 0],
+        [300, 300],
+        [0, 300],
+        [0, 15],
+      ]),
+    ];
+    const met = total(touching, { ...P, finishSnapM: 0 });
+    expect(met.res.unjoined).toBeUndefined();
+    expect(met.area).toBeGreaterThan(85000);
+    // Out and back past the start, ending round the corner: the line had nothing left to close.
+    const pastTheStart = [
+      densify([
+        [0, 100],
+        [0, 1600],
+        [6, 1600],
+        [6, 0],
+        [100, 0],
+      ]),
+    ];
+    expect(total(pastTheStart, { ...P, finishSnapM: 200 }).res.unjoined).toBe('passed');
+    // The runner's own word settles it either way.
+    const forced = findLoops(
+      [place(almost[0]!, NYC)],
+      { ...P, finishSnapM: 0 },
+      { forceClose: true },
+    );
+    expect(forced.unjoined).toBeUndefined();
   });
   it('does not cut a corner when the route already came back past its start', () => {
     // The watch is started 100 m up the street. Out and back along that street, on past the
@@ -508,6 +549,30 @@ describe('findLoops: parameters', () => {
   it('drops loops below the minimum area', () => {
     expect(total(block, { ...P, minAreaM2: 5000 }).area).toBe(0);
     expect(total(block, { ...P, minAreaM2: 500 }).area).toBeGreaterThan(3000);
+  });
+  it('says how much ground the minimum area threw out', () => {
+    const dropped = total(block, { ...P, minAreaM2: 5000 }).res;
+    expect(dropped.polygons).toHaveLength(0);
+    expect(dropped.tooSmallM2).toBeGreaterThan(3400);
+    expect(dropped.tooSmallM2).toBeLessThan(3700);
+    // Nothing to report when the loop counts, or when there was never a loop at all.
+    expect(total(block, { ...P, minAreaM2: 500 }).res.tooSmallM2).toBeUndefined();
+    const outAndBack = [
+      densify([
+        [0, 0],
+        [800, 0],
+        [0, 4],
+      ]),
+    ];
+    expect(total(outAndBack, { ...P, minAreaM2: 5000 }).res.tooSmallM2).toBeUndefined();
+    // A big loop and a small one in the same run: the big one counts, the small one is named.
+    const both = [
+      densify(rect(300, 300)),
+      densify(rect(60, 60)).map(([x, y]): XY => [x + 1000, y]),
+    ];
+    const mixed = total(both, { ...P, minAreaM2: 5000 }).res;
+    expect(mixed.polygons).toHaveLength(1);
+    expect(mixed.tooSmallM2).toBeGreaterThan(3400);
   });
   it('survives absurd settings', () => {
     for (const params of [

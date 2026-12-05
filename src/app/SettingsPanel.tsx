@@ -9,13 +9,13 @@ import {
   updateSettings,
   type StorageUse,
 } from '../data/actions';
-import { MAX_GAP_M, TERRITORY_COLORS } from '../data/settings';
+import { MAX_GAP_M, MAX_MIN_AREA_M2, TERRITORY_COLORS } from '../data/settings';
 import { useApp } from '../data/store';
 import { SPORT_PLURAL, areaText, shortLengthText } from './format';
 import { IconCheck, IconDownload, IconTrash, IconUpload } from './icons';
 import { Sheet } from './Sheet';
 
-const MIN_AREAS = [0, 250, 500, 1000, 2500, 5000, 10_000, 25_000];
+const MIN_AREAS = [0, 250, 500, 1000, 2500, 5000, 10_000, MAX_MIN_AREA_M2];
 
 function Segmented<T extends string>({
   label,
@@ -103,6 +103,7 @@ export function SettingsPanel() {
   const runCount = useApp((s) => s.activities.length);
   const persistent = useApp((s) => s.persistent);
   const storageError = useApp((s) => s.storageError);
+  const stravaConnected = useApp((s) => s.strava.connected);
   const [use, setUse] = useState<StorageUse | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const restoreInput = useRef<HTMLInputElement>(null);
@@ -122,10 +123,9 @@ export function SettingsPanel() {
         : [...settings.countedSports, sport],
     });
   };
-  const areaIndex = Math.max(
-    0,
-    MIN_AREAS.findIndex((a) => a >= rules.minAreaM2),
-  );
+  // A value between two steps shows as the next step up; one beyond the last, as the last.
+  const areaStep = MIN_AREAS.findIndex((a) => a >= rules.minAreaM2);
+  const areaIndex = areaStep < 0 ? MIN_AREAS.length - 1 : areaStep;
   const isDefault =
     rules.gapM === DEFAULT_LOOP_PARAMS.gapM &&
     rules.finishSnapM === DEFAULT_LOOP_PARAMS.finishSnapM &&
@@ -288,6 +288,12 @@ export function SettingsPanel() {
             void importFiles(files);
           }}
         />
+        {confirmDelete && stravaConnected && (
+          <p className="note">
+            Strava stays connected, so the runs synced from it come back at the next sync. To keep
+            them away, disconnect first under Add runs &rarr; Strava.
+          </p>
+        )}
         <div className="row">
           {confirmDelete ? (
             <>

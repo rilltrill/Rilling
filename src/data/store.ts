@@ -49,6 +49,8 @@ export interface StravaStatus {
   syncing: boolean;
   /** A message for the user when the last connect/sync failed. */
   error: string | null;
+  /** What kind of failure that was (the Strava plugin's own names), so the card can offer the remedy. */
+  errorKind: string | null;
   /**
    * A sign-in was started here and has not come back yet. On an installed iPhone app Strava's page
    * can end up in Safari, and the code it shows has to be pasted in by hand.
@@ -113,6 +115,7 @@ let state: AppState = {
     lastSyncAt: null,
     syncing: false,
     error: null,
+    errorKind: null,
     awaitingCode: false,
     strandedCode: null,
   },

@@ -6,6 +6,8 @@ import { DEFAULT_LOOP_PARAMS, type LoopParams, type Sport } from '../core/types'
  * setting stops short of them.
  */
 export const MAX_GAP_M = 40;
+/** The largest "Smallest loop" on offer: a setting beyond it could not be shown or undone. */
+export const MAX_MIN_AREA_M2 = 25_000;
 
 export type Units = 'metric' | 'imperial';
 export type MapTheme = 'dark' | 'light';
@@ -79,7 +81,7 @@ export function sanitizeSettings(raw: unknown): Settings {
     loopParams: {
       gapM: num(lp.gapM, d.loopParams.gapM, 5, MAX_GAP_M),
       finishSnapM: num(lp.finishSnapM, d.loopParams.finishSnapM, 0, 300),
-      minAreaM2: num(lp.minAreaM2, d.loopParams.minAreaM2, 0, 100000),
+      minAreaM2: num(lp.minAreaM2, d.loopParams.minAreaM2, 0, MAX_MIN_AREA_M2),
     },
     mapTheme: r.mapTheme === 'light' || r.mapTheme === 'dark' ? r.mapTheme : d.mapTheme,
     showRoutes: typeof r.showRoutes === 'boolean' ? r.showRoutes : d.showRoutes,

@@ -81,7 +81,19 @@ export interface LoopGeometry {
   endGapM: number;
   /** The finish-to-start line that was added to close the loop, if any. */
   bridge: [LngLat, LngLat] | null;
+  /** Why finish and start were left apart, when they were (and do not touch as it is). */
+  unjoined?: Unjoined;
+  /** The largest area the route does go round that the smallest-loop rule threw out, m². */
+  tooSmallM2?: number;
 }
+
+/**
+ * far:    further apart than the finish setting allows.
+ * long:   near enough, but the joining line would be more than a quarter of the whole route.
+ * passed: near enough, but the route had already come back past its start (or been where it
+ *         finishes), so the line would only tie off a short stretch of it.
+ */
+export type Unjoined = 'far' | 'long' | 'passed';
 
 export interface LoopOptions {
   /** Join finish to start whatever the distance (the user says this run was a loop). */
@@ -113,7 +125,7 @@ function offset(paths: Paths64, deltaM: number, endType: EndType): Paths64 {
  * of the start and the first pass of the finish counts, and the usual rule (the line may be at
  * most a quarter of what it closes) is applied to that.
  */
-function openLength(paths: Paths64, reach: number): number {
+function openLength(paths: Paths64, reach: number): { open: number; total: number } {
   const start = paths[0]![0]!;
   const lastPath = paths[paths.length - 1]!;
   const finish = lastPath[lastPath.length - 1]!;
@@ -155,7 +167,7 @@ function openLength(paths: Paths64, reach: number): number {
     arriving = false;
     firstNearFinish = at;
   }
-  return Math.max(0, firstNearFinish - lastNearStart);
+  return { open: Math.max(0, firstNearFinish - lastNearStart), total };
 }
 
 /** The point of segment a-b nearest to c: how far away it is, and where on the segment (0 to 1). */
@@ -237,14 +249,18 @@ export function findLoops(
   const endGap = Math.hypot(finish.x - start.x, finish.y - start.y);
   const endGapM = endGap / SCALE;
   let bridge: [LngLat, LngLat] | null = null;
+  let unjoined: Unjoined | undefined;
   if (endGap > 0) {
     // "Passing" means close enough that step 1 below is sure to join the two (round joins are
     // approximated, so the ribbon can be a little thinner than the gap). Erring on the near side
     // is the safe way round: a pass that is missed can add a sliver, a pass that is imagined
     // would lose a whole loop.
     const reachM = Math.max(0, gapM - 2 * ARC_TOLERANCE_M - 0.5);
-    const allowed =
-      endGapM <= snapM && endGap <= MAX_BRIDGE_FRACTION * openLength(paths, reachM * SCALE);
+    const { open, total } = openLength(paths, reachM * SCALE);
+    const allowed = endGapM <= snapM && endGap <= MAX_BRIDGE_FRACTION * open;
+    if (!options.forceClose && !allowed && endGapM > reachM) {
+      unjoined = endGapM > snapM ? 'far' : endGap > MAX_BRIDGE_FRACTION * total ? 'long' : 'passed';
+    }
     if (options.forceClose || allowed) {
       paths = paths.concat([[{ ...finish }, { ...start }]]);
       bridge = [
@@ -254,7 +270,13 @@ export function findLoops(
       settleLongitudes(bridge);
     }
   }
-  const none: LoopGeometry = { polygons: [], areasM2: [], endGapM, bridge: null };
+  const none: LoopGeometry = {
+    polygons: [],
+    areasM2: [],
+    endGapM,
+    bridge: null,
+    ...(unjoined ? { unjoined } : {}),
+  };
 
   const d = gapM / 2;
   const w = Math.max(gapM, MIN_WIDTH_M) / 2 + 0.5;
@@ -279,6 +301,7 @@ export function findLoops(
   clipper.execute(ClipType.Intersection, FillRule.NonZero, tree);
 
   const found: { polygon: Polygon; areaM2: number }[] = [];
+  let tooSmallM2 = 0;
   const toRing = (path: Path64, wantPositive: boolean): Ring | null => {
     const simple = simplifyPath(path, OUT_SIMPLIFY_M * SCALE, true);
     if (simple.length < 3) return null;
@@ -312,6 +335,7 @@ export function findLoops(
           found.push({ polygon, areaM2: polygonAreaM2(polygon) });
         }
       }
+      if (planarM2 > 0 && planarM2 < minAreaM2) tooSmallM2 = Math.max(tooSmallM2, planarM2);
       // Islands inside holes are polygons in their own right.
       for (const hole of holes) for (let i = 0; i < hole.count; i++) visitOuter(hole.child(i));
     }
@@ -325,5 +349,7 @@ export function findLoops(
     endGapM,
     // Only report the bridge when it actually produced territory.
     bridge: found.length ? bridge : null,
+    ...(unjoined ? { unjoined } : {}),
+    ...(tooSmallM2 > 0 ? { tooSmallM2: Math.round(tooSmallM2) } : {}),
   };
 }

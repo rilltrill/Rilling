@@ -27,6 +27,25 @@ export const DEFAULT_API_BASES = [
   'https://www.api-v3.strava.com',
 ];
 
+/**
+ * The access token is only ever sent to Strava's own hosts. This also holds for an address typed
+ * in by hand, whatever a helpful stranger's "fix" says to paste there.
+ */
+export function isStravaAddress(url: string): boolean {
+  try {
+    const u = new URL(url.trim());
+    return (
+      u.protocol === 'https:' &&
+      u.username === '' &&
+      u.password === '' &&
+      u.port === '' &&
+      (u.hostname === 'strava.com' || u.hostname.endsWith('.strava.com'))
+    );
+  } catch {
+    return false;
+  }
+}
+
 /** We ask for private activities too: without it "Only you" runs and the hidden start of routes are missing. */
 export const WANTED_SCOPE = 'activity:read_all';
 
@@ -36,6 +55,7 @@ export type StravaErrorKind =
   | 'expired'
   | 'inactive'
   | 'scope'
+  | 'refused'
   | 'rate-limit'
   | 'server'
   | 'cancelled';
@@ -60,6 +80,8 @@ const MESSAGES: Record<StravaErrorKind, string> = {
     'Strava says your API application is inactive. Since June 2026 the Strava account that owns the application needs an active subscription; after subscribing, reactivate it at strava.com/settings/api. Importing your Strava export file works without one.',
   scope:
     'Strava did not grant access to your activities. Connect again and leave the activity boxes ticked.',
+  refused:
+    'Strava refused the request. If it keeps happening, check at strava.com/settings/api that your API application is active (since June 2026 the Strava account that owns it needs a subscription).',
   'rate-limit':
     "Strava's request limit for your API application is used up for now. It resets every 15 minutes (and daily at midnight UTC); try again a little later.",
   server: 'Strava is having trouble right now. Try again in a few minutes.',
@@ -78,8 +100,9 @@ interface StravaFault {
 
 async function faults(res: Response): Promise<StravaFault[]> {
   try {
-    const body = (await res.json()) as { errors?: StravaFault[] };
-    return Array.isArray(body?.errors) ? body.errors : [];
+    const body = (await res.json()) as { errors?: unknown } | null;
+    const list: unknown[] = Array.isArray(body?.errors) ? body.errors : [];
+    return list.filter((f): f is StravaFault => !!f && typeof f === 'object');
   } catch {
     return [];
   }
@@ -98,12 +121,14 @@ export function redirectUri(): string {
   return location.origin + location.pathname;
 }
 
-export function authorizeUrl(clientId: string, state: string): string {
+export function authorizeUrl(clientId: string, state: string, askAgain = false): string {
   const params = new URLSearchParams({
     client_id: clientId,
     redirect_uri: redirectUri(),
     response_type: 'code',
-    approval_prompt: 'auto',
+    // "auto" skips Strava's consent page when the app was authorised before, which is no help
+    // when what was authorised before left the activity boxes unticked.
+    approval_prompt: askAgain ? 'force' : 'auto',
     scope: WANTED_SCOPE,
     state,
   });
@@ -126,16 +151,24 @@ interface TokenResponse {
   athlete?: { firstname?: string; lastname?: string; username?: string | null };
 }
 
-async function tokenRequest(params: Record<string, string>): Promise<TokenResponse> {
-  let networkError: unknown;
+async function tokenRequest(
+  params: Record<string, string>,
+  signal?: AbortSignal,
+): Promise<TokenResponse> {
   for (const url of TOKEN_URLS) {
     let res: Response;
     try {
       // A URLSearchParams body makes this a "simple" form post: no preflight, no custom headers.
-      res = await fetch(url, { method: 'POST', body: new URLSearchParams(params) });
+      res = await fetch(url, {
+        method: 'POST',
+        body: new URLSearchParams(params),
+        ...(signal ? { signal } : {}),
+      });
     } catch (err) {
-      networkError = err;
-      continue;
+      // No second try at another address: the code or refresh token in this request is good for
+      // one use, and the request may have arrived although no reply came back.
+      console.warn('Strava token request failed', err);
+      throw fail('network');
     }
     if (res.ok) {
       const body = (await res.json().catch(() => null)) as TokenResponse | null;
@@ -149,15 +182,18 @@ async function tokenRequest(params: Record<string, string>): Promise<TokenRespon
     if (has(list, /RefreshToken|AuthorizationCode|\bcode\b/i)) throw fail('expired');
     throw fail('credentials');
   }
-  console.warn('Strava token request failed', networkError);
-  throw fail('network');
+  throw fail('server', 'HTTP 404');
 }
 
 function storeTokens(
   token: TokenResponse,
   extra: Partial<StravaSession> = {},
 ): StravaSession | null {
-  const patch: Partial<StravaSession> = { ...extra, accessToken: token.access_token };
+  const patch: Partial<StravaSession> = {
+    ...extra,
+    accessToken: token.access_token,
+    askAgain: undefined,
+  };
   if (token.refresh_token) patch.refreshToken = token.refresh_token;
   patch.expiresAt =
     typeof token.expires_at === 'number'
@@ -184,8 +220,15 @@ export async function exchangeCode(
     code,
     grant_type: 'authorization_code',
   });
+  // The keys may have been changed, or forgotten, while Strava was answering.
+  const now = loadSession();
+  if (!now || now.clientId !== session.clientId || now.clientSecret !== session.clientSecret)
+    throw fail('cancelled');
   const scope = token.scope ?? grantedScope;
-  if (scope && !scopeAllowsActivities(scope)) throw fail('scope');
+  if (scope && !scopeAllowsActivities(scope)) {
+    patchSession({ askAgain: true });
+    throw fail('scope');
+  }
   const extra: Partial<StravaSession> = {};
   if (grantedScope && !token.scope) extra.scope = grantedScope;
   const stored = storeTokens(token, extra);
@@ -193,10 +236,16 @@ export async function exchangeCode(
   return stored;
 }
 
+/** Where the browser has no cross-tab lock, at least this page's own requests take turns. */
+let turn: Promise<unknown> = Promise.resolve();
+
 /** Run `task` while holding a cross-tab lock, where the browser has one. */
 function exclusive<T>(task: () => Promise<T>): Promise<T> {
   const locks = (navigator as Navigator & { locks?: LockManager }).locks;
-  return locks ? (locks.request('rilling-strava-token', task) as Promise<T>) : task();
+  if (locks) return locks.request('rilling-strava-token', task) as Promise<T>;
+  const run = turn.then(task);
+  turn = run.catch(() => undefined);
+  return run;
 }
 
 const EXPIRY_MARGIN_S = 300;
@@ -205,20 +254,22 @@ const EXPIRY_MARGIN_S = 300;
  * A usable access token, refreshing it first when it is about to run out. Refresh tokens are
  * single-use and Strava issues a new one each time, so refreshes are serialised across tabs and
  * the session is re-read inside the lock in case another tab got there first.
+ *
+ * `rejected` is an access token Strava has just refused: it is not handed out again.
  */
-async function accessToken(force = false): Promise<string> {
+async function accessToken(rejected?: string): Promise<string> {
   const valid = (s: StravaSession | null) =>
     !!s?.accessToken &&
+    s.accessToken !== rejected &&
     typeof s.expiresAt === 'number' &&
     s.expiresAt - EXPIRY_MARGIN_S > Date.now() / 1000;
   const before = loadSession();
   if (!before?.refreshToken) throw fail('expired');
-  if (!force && valid(before)) return before.accessToken!;
+  if (valid(before)) return before.accessToken!;
   return exclusive(async () => {
     const session = loadSession();
     if (!session?.refreshToken) throw fail('expired');
-    const refreshedElsewhere = session.accessToken !== before.accessToken;
-    if (valid(session) && (!force || refreshedElsewhere)) return session.accessToken!;
+    if (valid(session)) return session.accessToken!;
     try {
       const token = await tokenRequest({
         client_id: session.clientId,
@@ -226,12 +277,22 @@ async function accessToken(force = false): Promise<string> {
         grant_type: 'refresh_token',
         refresh_token: session.refreshToken,
       });
+      // Disconnected, or the keys changed, while Strava was answering: these tokens belong to a
+      // connection that is no longer wanted.
+      if (loadSession()?.refreshToken !== session.refreshToken) throw fail('cancelled');
       storeTokens(token);
       return token.access_token!;
     } catch (err) {
       if (err instanceof StravaError && err.kind === 'expired') {
-        // The refresh token is dead (revoked on strava.com, or used by a copy of the app).
-        patchSession({ accessToken: undefined, refreshToken: undefined, expiresAt: undefined });
+        const now = loadSession();
+        if (now?.refreshToken === session.refreshToken) {
+          // The refresh token is dead (revoked on strava.com, or used by a copy of the app).
+          patchSession({ accessToken: undefined, refreshToken: undefined, expiresAt: undefined });
+        } else if (valid(now)) {
+          // Somebody else used it first (another tab, where the browser has no lock to make
+          // them take turns) and has already stored what Strava gave in return.
+          return now!.accessToken!;
+        }
       }
       throw err;
     }
@@ -245,9 +306,19 @@ async function accessToken(force = false): Promise<string> {
 function apiBases(session: StravaSession | null): string[] {
   const clean = (u: string) => u.trim().replace(/\/+$/, '');
   const order = [session?.customApiBase, session?.apiBase, ...DEFAULT_API_BASES]
-    .filter((u): u is string => typeof u === 'string' && /^https:\/\//.test(u.trim()))
+    .filter((u): u is string => typeof u === 'string' && isStravaAddress(u))
     .map(clean);
   return [...new Set(order)];
+}
+
+/**
+ * The sign-in is of no further use (Strava will not accept it, or it cannot read activities):
+ * drop the tokens so the card offers "Connect with Strava" again. The keys stay.
+ */
+function dropTokens(rejected: string, extra: Partial<StravaSession> = {}): void {
+  // Unless somebody has signed in afresh in the meantime.
+  if (loadSession()?.accessToken !== rejected) return;
+  patchSession({ accessToken: undefined, refreshToken: undefined, expiresAt: undefined, ...extra });
 }
 
 async function apiGet<T>(
@@ -258,7 +329,9 @@ async function apiGet<T>(
   let token = await accessToken();
   const bases = apiBases(loadSession());
   let reauthorised = false;
-  let lastError: StravaError = fail('network');
+  // What to report when no address works: what Strava said, if any address answered at all, and
+  // "could not reach Strava" only when none did.
+  let answered: StravaError | null = null;
   for (let i = 0; i < bases.length; i++) {
     const base = bases[i]!;
     let res: Response;
@@ -271,34 +344,58 @@ async function apiGet<T>(
       if (signal?.aborted) throw fail('cancelled');
       // Unreachable host, or the browser refused the reply: try the next address.
       console.warn(`Strava request to ${base} failed`, err);
-      lastError = fail('network');
       continue;
     }
-    if (res.status === 401 && !reauthorised) {
+    if (res.status === 401) {
+      // A token that is good but may not read activities gets this answer too; a new token
+      // would not change it.
+      if (has(await faults(res), /permission|scope/i)) {
+        dropTokens(token, { askAgain: true });
+        throw fail('scope');
+      }
+      if (reauthorised) {
+        dropTokens(token);
+        throw fail('expired');
+      }
       // The token was revoked or expired early: get a new one and ask this address once more.
       reauthorised = true;
-      token = await accessToken(true);
+      token = await accessToken(token);
       i--;
       continue;
     }
     if (res.ok) {
-      if (loadSession()?.apiBase !== base) patchSession({ apiBase: base });
-      return (await res.json()) as T;
+      let body: T;
+      try {
+        body = (await res.json()) as T;
+      } catch {
+        if (signal?.aborted) throw fail('cancelled');
+        // A page from a proxy or a Wi-Fi sign-in wall, not Strava's answer.
+        answered = fail('server', 'unreadable reply');
+        continue;
+      }
+      // Remember which of Strava's addresses answered (never one typed in by hand: that one is
+      // tried first anyway, and must stop being used the moment it is taken out again).
+      if (DEFAULT_API_BASES.includes(base) && loadSession()?.apiBase !== base) {
+        patchSession({ apiBase: base });
+      }
+      return body;
     }
-    if (res.status === 401) throw fail('expired');
     if (res.status === 429) throw fail('rate-limit');
     if (res.status === 403) {
       const list = await faults(res);
       if (has(list, /inactive|status/i)) throw fail('inactive');
-      if (has(list, /permission|scope/i)) throw fail('scope');
-      throw fail('inactive', 'HTTP 403');
+      if (has(list, /permission|scope/i)) {
+        dropTokens(token, { askAgain: true });
+        throw fail('scope');
+      }
+      throw fail('refused', 'HTTP 403');
     }
     // A retired address answers "not found" or "gone": move on to the next one.
-    lastError = fail('server', `HTTP ${res.status}`);
+    answered = fail('server', `HTTP ${res.status}`);
     if (res.status === 404 || res.status === 410 || res.status >= 500) continue;
-    throw lastError;
+    throw answered;
   }
-  throw lastError;
+  throw answered ?? fail('network');
 }
 
 const PAGE_SIZE = 200;
@@ -320,32 +417,87 @@ export async function listActivities(
       { per_page: String(PAGE_SIZE), page: String(page) },
       signal,
     );
-    if (!Array.isArray(batch) || batch.length === 0) break;
+    // Only an empty list is the end. Anything else that is not a list must not pass for "no more
+    // activities": the sync would go on to remove every run it did not see.
+    if (!Array.isArray(batch)) throw fail('server', 'unexpected reply to the activity list');
+    if (batch.length === 0) break;
     all.push(...batch);
     onProgress(all.length);
   }
   return all;
 }
 
+const REVOKE_TIMEOUT_MS = 8000;
+
 /**
- * Tell Strava to forget this app's access. Best effort and fire-and-forget: the replies cannot be
- * read from a page, and the local data is wiped whatever happens.
+ * Tell Strava to forget this app's access, with the session as it was before disconnecting.
+ * Returns true only when Strava confirmed it; otherwise the caller should point the user at
+ * strava.com/settings/apps, because from a page there is no telling:
+ *
+ *  - /oauth/revoke wants the application's keys in an Authorization header, which a browser
+ *    only sends after asking Strava's permission (a "preflight"). Where Strava grants it, the
+ *    answer can be read and the revocation is certain.
+ *  - /oauth/deauthorize takes the access token as a form field and needs no permission, but its
+ *    answer cannot be read, it needs a token that has not run out (hence the refresh first),
+ *    and Strava retires it in June 2027.
  */
-export function revokeAccess(session: StravaSession): void {
-  const post = (url: string, params: Record<string, string>) =>
-    fetch(url, {
-      method: 'POST',
-      body: new URLSearchParams(params),
-      mode: 'no-cors',
-      keepalive: true,
-    }).catch(() => undefined);
-  if (session.accessToken) void post(DEAUTHORIZE_URL, { access_token: session.accessToken });
-  if (session.refreshToken) {
-    void post(REVOKE_URL, {
-      token: session.refreshToken,
-      token_type_hint: 'refresh_token',
-      client_id: session.clientId,
-      client_secret: session.clientSecret,
-    });
+export async function revokeAccess(session: StravaSession): Promise<boolean> {
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), REVOKE_TIMEOUT_MS);
+  try {
+    let access = session.accessToken;
+    let refresh = session.refreshToken;
+    const fresh =
+      typeof session.expiresAt === 'number' && session.expiresAt - 60 > Date.now() / 1000;
+    if (refresh && (!access || !fresh)) {
+      try {
+        const token = await tokenRequest(
+          {
+            client_id: session.clientId,
+            client_secret: session.clientSecret,
+            grant_type: 'refresh_token',
+            refresh_token: refresh,
+          },
+          abort.signal,
+        );
+        access = token.access_token;
+        if (token.refresh_token) refresh = token.refresh_token;
+      } catch {
+        // Offline, or the sign-in is already dead: go on with what there is.
+      }
+    }
+    let confirmed = false;
+    if (refresh) {
+      try {
+        const res = await fetch(REVOKE_URL, {
+          method: 'POST',
+          headers: {
+            Authorization: `Basic ${btoa(`${session.clientId}:${session.clientSecret}`)}`,
+          },
+          body: new URLSearchParams({ token: refresh, token_type_hint: 'refresh_token' }),
+          signal: abort.signal,
+        });
+        confirmed = res.ok;
+      } catch {
+        // Not permitted from a page, or offline.
+      }
+    }
+    if (!confirmed && access) {
+      // Not waited for and not cut short: there is no answer to read, and `keepalive` lets it
+      // finish after the page has moved on, also when the attempts above used up the time.
+      try {
+        void fetch(DEAUTHORIZE_URL, {
+          method: 'POST',
+          body: new URLSearchParams({ access_token: access }),
+          mode: 'no-cors',
+          keepalive: true,
+        }).catch(() => undefined);
+      } catch {
+        // Nothing more to try.
+      }
+    }
+    return confirmed;
+  } finally {
+    clearTimeout(timer);
   }
 }

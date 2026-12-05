@@ -33,9 +33,11 @@ export type SkipReason = 'no-id' | 'no-route' | 'virtual';
 export type Converted = { parsed: ParsedActivity; id: string } | { skip: SkipReason };
 
 /**
- * Strava often trims the first and last stretch of the preview line. When the true start or finish
- * is this far from the end of the line (but not absurdly far) it is stitched back on, so a loop
- * that was closed on the road is closed on the map.
+ * Strava often trims the first and last stretch of the preview line (the "hide start and end"
+ * setting). When the true start AND finish are both this far from the ends of the line (but not
+ * absurdly far) they are stitched back on, so a loop that was closed on the road is closed on the
+ * map. One end alone is left as it is: a single straight stitch can cut a corner and, with the
+ * way back, enclose ground nobody ran around.
  */
 const MIN_REPAIR_M = 20;
 const MAX_REPAIR_M = 1800;
@@ -51,10 +53,12 @@ function point(latlng: number[] | null | undefined): LngLat | null {
 
 /** Turn one entry of `GET /athlete/activities` into what the engine ingests. */
 export function convertStravaActivity(a: StravaActivity): Converted {
+  if (!a || typeof a !== 'object') return { skip: 'no-id' };
+  // A number too large to be exact has already lost digits; it would name some other activity.
   const id =
     typeof a.id_str === 'string' && a.id_str
       ? a.id_str
-      : typeof a.id === 'number'
+      : typeof a.id === 'number' && Number.isSafeInteger(a.id)
         ? String(a.id)
         : '';
   if (!/^\d+$/.test(id)) return { skip: 'no-id' };
@@ -68,13 +72,14 @@ export function convertStravaActivity(a: StravaActivity): Converted {
 
   const start = point(a.start_latlng);
   const end = point(a.end_latlng);
-  if (start) {
-    const gap = haversineM(start, line[0]!);
-    if (gap >= MIN_REPAIR_M && gap <= MAX_REPAIR_M) line.unshift(start);
-  }
-  if (end) {
-    const gap = haversineM(end, line[line.length - 1]!);
-    if (gap >= MIN_REPAIR_M && gap <= MAX_REPAIR_M) line.push(end);
+  if (start && end) {
+    const repairable = (gap: number) => gap >= MIN_REPAIR_M && gap <= MAX_REPAIR_M;
+    const first = line[0]!;
+    const last = line[line.length - 1]!;
+    if (repairable(haversineM(start, first)) && repairable(haversineM(end, last))) {
+      line.unshift(start);
+      line.push(end);
+    }
   }
 
   const parsed: ParsedActivity = {
@@ -83,13 +88,17 @@ export function convertStravaActivity(a: StravaActivity): Converted {
     externalUrl: `https://www.strava.com/activities/${id}`,
     detail: 'summary',
   };
-  if (typeof a.name === 'string' && a.name.trim()) parsed.name = a.name.trim().slice(0, 200);
-  const sport = sportFromLabel(label);
+  // Cut on whole characters: half an emoji shows as a question mark and cannot be encoded.
+  if (typeof a.name === 'string' && a.name.trim())
+    parsed.name = Array.from(a.name.trim()).slice(0, 200).join('');
+  // A treadmill or indoor trainer session can still carry a line (a watch drifting round the
+  // living room, a trainer replaying a course). It is not ground covered.
+  const sport = a.trainer === true ? 'other' : sportFromLabel(label);
   if (sport) parsed.sport = sport;
   const startTime = typeof a.start_date === 'string' ? Date.parse(a.start_date) : NaN;
   if (Number.isFinite(startTime)) parsed.startTime = startTime;
-  if (typeof a.distance === 'number' && a.distance > 0) parsed.distanceM = a.distance;
+  if (Number.isFinite(a.distance) && a.distance! > 0) parsed.distanceM = a.distance!;
   const duration = a.moving_time ?? a.elapsed_time;
-  if (typeof duration === 'number' && duration > 0) parsed.durationS = duration;
+  if (Number.isFinite(duration) && duration! > 0) parsed.durationS = duration!;
   return { parsed, id };
 }

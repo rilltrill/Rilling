@@ -1,0 +1,1339 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ParsedActivity } from '../../../core/types';
+import type { StravaActivity } from '../convert';
+import {
+  isConnected,
+  loadPending,
+  loadSession,
+  patchSession,
+  savePending,
+  saveSession,
+  type StravaSession,
+} from '../session';
+
+/*
+ * Adversarial tests for the Strava plugin's controller: the way back from Strava's sign-in page,
+ * the "paste the code" fallback, and the two places where it deletes things (a sync removes runs
+ * Strava no longer lists; signing out removes everything that came through the API).
+ *
+ * The sign-in is where a forged link could do harm. Strava sends the browser back to this page
+ * with `?code=...&state=...`; anyone can build such a link. If the app used a code from a link it
+ * did not ask for, a stranger could connect THEIR Strava account to this browser. The `state`
+ * value, random and remembered only here, is what tells our own sign-in from a forged one, so
+ * most of this file is about codes that must NOT be used.
+ *
+ * The app's store and its import engine are replaced by small stand-ins: what is tested is what
+ * the controller asks of them, and what it sends to (a pretend) Strava.
+ */
+
+interface StoredRun {
+  id: string;
+  source: string;
+  cachedAt?: number;
+}
+
+const app = vi.hoisted(() => ({
+  state: {
+    activities: [] as { id: string; source: string; cachedAt?: number }[],
+    strava: null as Record<string, unknown> | null,
+  },
+  toasts: [] as { text: string; kind: string }[],
+  ingested: [] as { sourceId?: string }[][],
+  removed: [] as string[][],
+  /** Runs cleared for being older than Strava's seven days, one entry per clear-out. */
+  purged: [] as string[][],
+  /** What had happened by the time each clear-out ran: how many batches had been ingested. */
+  purgedAfterIngests: [] as number[],
+  busy: false,
+}));
+
+vi.mock('../../../data/store', () => ({
+  getState: () => app.state,
+  setState: (patch: Record<string, unknown>) => {
+    Object.assign(app.state, patch);
+  },
+  toast: (text: string, kind = 'info') => {
+    app.toasts.push({ text, kind });
+  },
+}));
+
+vi.mock('../../../data/actions', () => ({
+  beginJob: () => undefined,
+  endJob: () => undefined,
+  updateJob: () => undefined,
+  isBusy: () => app.busy,
+  summaryText: () => 'summary',
+  // The stale-cache clear-out as the app does it: runs cached more than seven days ago go.
+  purgeExpiredStrava: async () => {
+    const old = app.state.activities
+      .filter((a) => a.cachedAt !== undefined && Date.now() - a.cachedAt > 7 * 86_400_000)
+      .map((a) => a.id);
+    app.purgedAfterIngests.push(app.ingested.length);
+    if (!old.length) return 0;
+    app.purged.push(old);
+    app.state.activities = app.state.activities.filter((a) => !old.includes(a.id));
+    return old.length;
+  },
+  // What the engine does with a batch, as far as the controller can tell: every run it is given
+  // ends up in the store under "strava:<id>", stamped as cached now.
+  ingestParsed: async (
+    items: { sourceId?: string }[],
+    source: string,
+    options: { cachedAt?: number },
+  ) => {
+    app.ingested.push(items);
+    for (const item of items) {
+      const id = `${source}:${item.sourceId}`;
+      app.state.activities = app.state.activities.filter((a) => a.id !== id);
+      const run: { id: string; source: string; cachedAt?: number } = { id, source };
+      if (options.cachedAt !== undefined) run.cachedAt = options.cachedAt;
+      app.state.activities.push(run);
+    }
+    return {
+      added: items.length,
+      replaced: 0,
+      duplicates: 0,
+      skipped: [],
+      withoutRoute: 0,
+      cancelled: false,
+    };
+  },
+  removeActivities: async (ids: readonly string[]) => {
+    app.removed.push([...ids]);
+    app.state.activities = app.state.activities.filter((a) => !ids.includes(a.id));
+  },
+}));
+
+// ---------------------------------------------------------------------------------------------
+// Test equipment
+// ---------------------------------------------------------------------------------------------
+
+class MemoryStorage {
+  private readonly items = new Map<string, string>();
+  get length(): number {
+    return this.items.size;
+  }
+  key(index: number): string | null {
+    return [...this.items.keys()][index] ?? null;
+  }
+  getItem(key: string): string | null {
+    return this.items.get(String(key)) ?? null;
+  }
+  setItem(key: string, value: string): void {
+    this.items.set(String(key), String(value));
+  }
+  removeItem(key: string): void {
+    this.items.delete(String(key));
+  }
+  clear(): void {
+    this.items.clear();
+  }
+}
+
+const CLIENT_ID = '123456';
+const CLIENT_SECRET = '0123456789abcdef0123456789abcdef01234567';
+const KEYS: StravaSession = { clientId: CLIENT_ID, clientSecret: CLIENT_SECRET };
+const HOME = 'https://runner.example/rilling/';
+const T0 = Date.UTC(2026, 11, 5, 8, 0, 0);
+/** A 2 km line through Munich as Strava would encode it (five decimals, latitude first). */
+const POLYLINE = 'kzxdHwqteAcBc@cBc@cBc@cBc@cBc@cBc@cBc@cBc@';
+
+function stravaRun(id: number): StravaActivity {
+  return {
+    id,
+    id_str: String(id),
+    name: `Run ${id}`,
+    sport_type: 'Run',
+    start_date: '2026-11-30T07:12:44Z',
+    map: { summary_polyline: POLYLINE },
+  };
+}
+
+interface Call {
+  url: URL;
+  method: string;
+  form: URLSearchParams | null;
+  bearer: string | null;
+}
+
+/** Just enough of strava.com for the controller: one-time codes, tokens, the activity list. */
+class TinyStrava {
+  readonly codes = new Map<string, { used: boolean; scopes: string[] }>();
+  scopeInTokenReply = true;
+  activities: StravaActivity[] = [];
+  /** When set, every activity-list request gets this instead. */
+  listReply: (() => Response | Error) | null = null;
+  reachable = true;
+  readonly calls: Call[] = [];
+  private serial = 0;
+  private readonly tokens = new Set<string>();
+
+  /** The athlete (or an attacker, on their own account) approves the app: Strava issues a code. */
+  issueCode(scopes = ['read', 'activity:read_all']): string {
+    const code = `${String(++this.serial).padStart(4, '0')}${'c0de'.repeat(9)}`;
+    this.codes.set(code, { used: false, scopes });
+    return code;
+  }
+
+  connected(extra: Partial<StravaSession> = {}): StravaSession {
+    const access = `acc${++this.serial}${'5e'.repeat(18)}`;
+    this.tokens.add(access);
+    const session: StravaSession = {
+      ...KEYS,
+      accessToken: access,
+      refreshToken: `ref${this.serial}${'7a'.repeat(18)}`,
+      expiresAt: Math.floor(Date.now() / 1000) + 21_600,
+      athleteName: 'Robin Example',
+      scope: 'read,activity:read_all',
+      ...extra,
+    };
+    saveSession(session);
+    return session;
+  }
+
+  tokenCalls(): Call[] {
+    return this.calls.filter((c) => c.url.pathname.endsWith('/oauth/token'));
+  }
+  listCalls(): Call[] {
+    return this.calls.filter((c) => c.url.pathname.endsWith('/athlete/activities'));
+  }
+  revokeCalls(): Call[] {
+    return this.calls.filter((c) => /\/oauth\/(revoke|deauthorize)$/.test(c.url.pathname));
+  }
+
+  readonly fetch = async (input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> => {
+    const url = new URL(
+      typeof input === 'string' ? input : input instanceof URL ? input.href : input.url,
+    );
+    if (init.signal?.aborted) throw new DOMException('The operation was aborted.', 'AbortError');
+    const body = init.body;
+    const call: Call = {
+      url,
+      method: (init.method ?? 'GET').toUpperCase(),
+      form: body instanceof URLSearchParams ? new URLSearchParams(body) : null,
+      bearer: new Headers(init.headers).get('authorization'),
+    };
+    this.calls.push(call);
+    happened.push(`request ${url.origin}${url.pathname}`);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    if (!this.reachable || url.hostname !== 'www.strava.com')
+      throw new TypeError('Failed to fetch');
+    const reply = (status: number, value: unknown) =>
+      new Response(JSON.stringify(value), {
+        status,
+        headers: { 'content-type': 'application/json' },
+      });
+    if (call.url.pathname.endsWith('/oauth/token')) {
+      const form = call.form ?? new URLSearchParams();
+      const code = this.codes.get(form.get('code') ?? '');
+      if (form.get('client_secret') !== CLIENT_SECRET || !code || code.used) {
+        return reply(400, {
+          message: 'Bad Request',
+          errors: [{ resource: 'AuthorizationCode', field: 'code', code: 'invalid' }],
+        });
+      }
+      code.used = true;
+      const access = `acc${++this.serial}${'5e'.repeat(18)}`;
+      this.tokens.add(access);
+      return reply(200, {
+        token_type: 'Bearer',
+        access_token: access,
+        refresh_token: `ref${this.serial}${'7a'.repeat(18)}`,
+        expires_at: Math.floor(Date.now() / 1000) + 21_600,
+        expires_in: 21_600,
+        ...(this.scopeInTokenReply ? { scope: code.scopes.join(' ') } : {}),
+        athlete: { id: 1, firstname: 'Robin', lastname: 'Example' },
+      });
+    }
+    if (call.url.pathname.endsWith('/athlete/activities')) {
+      if (this.listReply) {
+        const forced = this.listReply();
+        if (forced instanceof Error) throw forced;
+        return forced;
+      }
+      if (!call.bearer || !this.tokens.has(call.bearer.replace(/^Bearer /, ''))) {
+        return reply(401, { message: 'Authorization Error', errors: [] });
+      }
+      const page = Number(url.searchParams.get('page') ?? '1');
+      return reply(200, page === 1 ? this.activities : []);
+    }
+    return new Response('', { status: 200 });
+  };
+}
+
+let storage: MemoryStorage;
+let strava: TinyStrava;
+/** Addresses the app navigated to (location.assign). */
+let navigations: string[];
+/** Things in the order they happened: address-bar rewrites and network requests. */
+let happened: string[];
+let storageListeners: ((event: { key: string | null }) => void)[];
+/** Listeners the app put on the window and the document, by event name. */
+let listeners: Map<string, ((event: Record<string, unknown>) => void)[]>;
+let page: { visibilityState: 'visible' | 'hidden' };
+
+/** Fire a window or document event the way the browser would. */
+function fire(type: string, event: Record<string, unknown> = {}): void {
+  for (const listener of listeners.get(type) ?? []) listener(event);
+}
+let address: {
+  href: string;
+  origin: string;
+  pathname: string;
+  search: string;
+  hash: string;
+  hostname: string;
+};
+
+/** Open the app at `href`, as a fresh page load would. */
+function visit(href: string): void {
+  const url = new URL(href);
+  address = {
+    href: url.href,
+    origin: url.origin,
+    pathname: url.pathname,
+    search: url.search,
+    hash: url.hash,
+    hostname: url.hostname,
+  };
+  vi.stubGlobal('location', {
+    ...address,
+    get href() {
+      return address.href;
+    },
+    get search() {
+      return address.search;
+    },
+    get hash() {
+      return address.hash;
+    },
+    get pathname() {
+      return address.pathname;
+    },
+    assign: (to: string) => {
+      navigations.push(to);
+    },
+  });
+}
+
+/** A fresh copy of the controller, as each page load gets one. */
+async function loadApp() {
+  vi.resetModules();
+  return import('../index');
+}
+
+/** Wait until the plugin reports that it is no longer busy. */
+async function idle(): Promise<void> {
+  for (let i = 0; i < 200; i++) {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    if (app.state.strava && app.state.strava.syncing === false) return;
+  }
+  throw new Error('the Strava plugin never became idle');
+}
+
+function redirectBack(params: Record<string, string>, extra = ''): string {
+  return `${HOME}?${new URLSearchParams(params)}${extra}`;
+}
+
+function status(): Record<string, unknown> {
+  expect(app.state.strava).not.toBeNull();
+  return app.state.strava!;
+}
+
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(T0);
+  storage = new MemoryStorage();
+  strava = new TinyStrava();
+  navigations = [];
+  happened = [];
+  storageListeners = [];
+  listeners = new Map();
+  page = { visibilityState: 'visible' };
+  app.purged.length = 0;
+  app.purgedAfterIngests.length = 0;
+  app.busy = false;
+  app.state.activities = [];
+  app.state.strava = null;
+  app.toasts.length = 0;
+  app.ingested.length = 0;
+  app.removed.length = 0;
+  vi.stubGlobal('localStorage', storage);
+  vi.stubGlobal('navigator', { onLine: true });
+  vi.stubGlobal('fetch', strava.fetch);
+  // The browser hands each kind of event its own shape; the test fires plain objects.
+  type Listener = (event: Record<string, unknown>) => void;
+  const addEventListener = (type: string, listener: Listener) => {
+    if (type === 'storage') {
+      storageListeners.push(listener as unknown as (event: { key: string | null }) => void);
+    }
+    listeners.set(type, [...(listeners.get(type) ?? []), listener]);
+  };
+  vi.stubGlobal('window', { addEventListener });
+  vi.stubGlobal('document', {
+    addEventListener,
+    get visibilityState() {
+      return page.visibilityState;
+    },
+  });
+  vi.stubGlobal('history', {
+    replaceState: (_state: unknown, _title: string, to: string) => {
+      const next = new URL(to, address.href);
+      address.href = next.href;
+      address.pathname = next.pathname;
+      address.search = next.search;
+      address.hash = next.hash;
+      happened.push(`address ${next.pathname}${next.search}${next.hash}`);
+    },
+  });
+  visit(HOME);
+  vi.spyOn(console, 'error').mockImplementation(() => undefined);
+  vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+});
+
+afterEach(() => {
+  try {
+    // Whatever happened, no secret and no one-time code ever belongs in an address or a message.
+    const sensitive = [CLIENT_SECRET, ...strava.codes.keys()];
+    for (const call of strava.calls) {
+      for (const value of sensitive) expect(call.url.href).not.toContain(value);
+    }
+    for (const to of navigations) expect(to).not.toContain(CLIENT_SECRET);
+    for (const toast of app.toasts) {
+      for (const value of sensitive) expect(toast.text).not.toContain(value);
+    }
+  } finally {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  }
+});
+
+// ---------------------------------------------------------------------------------------------
+// Starting a sign-in
+// ---------------------------------------------------------------------------------------------
+
+describe('starting a sign-in', () => {
+  it('remembers a random state and sends the browser to Strava with exactly that state', async () => {
+    saveSession(KEYS);
+    const plugin = await loadApp();
+    plugin.beginConnect();
+    expect(navigations).toHaveLength(1);
+    const to = new URL(navigations[0]!);
+    expect(to.origin + to.pathname).toBe('https://www.strava.com/oauth/authorize');
+    const pending = loadPending();
+    expect(pending).not.toBeNull();
+    expect(to.searchParams.get('state')).toBe(pending!.state);
+    expect(to.searchParams.get('client_id')).toBe(CLIENT_ID);
+    expect(to.searchParams.get('redirect_uri')).toBe(HOME);
+    // At least 128 bits, or the value could be guessed by trying.
+    expect(pending!.state.replace(/^rl-/, '')).toMatch(/^[0-9a-f]{32,}$/);
+    expect(pending!.startedAt).toBe(T0);
+  });
+
+  it('takes the state from the cryptographic random source, a new one for each new sign-in', async () => {
+    saveSession(KEYS);
+    let fill = 0xa0;
+    const getRandomValues = vi.fn((bytes: Uint8Array) => {
+      bytes.fill(fill++);
+      return bytes;
+    });
+    vi.stubGlobal('crypto', { getRandomValues });
+    const random = vi.spyOn(Math, 'random');
+    const plugin = await loadApp();
+    plugin.beginConnect();
+    const first = loadPending()!.state;
+    expect(first).toBe(`rl-${'a0'.repeat(16)}`);
+    expect(random).not.toHaveBeenCalled();
+
+    // A sign-in that was finished or abandoned leaves nothing to reuse.
+    savePending(null);
+    plugin.beginConnect();
+    const second = loadPending()!.state;
+    expect(second).not.toBe(first);
+    expect(new URL(navigations[1]!).searchParams.get('state')).toBe(second);
+  });
+
+  it('does nothing without stored keys', async () => {
+    const plugin = await loadApp();
+    plugin.beginConnect();
+    expect(navigations).toEqual([]);
+    expect(loadPending()).toBeNull();
+  });
+
+  it('lets a second press of "Connect" a few minutes after the first finish the sign-in', async () => {
+    saveSession(KEYS);
+    const plugin = await loadApp();
+    plugin.beginConnect();
+    vi.setSystemTime(T0 + 5 * 60_000);
+    plugin.beginConnect();
+    const state = new URL(navigations[1]!).searchParams.get('state')!;
+
+    vi.setSystemTime(T0 + 9 * 60_000);
+    const code = strava.issueCode();
+    visit(redirectBack({ state, code, scope: 'read,activity:read_all' }));
+    await (await loadApp()).initStrava();
+    expect(isConnected(loadSession())).toBe(true);
+    expect(strava.tokenCalls()).toHaveLength(1);
+  });
+
+  // Once a bug, since fixed (index.ts, beginConnect): a sign-in that is already under way is
+  // reused, state AND start time (`loadPending() ?? { state: randomState(), startedAt: Date.now()
+  // }`), so that a code obtained in another window still matches. But the half hour it is good for
+  // keeps counting from the FIRST press. Someone who gave up on Strava's page, comes back 29
+  // minutes later and presses "Connect with Strava" again gets one minute to finish; after the
+  // password and the two-step check the returning code is treated as one this browser never asked
+  // for, and the paste box then answers "Start with Connect with Strava". The sign-in fails for no
+  // visible reason.
+  it('gives a sign-in that is started again its full half hour', async () => {
+    saveSession(KEYS);
+    const plugin = await loadApp();
+    plugin.beginConnect(); // first attempt, abandoned on Strava's page
+    vi.setSystemTime(T0 + 29 * 60_000);
+    plugin.beginConnect(); // second attempt
+    const state = new URL(navigations[1]!).searchParams.get('state')!;
+    expect(state).toBe(loadPending()!.state);
+
+    vi.setSystemTime(T0 + 33 * 60_000); // four minutes on Strava's page
+    const code = strava.issueCode();
+    visit(redirectBack({ state, code, scope: 'read,activity:read_all' }));
+    await (await loadApp()).initStrava();
+    expect(isConnected(loadSession())).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// The way back from Strava
+// ---------------------------------------------------------------------------------------------
+
+describe("coming back from Strava's sign-in page", () => {
+  const STATE = `rl-${'5f'.repeat(16)}`;
+
+  beforeEach(() => {
+    saveSession(KEYS);
+    savePending({ state: STATE, startedAt: T0 - 60_000 });
+    strava.activities = [stravaRun(9_000_000_001), stravaRun(9_000_000_002)];
+  });
+
+  it('finishes the sign-in when the state is the one this browser started with, then syncs', async () => {
+    const code = strava.issueCode();
+    visit(redirectBack({ state: STATE, code, scope: 'read,activity:read_all' }));
+    const plugin = await loadApp();
+    await plugin.initStrava();
+
+    expect(strava.tokenCalls()).toHaveLength(1);
+    expect(strava.tokenCalls()[0]!.form!.get('code')).toBe(code);
+    expect(isConnected(loadSession())).toBe(true);
+    expect(loadPending()).toBeNull();
+    expect(status().connected).toBe(true);
+    expect(status().athleteName).toBe('Robin Example');
+    expect(status().syncing).toBe(false);
+    expect(status().error).toBeNull();
+    expect(app.ingested).toHaveLength(1);
+    expect(app.ingested[0]!.map((run) => run.sourceId)).toEqual(['9000000001', '9000000002']);
+    expect(typeof loadSession()?.lastSyncAt).toBe('number');
+  });
+
+  it('takes the code out of the address bar before anything is sent, and keeps the rest of the address', async () => {
+    const code = strava.issueCode();
+    visit(
+      redirectBack(
+        { map: 'blank', state: STATE, code, scope: 'read,activity:read_all' },
+        '#12/48.1/11.5',
+      ),
+    );
+    const plugin = await loadApp();
+    await plugin.initStrava();
+
+    // A code left in the address would sit in the browser history and in anything the page loads.
+    expect(happened[0]).toBe('address /rilling/?map=blank#12/48.1/11.5');
+    expect(happened.findIndex((e) => e.startsWith('request'))).toBeGreaterThan(0);
+    expect(address.href).toBe(`${HOME}?map=blank#12/48.1/11.5`);
+    expect(address.href).not.toContain(code);
+    expect(address.href).not.toContain(STATE);
+  });
+
+  const forgeries: [string, (code: string) => string, () => void][] = [
+    [
+      'a state this browser never issued',
+      (code) =>
+        redirectBack({ state: `rl-${'66'.repeat(16)}`, code, scope: 'read,activity:read_all' }),
+      () => undefined,
+    ],
+    [
+      'the right state, but half an hour too late',
+      (code) => redirectBack({ state: STATE, code, scope: 'read,activity:read_all' }),
+      () => vi.setSystemTime(T0 + 31 * 60_000),
+    ],
+    [
+      'a well-formed state while no sign-in is under way',
+      (code) => redirectBack({ state: STATE, code }),
+      () => savePending(null),
+    ],
+    [
+      'the right state in capitals',
+      (code) => redirectBack({ state: STATE.toUpperCase(), code }),
+      () => undefined,
+    ],
+    [
+      'the right state with something added',
+      (code) => redirectBack({ state: `${STATE}00`, code }),
+      () => undefined,
+    ],
+    [
+      'only the beginning of the right state',
+      (code) => redirectBack({ state: STATE.slice(0, 10), code }),
+      () => undefined,
+    ],
+    ['an empty state', (code) => redirectBack({ state: '', code }), () => undefined],
+    ['no state at all', (code) => redirectBack({ code }), () => undefined],
+    [
+      'the right state given twice, the forged one first',
+      (code) => `${HOME}?state=rl-${'66'.repeat(16)}&state=${STATE}&code=${code}`,
+      () => undefined,
+    ],
+    [
+      'the right state hidden in the fragment',
+      (code) => `${HOME}?code=${code}&state=rl-${'66'.repeat(16)}#state=${STATE}`,
+      () => undefined,
+    ],
+  ];
+  for (const [label, link, arrange] of forgeries) {
+    it(`does not use a code that arrives with ${label}`, async () => {
+      // The code itself is perfectly good at Strava: it was issued to someone else's account.
+      const code = strava.issueCode();
+      arrange();
+      visit(link(code));
+      const plugin = await loadApp();
+      await plugin.initStrava();
+      expect(strava.tokenCalls()).toHaveLength(0);
+      expect(strava.calls).toHaveLength(0);
+      expect(isConnected(loadSession())).toBe(false);
+      expect(status().connected).toBe(false);
+      expect(app.ingested).toEqual([]);
+      expect(strava.codes.get(code)!.used).toBe(false);
+    });
+  }
+
+  it('cannot be talked into using a forged code through the paste box either', async () => {
+    const code = strava.issueCode();
+    const forgedState = `rl-${'66'.repeat(16)}`;
+    visit(redirectBack({ state: forgedState, code, scope: 'read,activity:read_all' }));
+    const plugin = await loadApp();
+    await plugin.initStrava();
+    // The app offers a code it did not ask for as something to paste (the iPhone hand-over)...
+    const offered = status().strandedCode;
+    expect(typeof offered).toBe('string');
+    // ...and pasting exactly what it offered, here, is still refused: the state does not match.
+    await plugin.submitPastedCode(String(offered));
+    await plugin.submitPastedCode(redirectBack({ state: forgedState, code }));
+    expect(strava.tokenCalls()).toHaveLength(0);
+    expect(isConnected(loadSession())).toBe(false);
+    // The athlete's own sign-in, still under way, is not disturbed by the forged link.
+    expect(loadPending()?.state).toBe(STATE);
+  });
+
+  it('uses a redirect only once', async () => {
+    const code = strava.issueCode();
+    const link = redirectBack({ state: STATE, code, scope: 'read,activity:read_all' });
+    visit(link);
+    await (await loadApp()).initStrava();
+    expect(strava.tokenCalls()).toHaveLength(1);
+
+    // The same address again (history, a restored tab, a shared screenshot of the address bar).
+    visit(link);
+    await (await loadApp()).initStrava();
+    await idle();
+    expect(strava.tokenCalls()).toHaveLength(1);
+    expect(isConnected(loadSession())).toBe(true);
+  });
+
+  it('treats "access denied" as a cancelled sign-in: nothing is sent, nothing is half done', async () => {
+    visit(redirectBack({ state: STATE, error: 'access_denied' }));
+    const plugin = await loadApp();
+    await plugin.initStrava();
+    expect(strava.calls).toHaveLength(0);
+    expect(isConnected(loadSession())).toBe(false);
+    expect(loadPending()).toBeNull();
+    expect(status().awaitingCode).toBe(false);
+    expect(address.href).toBe(HOME);
+    expect(app.toasts).toHaveLength(1);
+    expect(app.toasts[0]!.kind).not.toBe('error');
+  });
+
+  // Once a bug, since fixed (index.ts, handleRedirect): the "sign-in was cancelled" branch runs
+  // before the state is compared with the one this browser issued. Any link of the form
+  // `?state=rl-anything&error=x` therefore throws away the sign-in that is under way (and shows
+  // "Strava sign-in was cancelled."). When the athlete then comes back from Strava with a perfectly
+  // good code, the app no longer recognises it and falls back to the paste box, which answers
+  // "Start with Connect with Strava". Nothing is stolen, but a stranger's link can make signing in
+  // fail.
+  it('does not let a forged "cancelled" link throw away the sign-in that is under way', async () => {
+    visit(redirectBack({ state: `rl-${'66'.repeat(16)}`, error: 'access_denied' }));
+    await (await loadApp()).initStrava();
+    expect(strava.calls).toHaveLength(0);
+    expect(loadPending()?.state).toBe(STATE);
+  });
+
+  it('leaves alone a code that is not addressed to this app', async () => {
+    // Another tool on the same site may use ?code=&state= for a sign-in of its own.
+    const link = `${HOME}?code=${'9'.repeat(40)}&state=xyz-other-tool`;
+    visit(link);
+    await (await loadApp()).initStrava();
+    expect(strava.calls).toHaveLength(0);
+    expect(address.href).toBe(link);
+    expect(happened).toEqual([]);
+    expect(loadPending()?.state).toBe(STATE);
+  });
+
+  it('refuses a sign-in without access to activities and says what to do about it', async () => {
+    strava.scopeInTokenReply = false;
+    const code = strava.issueCode(['read']);
+    visit(redirectBack({ state: STATE, code, scope: 'read' }));
+    const plugin = await loadApp();
+    await plugin.initStrava();
+    expect(isConnected(loadSession())).toBe(false);
+    expect(status().connected).toBe(false);
+    expect(String(status().error)).toMatch(/activit/i);
+    expect(app.ingested).toEqual([]);
+    expect(strava.listCalls()).toHaveLength(0);
+  });
+
+  it('reports a failed code exchange and stays signed out', async () => {
+    strava.reachable = false;
+    const code = strava.issueCode();
+    visit(redirectBack({ state: STATE, code, scope: 'read,activity:read_all' }));
+    const plugin = await loadApp();
+    await plugin.initStrava();
+    expect(isConnected(loadSession())).toBe(false);
+    expect(status().syncing).toBe(false);
+    expect(typeof status().error).toBe('string');
+    expect(app.toasts.some((t) => t.kind === 'error')).toBe(true);
+    expect(address.href).toBe(HOME);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// Pasting a code by hand (the installed iPhone app)
+// ---------------------------------------------------------------------------------------------
+
+describe('a pasted sign-in code', () => {
+  const STATE = `rl-${'5f'.repeat(16)}`;
+
+  beforeEach(() => {
+    saveSession(KEYS);
+    savePending({ state: STATE, startedAt: T0 - 60_000 });
+  });
+
+  it('is used when it comes with the state of the sign-in started here', async () => {
+    const plugin = await loadApp();
+    const code = strava.issueCode();
+    await plugin.submitPastedCode(`  ${code}.${STATE}\n`);
+    expect(strava.tokenCalls()).toHaveLength(1);
+    expect(isConnected(loadSession())).toBe(true);
+    expect(loadPending()).toBeNull();
+  });
+
+  it('is used when pasted as the whole address Strava sent the browser to', async () => {
+    const plugin = await loadApp();
+    const code = strava.issueCode();
+    await plugin.submitPastedCode(
+      redirectBack({ state: STATE, code, scope: 'read,activity:read_all' }),
+    );
+    expect(strava.tokenCalls()).toHaveLength(1);
+    expect(isConnected(loadSession())).toBe(true);
+  });
+
+  it('honours the scope in a pasted address: no activity access, no connection', async () => {
+    strava.scopeInTokenReply = false;
+    const plugin = await loadApp();
+    const code = strava.issueCode(['read']);
+    await plugin.submitPastedCode(redirectBack({ state: STATE, code, scope: 'read' }));
+    expect(isConnected(loadSession())).toBe(false);
+  });
+
+  const refused: [string, (code: string) => string, () => void][] = [
+    ['the state of another sign-in', (code) => `${code}.rl-${'66'.repeat(16)}`, () => undefined],
+    [
+      'an address carrying the state of another sign-in',
+      (code) => redirectBack({ state: `rl-${'66'.repeat(16)}`, code }),
+      () => undefined,
+    ],
+    [
+      'the right state after the sign-in has run out',
+      (code) => `${code}.${STATE}`,
+      () => vi.setSystemTime(T0 + 31 * 60_000),
+    ],
+    ['no sign-in under way', (code) => `${code}.${STATE}`, () => savePending(null)],
+    ['an empty state after the dot', (code) => `${code}.`, () => undefined],
+    // A code on its own says nothing about where it came from. It is only ever taken as the
+    // answer to a sign-in this browser started and is still waiting for.
+    ['nothing but the code while no sign-in is under way', (code) => code, () => savePending(null)],
+    [
+      'nothing but the code after the sign-in has run out',
+      (code) => code,
+      () => vi.setSystemTime(T0 + 31 * 60_000),
+    ],
+  ];
+  for (const [label, text, arrange] of refused) {
+    it(`is refused with ${label}`, async () => {
+      const plugin = await loadApp();
+      const code = strava.issueCode();
+      arrange();
+      await plugin.submitPastedCode(text(code));
+      expect(strava.calls).toHaveLength(0);
+      expect(isConnected(loadSession())).toBe(false);
+      expect(app.toasts).toHaveLength(1);
+      expect(app.toasts[0]!.kind).toBe('error');
+    });
+  }
+
+  const garbage = [
+    '',
+    '   ',
+    'hello',
+    '12345',
+    `${'z'.repeat(40)}.${STATE}`,
+    `<script>alert(1)</script>.${STATE}`,
+    `../../oauth/revoke?x=${'a'.repeat(40)}`,
+    `${'a'.repeat(400)}.${STATE}`,
+    'https://',
+    'https://www.strava.com/oauth/authorize',
+    `javascript:alert(1)//${'a'.repeat(40)}`,
+  ];
+  for (const text of garbage) {
+    it(`sends nothing for ${JSON.stringify(text.slice(0, 40))}`, async () => {
+      const plugin = await loadApp();
+      await plugin.submitPastedCode(text);
+      expect(strava.calls).toHaveLength(0);
+      expect(isConnected(loadSession())).toBe(false);
+      // Refusing what was pasted does not throw away the sign-in that is under way.
+      expect(loadPending()?.state).toBe(STATE);
+      expect(app.toasts).toHaveLength(1);
+    });
+  }
+});
+
+// ---------------------------------------------------------------------------------------------
+// The API keys
+// ---------------------------------------------------------------------------------------------
+
+describe('saving the API keys', () => {
+  it('accepts what Strava hands out, with stray spaces from copying', async () => {
+    const plugin = await loadApp();
+    expect(plugin.saveCredentials(` ${CLIENT_ID}\t`, `\n${CLIENT_SECRET}  `)).toBeNull();
+    expect(loadSession()).toEqual(KEYS);
+    expect(plugin.storedCredentials()).toEqual({ ...KEYS, customApiBase: '' });
+    expect(status().configured).toBe(true);
+    expect(status().connected).toBe(false);
+  });
+
+  const bad: [string, string, string][] = [
+    ['an empty client id', '', CLIENT_SECRET],
+    ['a client id with letters', '12a456', CLIENT_SECRET],
+    ['a client id with a query', '123456&client_secret=x', CLIENT_SECRET],
+    ['an empty secret', CLIENT_ID, ''],
+    ['a secret that is too short', CLIENT_ID, 'abc123'],
+    ['a secret with other characters', CLIENT_ID, `${'g'.repeat(39)}!`],
+    ['a secret with a line break in the middle', CLIENT_ID, `${'a'.repeat(20)}\n${'b'.repeat(20)}`],
+  ];
+  for (const [label, id, secret] of bad) {
+    it(`explains and stores nothing for ${label}`, async () => {
+      const plugin = await loadApp();
+      const message = plugin.saveCredentials(id, secret);
+      expect(typeof message).toBe('string');
+      expect(message!.length).toBeGreaterThan(10);
+      expect(loadSession()).toBeNull();
+      expect(storage.length).toBe(0);
+    });
+  }
+
+  it('keeps the connection when the same keys are saved again', async () => {
+    const session = strava.connected();
+    const plugin = await loadApp();
+    expect(plugin.saveCredentials(CLIENT_ID, CLIENT_SECRET)).toBeNull();
+    expect(loadSession()).toEqual(session);
+  });
+
+  it('drops the tokens when the keys change: they belong to the other application', async () => {
+    strava.connected({ customApiBase: 'https://proxy.example/strava', lastSyncAt: 5 });
+    const plugin = await loadApp();
+    expect(plugin.saveCredentials('654321', CLIENT_SECRET)).toBeNull();
+    const session = loadSession()!;
+    expect(session.clientId).toBe('654321');
+    expect(isConnected(session)).toBe(false);
+    expect(session.accessToken).toBeUndefined();
+    expect(session.refreshToken).toBeUndefined();
+    expect(session.athleteName).toBeUndefined();
+    expect(status().connected).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// Syncing: what gets removed, and when not
+// ---------------------------------------------------------------------------------------------
+
+describe('a sync', () => {
+  const cached = (id: number): StoredRun => ({
+    id: `strava:${id}`,
+    source: 'strava',
+    cachedAt: T0 - 86_400_000,
+  });
+  const imported: StoredRun = { id: 'file:morning.gpx', source: 'file' };
+  /** A run from the Strava export file: same source name, but never fetched through the API. */
+  const fromExport: StoredRun = { id: 'strava:7000000001', source: 'strava' };
+
+  beforeEach(() => {
+    app.state.activities = [cached(9_000_000_001), cached(9_000_000_002), imported, fromExport];
+  });
+
+  it('hands every listed run with a route to the engine and removes cached runs Strava no longer lists', async () => {
+    strava.connected();
+    strava.activities = [
+      stravaRun(9_000_000_003),
+      stravaRun(9_000_000_001),
+      {
+        id: 9_000_000_004,
+        id_str: '9000000004',
+        sport_type: 'Run',
+        trainer: true,
+        map: { summary_polyline: '' },
+      },
+      {
+        id: 9_000_000_005,
+        id_str: '9000000005',
+        sport_type: 'VirtualRun',
+        map: { summary_polyline: POLYLINE },
+      },
+    ];
+    const plugin = await loadApp();
+    await plugin.syncStrava();
+
+    expect(app.ingested).toHaveLength(1);
+    const handed = app.ingested[0] as ParsedActivity[];
+    expect(handed.map((run) => run.sourceId)).toEqual(['9000000003', '9000000001']);
+    // 9000000002 was deleted on Strava; the file import and the export run are none of its
+    // business.
+    expect(app.removed.flat()).toEqual(['strava:9000000002']);
+    expect(app.state.activities.map((a) => a.id).sort()).toEqual(
+      ['file:morning.gpx', 'strava:7000000001', 'strava:9000000001', 'strava:9000000003'].sort(),
+    );
+    expect(loadSession()?.lastSyncAt).toBe(T0);
+    expect(status().syncing).toBe(false);
+    expect(status().error).toBeNull();
+  });
+
+  const failures: [string, () => Response | Error][] = [
+    ['Strava cannot be reached', () => new TypeError('Failed to fetch')],
+    [
+      'the request limit is used up',
+      () => new Response('{"message":"Rate Limit Exceeded"}', { status: 429 }),
+    ],
+    ['Strava is down', () => new Response('<html>Bad Gateway</html>', { status: 502 })],
+    [
+      'the application is inactive',
+      () =>
+        new Response(
+          '{"message":"Forbidden","errors":[{"resource":"Application","field":"Status","code":"Inactive"}]}',
+          { status: 403 },
+        ),
+    ],
+  ];
+  for (const [label, reply] of failures) {
+    it(`removes nothing and records no sync when ${label}`, async () => {
+      strava.connected({ lastSyncAt: 1234 });
+      strava.listReply = reply;
+      const before = [...app.state.activities];
+      const plugin = await loadApp();
+      await plugin.syncStrava();
+      expect(app.removed.flat()).toEqual([]);
+      expect(app.ingested).toEqual([]);
+      expect(app.state.activities).toEqual(before);
+      expect(loadSession()?.lastSyncAt).toBe(1234);
+      expect(status().syncing).toBe(false);
+      expect(typeof status().error).toBe('string');
+      expect(String(status().error)).not.toMatch(/undefined|\[object|TypeError|<html/);
+      expect(isConnected(loadSession())).toBe(true);
+    });
+  }
+
+  // Once a bug, since fixed (api.ts, listActivities, with its consequence in syncStrava): a reply
+  // with status 200 that is not a list (here `{}`) is taken for the empty page that ends the
+  // listing. The sync then believes the account has no activities and removes every cached Strava
+  // run as "gone from Strava". The runs come back with the next good sync, but the territory map is
+  // empty until then. Reported once, under api.ts; this test shows what it costs. See the matching
+  // test in api.test.ts for the suggested fix.
+  it('does not wipe the cached runs when Strava answers 200 with something that is not a list', async () => {
+    strava.connected();
+    strava.listReply = () => new Response('{}', { status: 200 });
+    const plugin = await loadApp();
+    await plugin.syncStrava();
+    expect(app.removed.flat()).toEqual([]);
+  });
+
+  it('does nothing when not signed in', async () => {
+    saveSession(KEYS);
+    const plugin = await loadApp();
+    await plugin.syncStrava();
+    expect(strava.calls).toHaveLength(0);
+    expect(app.removed).toEqual([]);
+  });
+
+  it('starts by itself on opening the app when the last sync is over a quarter of an hour old, and only then', async () => {
+    strava.connected({ lastSyncAt: T0 - 16 * 60_000 });
+    strava.activities = [stravaRun(9_000_000_001), stravaRun(9_000_000_002)];
+    await (await loadApp()).initStrava();
+    await idle();
+    expect(strava.listCalls().length).toBeGreaterThan(0);
+    expect(loadSession()?.lastSyncAt).toBe(T0);
+
+    strava.calls.length = 0;
+    await (await loadApp()).initStrava();
+    await new Promise<void>((resolve) => setTimeout(resolve, 20));
+    expect(strava.calls).toHaveLength(0);
+  });
+
+  describe('when the app comes back to the front without being loaded afresh', () => {
+    // An installed phone app is hardly ever reloaded: it is put away and brought back. The run
+    // done in between has to arrive all the same.
+    async function opened(): Promise<void> {
+      strava.connected({ lastSyncAt: T0 });
+      strava.activities = [stravaRun(9_000_000_001)];
+      await (await loadApp()).initStrava();
+      expect(strava.calls).toHaveLength(0);
+    }
+    const settle = () => new Promise<void>((resolve) => setTimeout(resolve, 30));
+
+    it('syncs when it becomes visible again after a run', async () => {
+      await opened();
+      vi.setSystemTime(T0 + 45 * 60_000);
+      page.visibilityState = 'hidden';
+      fire('visibilitychange');
+      await settle();
+      expect(strava.calls).toHaveLength(0);
+      page.visibilityState = 'visible';
+      fire('visibilitychange');
+      await settle();
+      expect(strava.listCalls().length).toBeGreaterThan(0);
+      expect(loadSession()?.lastSyncAt).toBe(T0 + 45 * 60_000);
+    });
+
+    it('syncs when the page is restored from the back/forward cache, and when the device comes back online', async () => {
+      await opened();
+      vi.setSystemTime(T0 + 20 * 60_000);
+      fire('pageshow', { persisted: false });
+      await settle();
+      expect(strava.calls).toHaveLength(0);
+      fire('pageshow', { persisted: true });
+      await settle();
+      expect(strava.listCalls().length).toBeGreaterThan(0);
+
+      strava.calls.length = 0;
+      vi.setSystemTime(T0 + 60 * 60_000);
+      fire('online');
+      await settle();
+      expect(strava.listCalls().length).toBeGreaterThan(0);
+    });
+
+    it('leaves Strava alone when the last sync was minutes ago, however often the app is brought forward', async () => {
+      await opened();
+      for (let minute = 1; minute <= 14; minute++) {
+        vi.setSystemTime(T0 + minute * 60_000);
+        fire('visibilitychange');
+        fire('pageshow', { persisted: true });
+        fire('online');
+      }
+      await settle();
+      expect(strava.calls).toHaveLength(0);
+    });
+
+    it('does not start a second sync on top of one that is running, or on top of an import', async () => {
+      await opened();
+      vi.setSystemTime(T0 + 30 * 60_000);
+      fire('visibilitychange');
+      fire('visibilitychange');
+      fire('online');
+      await settle();
+      expect(strava.listCalls().filter((c) => c.url.searchParams.get('page') === '1')).toHaveLength(
+        1,
+      );
+
+      strava.calls.length = 0;
+      vi.setSystemTime(T0 + 90 * 60_000);
+      app.busy = true;
+      fire('visibilitychange');
+      await settle();
+      expect(strava.calls).toHaveLength(0);
+    });
+  });
+
+  describe('runs cached for more than seven days', () => {
+    const WEEK = 7 * 86_400_000;
+    const stale = (id: number): StoredRun => ({
+      id: `strava:${id}`,
+      source: 'strava',
+      cachedAt: T0 - WEEK - 3_600_000,
+    });
+
+    it('are renewed by the sync on opening instead of being cleared first and fetched again', async () => {
+      // Back from eight days away: the map must not go empty and then celebrate "new ground".
+      strava.connected({ lastSyncAt: T0 - WEEK - 3_600_000 });
+      strava.activities = [stravaRun(9_000_000_001), stravaRun(9_000_000_002)];
+      app.state.activities = [stale(9_000_000_001), stale(9_000_000_002)];
+      await (await loadApp()).initStrava();
+      await idle();
+      // The clear-out ran, and only once the sync had brought the runs up to date.
+      expect(app.purgedAfterIngests).toEqual([1]);
+      expect(app.purged).toEqual([]);
+      expect(app.state.activities.map((a) => a.id).sort()).toEqual([
+        'strava:9000000001',
+        'strava:9000000002',
+      ]);
+    });
+
+    it('are cleared when the sync cannot run: offline, signed out, or refused by Strava', async () => {
+      const cases: [string, () => void][] = [
+        ['offline', () => vi.stubGlobal('navigator', { onLine: false })],
+        ['signed out', () => saveSession(KEYS)],
+        ['refused', () => (strava.listReply = () => new Response('', { status: 503 }))],
+      ];
+      for (const [label, arrange] of cases) {
+        app.purged.length = 0;
+        strava.connected({ lastSyncAt: T0 - WEEK - 3_600_000 });
+        app.state.activities = [stale(9_000_000_001), { id: 'file:1', source: 'file' }];
+        arrange();
+        await (await loadApp()).initStrava();
+        expect(app.purged, label).toEqual([['strava:9000000001']]);
+        expect(app.state.activities, label).toEqual([{ id: 'file:1', source: 'file' }]);
+        vi.stubGlobal('navigator', { onLine: true });
+        strava.listReply = null;
+      }
+    });
+
+    it('are also cleared when the app is merely brought back to the front', async () => {
+      strava.connected({ lastSyncAt: T0 });
+      await (await loadApp()).initStrava();
+      vi.stubGlobal('navigator', { onLine: false });
+      vi.setSystemTime(T0 + WEEK + 3_600_000);
+      app.state.activities = [{ id: 'strava:5', source: 'strava', cachedAt: T0 }];
+      fire('visibilitychange');
+      await new Promise<void>((resolve) => setTimeout(resolve, 30));
+      expect(app.purged).toEqual([['strava:5']]);
+    });
+  });
+
+  it('does not start by itself while the device is offline', async () => {
+    vi.stubGlobal('navigator', { onLine: false });
+    strava.connected({ lastSyncAt: 0 });
+    await (await loadApp()).initStrava();
+    await new Promise<void>((resolve) => setTimeout(resolve, 20));
+    expect(strava.calls).toHaveLength(0);
+    expect(app.toasts).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// The address typed in under Advanced
+// ---------------------------------------------------------------------------------------------
+
+describe('an API address typed in under Advanced', () => {
+  // The sign-in is sent to this address with every request, and it reads every activity,
+  // private ones and the home start point included. "Paste this to fix the 2027 change" must not
+  // be enough to have it sent to somebody else.
+  const refused = [
+    'https://evil.example/api/v3',
+    'https://strava.com.evil.example/api/v3',
+    'https://evilstrava.com/api/v3',
+    'https://www.strava.com@evil.example/api/v3',
+    'https://www.strava.com:8443/api/v3',
+    'http://www.strava.com/api/v3',
+    'javascript:alert(1)',
+    'www.strava.com/api/v3',
+  ];
+  for (const typed of refused) {
+    it(`refuses ${typed}, says why, and stores nothing`, async () => {
+      strava.connected({ apiBase: 'https://www.strava.com/api/v3' });
+      const plugin = await loadApp();
+      const problem = plugin.setCustomApiBase(typed);
+      expect(problem).toMatch(/strava\.com/);
+      expect(loadSession()?.customApiBase).toBeUndefined();
+      expect(loadSession()?.apiBase).toBe('https://www.strava.com/api/v3');
+      await plugin.syncStrava();
+      await idle();
+      for (const call of strava.calls) expect(call.url.hostname).toBe('www.strava.com');
+    });
+  }
+
+  it("takes one of Strava's own, and forgets which address worked before", async () => {
+    strava.connected({ apiBase: 'https://www.strava.com/api/v3' });
+    const plugin = await loadApp();
+    expect(plugin.setCustomApiBase('  https://api.strava.com/v3  ')).toBeNull();
+    expect(loadSession()?.customApiBase).toBe('https://api.strava.com/v3');
+    expect(loadSession()?.apiBase).toBeUndefined();
+
+    // Typing the same again changes nothing; clearing the box takes it out.
+    patchSession({ apiBase: 'https://www.strava.com/api/v3' });
+    expect(plugin.setCustomApiBase('https://api.strava.com/v3')).toBeNull();
+    expect(loadSession()?.apiBase).toBe('https://www.strava.com/api/v3');
+    expect(plugin.setCustomApiBase('')).toBeNull();
+    expect(loadSession()?.customApiBase).toBeUndefined();
+    expect(loadSession()?.apiBase).toBeUndefined();
+  });
+
+  it("never uses an address saved by an earlier version that is not one of Strava's", async () => {
+    strava.connected({
+      customApiBase: 'https://proxy.example/strava',
+      apiBase: 'https://proxy.example/strava',
+    });
+    strava.activities = [stravaRun(9000000100)];
+    const plugin = await loadApp();
+    await plugin.syncStrava();
+    await idle();
+    expect(strava.listCalls().length).toBeGreaterThan(0);
+    for (const call of strava.calls) expect(call.url.hostname).toBe('www.strava.com');
+    expect(app.ingested.flat().map((r) => r.sourceId)).toEqual(['9000000100']);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// Signing out
+// ---------------------------------------------------------------------------------------------
+
+describe('disconnecting', () => {
+  beforeEach(() => {
+    app.state.activities = [
+      { id: 'strava:9000000001', source: 'strava', cachedAt: T0 },
+      { id: 'strava:9000000002', source: 'strava', cachedAt: T0 },
+      { id: 'file:morning.gpx', source: 'file' },
+    ];
+  });
+
+  it('forgets the tokens and the synced runs, keeps the keys and the imported files', async () => {
+    const session = strava.connected({
+      lastSyncAt: T0,
+      customApiBase: 'https://proxy.example/strava',
+    });
+    savePending({ state: 'rl-left-over', startedAt: T0 });
+    const plugin = await loadApp();
+    await plugin.disconnectStrava();
+
+    expect(loadSession()).toEqual({ ...KEYS, customApiBase: 'https://proxy.example/strava' });
+    expect(loadPending()).toBeNull();
+    expect(app.removed.flat().sort()).toEqual(['strava:9000000001', 'strava:9000000002']);
+    expect(app.state.activities).toEqual([{ id: 'file:morning.gpx', source: 'file' }]);
+    expect(status().connected).toBe(false);
+    expect(status().configured).toBe(true);
+    expect(status().athleteName).toBeNull();
+    expect(status().lastSyncAt).toBeNull();
+
+    // Strava is told, at its own address, with the tokens in the body.
+    await new Promise<void>((resolve) => setTimeout(resolve, 20));
+    expect(strava.revokeCalls().length).toBeGreaterThanOrEqual(1);
+    for (const call of strava.revokeCalls()) {
+      expect(call.method).toBe('POST');
+      expect(call.url.hostname).toBe('www.strava.com');
+      expect(call.url.search).toBe('');
+      expect(call.url.href).not.toContain(session.refreshToken!);
+      expect(call.url.href).not.toContain(session.accessToken!);
+    }
+  });
+
+  it('signs out here even when Strava cannot be told', async () => {
+    strava.connected();
+    strava.reachable = false;
+    const plugin = await loadApp();
+    await plugin.disconnectStrava();
+    expect(isConnected(loadSession())).toBe(false);
+    expect(loadSession()?.accessToken).toBeUndefined();
+    expect(app.state.activities.map((a) => a.id)).toEqual(['file:morning.gpx']);
+  });
+
+  it('says "disconnected from Strava" only when Strava confirmed it', async () => {
+    strava.connected();
+    await (await loadApp()).disconnectStrava();
+    expect(app.toasts).toHaveLength(1);
+    expect(app.toasts[0]!.text).toMatch(/^Disconnected from Strava\./);
+    expect(app.toasts[0]!.text).toContain('2 synced runs removed');
+    expect(app.toasts[0]!.text).not.toContain('settings/apps');
+  });
+
+  it('says where to finish the job by hand when Strava could not be asked', async () => {
+    strava.connected();
+    strava.reachable = false;
+    await (await loadApp()).disconnectStrava();
+    expect(app.toasts).toHaveLength(1);
+    // Not "Disconnected from Strava": for all the app knows, Strava still lists it as connected.
+    expect(app.toasts[0]!.text).toMatch(/^Disconnected on this device\./);
+    expect(app.toasts[0]!.text).toContain('strava.com/settings/apps');
+  });
+
+  it('forgets the sign-in on this device first, however long Strava takes to answer', async () => {
+    strava.connected();
+    const plugin = await loadApp();
+    const before = strava.calls.length;
+    const done = plugin.disconnectStrava();
+    // Before any answer from Strava: nothing left here that could be used or shown.
+    for (let i = 0; i < 20 && strava.calls.length === before; i++) await Promise.resolve();
+    expect(isConnected(loadSession())).toBe(false);
+    expect(status().connected).toBe(false);
+    await done;
+  });
+
+  it('asks nothing of Strava when there is no sign-in to end', async () => {
+    saveSession(KEYS);
+    app.state.activities = [{ id: 'file:morning.gpx', source: 'file' }];
+    const plugin = await loadApp();
+    await plugin.disconnectStrava();
+    expect(strava.calls).toEqual([]);
+    expect(loadSession()).toEqual(KEYS);
+    expect(app.toasts.map((t) => t.text).join(' ')).not.toMatch(/Disconnected/);
+  });
+
+  it('keeps the keys for as long as they are needed to tell Strava, then drops them', async () => {
+    const session = strava.connected();
+    const plugin = await loadApp();
+    await plugin.forgetStrava();
+    expect(loadSession()).toBeNull();
+    const revoke = strava.calls.find((c) => c.url.pathname === '/oauth/revoke');
+    expect(revoke).toBeDefined();
+    expect(revoke!.form!.get('token')).toBe(session.refreshToken);
+    expect(revoke!.bearer).toBe(`Basic ${btoa(`${CLIENT_ID}:${CLIENT_SECRET}`)}`);
+    expect(app.toasts).toHaveLength(1);
+    expect(app.toasts[0]!.text).toMatch(/keys are gone from this device/);
+  });
+
+  it('says so plainly when only the keys were there to forget', async () => {
+    saveSession(KEYS);
+    app.state.activities = [];
+    await (await loadApp()).forgetStrava();
+    expect(loadSession()).toBeNull();
+    expect(strava.calls).toEqual([]);
+    expect(app.toasts.map((t) => t.text)).toEqual(['Strava keys removed from this device.']);
+  });
+
+  it('forgetting removes the keys as well: nothing of the plugin is left in storage', async () => {
+    strava.connected();
+    savePending({ state: 'rl-left-over', startedAt: T0 });
+    const plugin = await loadApp();
+    await plugin.forgetStrava();
+    expect(loadSession()).toBeNull();
+    expect(storage.length).toBe(0);
+    expect(status().configured).toBe(false);
+    expect(status().connected).toBe(false);
+  });
+
+  it('is noticed by another tab of the app', async () => {
+    strava.connected({ lastSyncAt: T0 });
+    await (await loadApp()).initStrava();
+    expect(status().connected).toBe(true);
+    expect(storageListeners).toHaveLength(1);
+
+    // The other tab signs out: this one hears about it through the browser's storage event.
+    saveSession(KEYS);
+    storageListeners[0]!({ key: 'rilling.strava.v1' });
+    expect(status().connected).toBe(false);
+    saveSession(null);
+    storageListeners[0]!({ key: null }); // what "clear all site data" looks like
+    expect(status().configured).toBe(false);
+  });
+});

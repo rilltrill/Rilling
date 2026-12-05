@@ -123,6 +123,7 @@ export function RunsPanel() {
                       <span className="run-main">
                         <span className="run-name">{activity.name}</span>
                         <span className="run-meta">
+                          {activity.startApprox ? 'Undated, added ' : ''}
                           {dayText(activity.startTime)} ·{' '}
                           {distanceText(activity.distanceM, settings.units)}
                           {SOURCE_BADGE[activity.source]

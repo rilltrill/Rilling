@@ -168,6 +168,7 @@ function Setup({ onDone }: { onDone: () => void }) {
 
 function Advanced() {
   const [base, setBase] = useState(storedCredentials().customApiBase);
+  const [problem, setProblem] = useState<string | null>(null);
   const [confirm, setConfirm] = useState(false);
   return (
     <details className="more">
@@ -179,12 +180,15 @@ function Advanced() {
           value={base}
           placeholder="https://www.strava.com/api/v3"
           onChange={(e) => setBase(e.target.value)}
-          onBlur={() => setCustomApiBase(base)}
+          onBlur={() => setProblem(setCustomApiBase(base))}
+          aria-invalid={problem ? true : undefined}
         />
       </label>
+      {problem && <p className="error-text">{problem}</p>}
       <p className="fineprint">
         Strava is moving its API to a new address during 2027. Rilling tries the new ones by itself;
-        this box is for the day that is not enough.
+        this box is for the day that is not enough. Your Strava sign-in is sent to whatever address
+        is entered here, so only addresses on strava.com are accepted.
       </p>
       {confirm ? (
         <button className="btn danger" onClick={() => void forgetStrava()}>
@@ -226,6 +230,11 @@ export function StravaSection() {
             >
               <IconSync size={18} /> {strava.syncing ? 'Syncing…' : 'Sync now'}
             </button>
+            {strava.errorKind === 'credentials' && (
+              <button className="btn" onClick={() => setSetup(true)} disabled={strava.syncing}>
+                Change keys
+              </button>
+            )}
             <button
               className="btn quiet"
               onClick={() => void disconnectStrava()}
@@ -235,10 +244,11 @@ export function StravaSection() {
             </button>
           </div>
           <p className="fineprint">
-            New runs arrive each time you open Rilling. Strava&rsquo;s rules let data fetched this
-            way be kept for seven days, so synced runs are re-fetched at every sync and cleared
-            after a week without one, or when you disconnect. Runs imported from files are kept for
-            good and replace their synced copies.
+            New runs are fetched when you open Rilling or come back to it (at most every 15
+            minutes), and when you press Sync now. Strava&rsquo;s rules let data fetched this way be
+            kept for seven days, so synced runs are re-fetched at every sync and cleared after a
+            week without one, or when you disconnect. Runs imported from files are kept for good and
+            replace their synced copies.
           </p>
           <Advanced />
         </>
@@ -255,6 +265,18 @@ export function StravaSection() {
             </button>
           </div>
           <PasteCode waiting={strava.awaitingCode} />
+          <p className="fineprint">
+            Disconnecting makes this device forget the sign-in. Strava&rsquo;s own list of apps with
+            access to your account is at{' '}
+            <a
+              href="https://www.strava.com/settings/apps"
+              target="_blank"
+              rel="noreferrer noopener"
+            >
+              strava.com/settings/apps
+            </a>
+            , where access can be removed for certain.
+          </p>
           <Advanced />
         </>
       ) : (

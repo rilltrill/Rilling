@@ -106,6 +106,8 @@ export function computeLoops(activity: Activity, params: LoopParams): ActivityLo
       areaM2: found.areasM2.reduce((a, b) => a + b, 0),
       endGapM: found.endGapM,
       bridge: found.bridge,
+      ...(found.unjoined ? { unjoined: found.unjoined } : {}),
+      ...(found.tooSmallM2 ? { tooSmallM2: found.tooSmallM2 } : {}),
     };
   } catch (err) {
     console.warn(`Loop detection failed for ${activity.id}`, err);
