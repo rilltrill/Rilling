@@ -117,6 +117,12 @@ const unsaved = { any: false, removed: new Set<string>(), cleared: false };
  */
 let loaded = false;
 
+/**
+ * Goes up with every change this tab makes to what is stored (runs, loops, notes), whether or
+ * not the write succeeds. Tells a read of the database that the page moved on while it ran.
+ */
+let changesHere = 0;
+
 /** What the user decided about a run by hand; a field is absent when it was not touched. */
 interface Choice {
   excluded?: boolean;
@@ -171,6 +177,7 @@ async function persist(
   removes: readonly string[] | 'all' = [],
   replaced: readonly string[] = [],
 ): Promise<void> {
+  changesHere++;
   const owe = (ids: readonly string[] | 'all') => {
     unsaved.any = true;
     if (ids === 'all') {
@@ -555,12 +562,23 @@ function scheduleReload(delayMs: number): void {
 async function reloadFromStorage(): Promise<void> {
   // What the other tab stored was worked out under its settings: go by the same ones.
   adoptSettings();
+  const before = changesHere;
+  let stored: Stored;
   try {
-    await loadStored();
+    stored = await readStored();
   } catch (err) {
     console.error('Could not read what another tab stored', err);
     return;
   }
+  if (changesHere !== before || isBusy() || refreshing || unsaved.any) {
+    // Something was done in this tab while storage was being read (a run set aside, an import
+    // begun). What was read may lack it, and put on the page it would undo it there. It is
+    // thrown away, and storage is read again once this tab is at rest.
+    reloadWanted = true;
+    scheduleReload(1500);
+    return;
+  }
+  showStored(stored);
   await refreshTerritory();
 }
 
@@ -752,11 +770,30 @@ export async function init(): Promise<void> {
   });
 }
 
-/** Read everything from the database into the store: at start-up, and after another tab wrote. */
-async function loadStored(): Promise<void> {
+/** Everything the database holds that the page shows or goes by. */
+interface Stored {
+  activities: Activity[];
+  loops: ActivityLoops[];
+  decisions: Record<string, Decision>;
+  cache: TerritoryCache | undefined;
+}
+
+async function readStored(): Promise<Stored> {
   const stored = await loadAll();
-  decisions = (await kvGet<Record<string, Decision>>('decisions')) ?? {};
+  const notes = (await kvGet<Record<string, Decision>>('decisions')) ?? {};
   const cache = await kvGet<TerritoryCache>('territory');
+  return { ...stored, decisions: notes, cache };
+}
+
+/** Read everything from the database into the store, at start-up. */
+async function loadStored(): Promise<void> {
+  showStored(await readStored());
+}
+
+/** Put what was read from the database on the page, in place of what the page held. */
+function showStored(stored: Stored): void {
+  const { cache } = stored;
+  decisions = stored.decisions;
 
   const activities = sortActivities(stored.activities);
   const ids = new Set(activities.map((a) => a.id));

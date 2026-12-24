@@ -1204,6 +1204,70 @@ describe('two tabs open at once', () => {
     expect(summary).toMatchObject({ added: 0, deleted: 1 });
     expect(runs()).toEqual(['strava:14000000002 excluded full']);
   });
+
+  /** The other tab stored something: wait until this tab is in the middle of reading it. */
+  async function readingAgain(tab: Tab): Promise<() => void> {
+    let release = (): void => undefined;
+    slow = new Promise<void>((resolve) => (release = resolve));
+    const before = reads;
+    tab.told();
+    await vi.waitFor(() => expect(reads).toBe(before + 1), { timeout: 5000 });
+    return () => {
+      slow = null;
+      release();
+    };
+  }
+
+  /** Long enough for a read that was let go to be put on the page, or thrown away. */
+  const applied = () => new Promise<void>((resolve) => setTimeout(resolve, 100));
+
+  it('does not lose an import that began while storage was being read again', async () => {
+    const tab = await openTab();
+    await fromFile([recorded('14000000001', 0), recorded('14000000002', 2000, T0 + DAY)]);
+    const release = await readingAgain(tab);
+    // Meanwhile the user imports a file here.
+    await fromFile([recorded('14000000003', 4000, T0 + 2 * DAY)]);
+    const three = area();
+    release();
+    await applied();
+    await actions.territorySettled();
+    expect(ids()).toHaveLength(3);
+    expect(area()).toBe(three);
+    // What was read was out of date before it arrived: it is read once more, and then fits.
+    const before = reads;
+    await vi.waitFor(() => expect(reads).toBe(before + 1), { timeout: 5000 });
+    await applied();
+    await actions.territorySettled();
+    expect(ids()).toHaveLength(3);
+    expect(area()).toBe(three);
+  });
+
+  it('does not undo "Don’t count this run" pressed while storage was being read again', async () => {
+    const tab = await openTab();
+    await fromFile([recorded('14000000001', 0), recorded('14000000002', 2000, T0 + DAY)]);
+    const release = await readingAgain(tab);
+    await actions.updateActivity('strava:14000000002', { excluded: true });
+    const one = area();
+    release();
+    await applied();
+    await actions.territorySettled();
+    expect(runs()).toEqual(['strava:14000000001 full', 'strava:14000000002 excluded full']);
+    expect(area()).toBe(one);
+  });
+
+  it('still takes over what the other tab stored when nothing happened here meanwhile', async () => {
+    const first = await openTab();
+    await fromFile([recorded('14000000001', 0), recorded('14000000002', 2000, T0 + DAY)]);
+    const both = area();
+    const second = await openTab();
+    await second.actions.updateActivity('strava:14000000002', { excluded: true });
+    const release = await readingAgain(first);
+    release();
+    await applied();
+    await first.actions.territorySettled();
+    expect(first.store.getState().activities.filter((a) => a.excluded)).toHaveLength(1);
+    expect(Math.round(first.store.getState().territory.areaM2)).toBeLessThan(both);
+  });
 });
 
 describe('settings changed in another tab', () => {
