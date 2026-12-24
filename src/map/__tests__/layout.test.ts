@@ -3,11 +3,17 @@ import type { BBox } from '../../core/types';
 import {
   MIN_ROOM_PX,
   bboxShape,
+  dotLook,
+  dotZooms,
   freeRect,
+  joinAtDot,
   leavesRoom,
+  lengthAtZoom0,
   marginFor,
   paddingChanged,
   paddingFor,
+  dashSteps,
+  type JoinAtDot,
   type Rect,
   type Size,
 } from '../layout';
@@ -345,5 +351,195 @@ describe('paddingChanged', () => {
     expect(paddingChanged(base, { ...base, bottom: 330 })).toBe(true);
     expect(paddingChanged(base, { ...base, right: 20 })).toBe(true);
     expect(paddingChanged(base, { ...base, bottom: 401 }, 0)).toBe(true);
+  });
+});
+
+/*
+ * The line that closes a loop, and the dots at its ends. On a phone the line is often shorter on
+ * screen than the dots are wide; the numbers below are in pixels as they would be measured on a
+ * screenshot.
+ */
+describe('a dot at the end of a closing line', () => {
+  const FINISH = { radius: 6, stroke: 2.5 };
+  const START = { radius: 4.5, stroke: 2.5 };
+  /** A line that is `px` long on screen at zoom 14, running east from the finish to the start. */
+  const between = (px: number): { finish: JoinAtDot; start: JoinAtDot } => ({
+    finish: { px0: px / 2 ** 14, away: [-1, 0], shared: true },
+    start: { px0: px / 2 ** 14, away: [1, 0], shared: true },
+  });
+  /** How much of a line between the two dots is left to see, in pixels. */
+  const seen = (px: number): number => {
+    const { finish, start } = between(px);
+    const f = dotLook(FINISH, finish, 14);
+    const s = dotLook(START, start, 14);
+    // The finish dot sits at 0 and reaches east from its (moved) centre, the start dot at `px`.
+    const from = f.shift[0] + f.radius + f.stroke;
+    const to = px + s.shift[0] - s.radius - s.stroke;
+    return Math.min(px, to) - Math.max(0, from);
+  };
+
+  it('is drawn as ever when no line ends at it', () => {
+    expect(dotLook(FINISH, null, 3)).toEqual({ radius: 6, stroke: 2.5, shift: [0, 0] });
+    expect(dotLook(START, null, 18)).toEqual({ radius: 4.5, stroke: 2.5, shift: [0, 0] });
+    expect(dotZooms(null)).toEqual([]);
+  });
+
+  it('is full-sized and in its place when the line is long enough to be seen past it', () => {
+    for (const px of [44, 80, 400]) {
+      const { finish } = between(px);
+      expect(dotLook(FINISH, finish, 14)).toEqual({ radius: 6, stroke: 2.5, shift: [0, 0] });
+      expect(seen(px)).toBeGreaterThan(28);
+    }
+  });
+
+  it('leaves the line to be seen however short it is on screen', () => {
+    // 17 and 12 pixels are what a 40 m gap comes to with a whole run fitted on a phone; 8 on a
+    // small one. Drawn at full size and in place the two dots cover 15.5 pixels between them.
+    for (const px of [30, 24, 17, 14, 12, 8, 5]) {
+      expect(seen(px), `${px} px`).toBeGreaterThanOrEqual(Math.min(px, 14) - 1e-9);
+    }
+  });
+
+  it('never steps back by more than its own radius, so it still sits on the end of the route', () => {
+    for (const px of [1, 5, 8, 12, 17, 24, 30, 43]) {
+      const { finish, start } = between(px);
+      for (const [base, join] of [
+        [FINISH, finish],
+        [START, start],
+      ] as const) {
+        const look = dotLook(base, join, 14);
+        expect(Math.hypot(...look.shift), `${px} px`).toBeLessThanOrEqual(
+          look.radius + look.stroke + 1e-9,
+        );
+        expect(look.radius).toBeGreaterThanOrEqual(base.radius * 0.6 - 1e-9);
+        expect(look.radius).toBeLessThanOrEqual(base.radius);
+        // It moves along the line, away from it.
+        expect(look.shift[1]).toBe(0);
+        if (look.shift[0] !== 0) expect(Math.sign(look.shift[0])).toBe(join.away[0]);
+      }
+    }
+  });
+
+  it('gives up more room where the line has no dot at its other end', () => {
+    // A line from the finish to a street run earlier: all of what is spare is this dot's.
+    const alone: JoinAtDot = { px0: 17 / 2 ** 14, away: [0, -1], shared: false };
+    const paired: JoinAtDot = { ...alone, shared: true };
+    const a = dotLook(FINISH, alone, 14);
+    const b = dotLook(FINISH, paired, 14);
+    expect(Math.abs(a.shift[1])).toBeLessThan(Math.abs(b.shift[1]));
+    // 17 pixels of line, 14 to be shown: it may lie on 3 of them, or on half that when shared.
+    expect(a.radius + a.stroke + a.shift[1]).toBeCloseTo(3, 6);
+    expect(b.radius + b.stroke + b.shift[1]).toBeCloseTo(1.5, 6);
+  });
+
+  it('changes smoothly with the zoom, and only over the zooms the map is told about', () => {
+    const { finish } = between(17);
+    const zooms = dotZooms(finish);
+    expect(zooms.length).toBeGreaterThan(4);
+    for (let i = 1; i < zooms.length; i++) expect(zooms[i]!).toBeGreaterThan(zooms[i - 1]!);
+    // 17 pixels at zoom 14: 14 pixels a little below that, 44 a good zoom level above.
+    expect(zooms[0]!).toBeCloseTo(14 + Math.log2(14 / 17), 6);
+    expect(zooms[zooms.length - 1]!).toBeCloseTo(14 + Math.log2(44 / 17), 6);
+    // Outside those zooms nothing changes any more.
+    expect(dotLook(FINISH, finish, zooms[0]! - 3)).toEqual(dotLook(FINISH, finish, zooms[0]!));
+    expect(dotLook(FINISH, finish, zooms[zooms.length - 1]! + 3)).toEqual({
+      radius: 6,
+      stroke: 2.5,
+      shift: [0, 0],
+    });
+    // Between two neighbours the dot never jumps by more than a pixel or so.
+    for (let i = 1; i < zooms.length; i++) {
+      const before = dotLook(FINISH, finish, zooms[i - 1]!);
+      const after = dotLook(FINISH, finish, zooms[i]!);
+      expect(Math.abs(after.radius - before.radius)).toBeLessThan(1.5);
+      expect(Math.abs(after.shift[0] - before.shift[0])).toBeLessThan(2.5);
+    }
+  });
+});
+
+describe('joinAtDot', () => {
+  // 0.0006 degrees of longitude in London: 41.6 m, and 0.14 pixels at zoom 8... in short, a
+  // length that doubles with every zoom level from what it is at zoom 0.
+  const finish: [number, number] = [-0.12, 51.5];
+  const start: [number, number] = [-0.1194, 51.5];
+
+  it('measures the line as the map draws it', () => {
+    const join = joinAtDot(finish, start, [[finish, start]])!;
+    // The world is 512 pixels round at zoom 0.
+    expect(join.px0).toBeCloseTo((0.0006 / 360) * 512, 9);
+    expect(join.px0 * 2 ** 14.55).toBeCloseTo(20, 0);
+    expect(join.away[0]).toBeCloseTo(-1, 6);
+    expect(join.away[1]).toBeCloseTo(0, 6);
+    expect(join.shared).toBe(true);
+  });
+
+  it('takes the line whichever way round it was drawn, and to within a few metres', () => {
+    const nearly: [number, number] = [finish[0] + 0.00001, finish[1] - 0.00001];
+    const join = joinAtDot(finish, start, [[start, nearly]])!;
+    expect(join.away[0]).toBeCloseTo(-1, 1);
+    expect(join.shared).toBe(true);
+  });
+
+  it('has no line for a dot that none ends at', () => {
+    const elsewhere: [number, number] = [-0.13, 51.51];
+    expect(joinAtDot(elsewhere, null, [[finish, start]])).toBeNull();
+    expect(joinAtDot(finish, start, [])).toBeNull();
+    // A line of no length is no line.
+    expect(joinAtDot(finish, start, [[finish, finish]])).toBeNull();
+  });
+
+  it('points north as up the screen, and knows a line that ends on the route from one between the dots', () => {
+    const south: [number, number] = [finish[0], 51.4996];
+    const join = joinAtDot(finish, start, [[finish, south]])!;
+    expect(join.away[0]).toBeCloseTo(0, 6);
+    expect(join.away[1]).toBeCloseTo(-1, 6);
+    expect(join.shared).toBe(false);
+  });
+
+  it('goes with a length on screen that doubles with every zoom level', () => {
+    const px0 = lengthAtZoom0(finish, start);
+    expect(px0).toBeCloseTo(joinAtDot(finish, start, [[finish, start]])!.px0, 12);
+    // North-south, the map stretches a degree the further north it is.
+    const north: [number, number] = [finish[0], finish[1] + 0.0006];
+    expect(lengthAtZoom0(finish, north) / px0).toBeCloseTo(1 / Math.cos((51.5 * Math.PI) / 180), 3);
+  });
+
+  it('gets dashes of the usual size once it is long enough on screen, finer ones before', () => {
+    const px0 = lengthAtZoom0(finish, start);
+    const steps = dashSteps(px0);
+    const last = steps[steps.length - 1]!;
+    expect(last.dashes).toBe('usual');
+    expect(px0 * 2 ** last.zoom).toBeCloseTo(30, 9);
+    for (let i = 1; i < steps.length; i++) {
+      expect(steps[i]!.zoom).toBeGreaterThan(steps[i - 1]!.zoom);
+    }
+    // The map draws a dash 2^(zoom - whole zoom) times as long as it is asked to. Asked for 2
+    // pixels at a whole zoom and for 1.4 from half-way to the next, it never draws one longer
+    // than 2.9 pixels: two dashes and the gap between them fit on a line of 8.
+    const asked = { fine: 2, finer: 2 / Math.SQRT2, usual: 3 };
+    const dashAt = (zoom: number): number => {
+      let dashes: keyof typeof asked = 'fine';
+      for (const step of steps) if (zoom >= step.zoom) dashes = step.dashes;
+      return asked[dashes] * 2 ** (zoom - Math.floor(zoom));
+    };
+    for (let zoom = last.zoom - 3; zoom < last.zoom; zoom += 0.01) {
+      expect(dashAt(zoom), `zoom ${zoom.toFixed(2)}`).toBeLessThan(2.9);
+      expect(dashAt(zoom)).toBeGreaterThanOrEqual(1.99);
+    }
+    expect(dashAt(last.zoom + 0.001)).toBeGreaterThanOrEqual(3);
+    // A line of no length has no dashes to choose.
+    expect(dashSteps(0)).toEqual([]);
+  });
+
+  it('is not thrown by a run across the antimeridian', () => {
+    const west: [number, number] = [179.9998, -16.8];
+    const east: [number, number] = [-179.9998, -16.8];
+    const join = joinAtDot(west, east, [[west, east]])!;
+    // 0.0004 degrees apart, not 359.9996.
+    expect(join.px0).toBeCloseTo((0.0004 / 360) * 512, 9);
+    expect(join.away[0]).toBeCloseTo(-1, 6);
+    // The same place written a whole turn further on is still the same place.
+    const turned = joinAtDot([west[0] - 360, west[1]], east, [[west, east]])!;
+    expect(turned.px0).toBeCloseTo(join.px0, 9);
   });
 });

@@ -5,7 +5,18 @@ import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url';
 import type { BBox, LngLat } from '../core/types';
 import type { MapTheme, ViewMode } from '../data/settings';
 import { EMPTY, type FeatureCollection } from './geojson';
-import { leavesRoom, type Padding } from './layout';
+import {
+  dotLook,
+  dotZooms,
+  joinAtDot,
+  leavesRoom,
+  dashSteps,
+  lengthAtZoom0,
+  type Dashes,
+  type DotLook,
+  type JoinAtDot,
+  type Padding,
+} from './layout';
 import { LAP_OPACITY, TERRITORY_OPACITY, mix, territoryFill } from './shading';
 import { blankStyle, labelLayerId, loadBasemap, wantsBlankMap } from './style';
 
@@ -43,7 +54,31 @@ function kind(name: string): maplibregl.FilterSpecification {
   return ['==', ['get', 'kind'], name];
 }
 
-/** Our layers, bottom to top. Colours and visibility are filled in by `applyAppearance`. */
+/** The start and finish dots at their usual size: the radius of the disc, the width of its edge. */
+const DOTS = {
+  finish: { radius: 6, stroke: 2.5 },
+  start: { radius: 4.5, stroke: 2.5 },
+} as const;
+
+/**
+ * The dashes of a closing line, in widths of the line: the usual ones, and finer ones for a line
+ * that is only a few pixels long on screen (see `dashSteps`).
+ */
+const DASHES: Record<Dashes, [number, number]> = {
+  usual: [1.2, 1.2],
+  fine: [0.8, 0.8],
+  finer: [0.57, 0.57],
+};
+
+/**
+ * Our layers, bottom to top. Colours and visibility are filled in by `applyAppearance`.
+ *
+ * The selected run: the outline of its loops lies under everything else of it. Along the route it
+ * is hidden by the route, and along a closing line by that line's dark band, on which the dashes
+ * are drawn. (Drawn above them, as it once was, it filled the gaps between the dashes: the line
+ * the run's card calls dashed looked solid.) The band lies under the route so that it takes no
+ * bite out of the route where the two meet.
+ */
 const LAYERS: maplibregl.AddLayerObject[] = [
   { id: 'rl-heat', type: 'fill', source: SOURCES.loops, paint: { 'fill-antialias': false } },
   { id: 'rl-territory-fill', type: 'fill', source: SOURCES.territory, paint: {} },
@@ -76,6 +111,21 @@ const LAYERS: maplibregl.AddLayerObject[] = [
     paint: {},
   },
   {
+    id: 'rl-sel-loops-line',
+    type: 'line',
+    source: SOURCES.selected,
+    filter: kind('loops'),
+    layout: { 'line-join': 'round' },
+    paint: { 'line-width': 2 },
+  },
+  {
+    id: 'rl-sel-bridge-case',
+    type: 'line',
+    source: SOURCES.selected,
+    filter: kind('bridge'),
+    paint: { 'line-width': 6.5 },
+  },
+  {
     id: 'rl-sel-route-case',
     type: 'line',
     source: SOURCES.selected,
@@ -92,35 +142,83 @@ const LAYERS: maplibregl.AddLayerObject[] = [
     paint: { 'line-width': 3 },
   },
   {
-    id: 'rl-sel-loops-line',
-    type: 'line',
-    source: SOURCES.selected,
-    filter: kind('loops'),
-    layout: { 'line-join': 'round' },
-    paint: { 'line-width': 2 },
-  },
-  {
     id: 'rl-sel-bridge',
     type: 'line',
     source: SOURCES.selected,
     filter: kind('bridge'),
-    paint: { 'line-width': 2.5, 'line-dasharray': [1.2, 1.6] },
+    paint: { 'line-width': 2.5, 'line-dasharray': DASHES.usual },
   },
+  // The dots are sized and placed by `styleClosing`: they give way to a closing line that ends
+  // at them.
   {
     id: 'rl-sel-finish',
     type: 'circle',
     source: SOURCES.selected,
     filter: kind('finish'),
-    paint: { 'circle-radius': 6, 'circle-stroke-width': 2.5 },
+    paint: {
+      'circle-radius': DOTS.finish.radius,
+      'circle-stroke-width': DOTS.finish.stroke,
+      'circle-translate-anchor': 'map',
+    },
   },
   {
     id: 'rl-sel-start',
     type: 'circle',
     source: SOURCES.selected,
     filter: kind('start'),
-    paint: { 'circle-radius': 4.5, 'circle-stroke-width': 2.5 },
+    paint: {
+      'circle-radius': DOTS.start.radius,
+      'circle-stroke-width': DOTS.start.stroke,
+      'circle-translate-anchor': 'map',
+    },
   },
 ];
+
+type Position = readonly [number, number];
+
+/** The closing lines of the selected run, as far as they bear on how they and the dots are drawn. */
+export interface Closing {
+  /** The closing line that ends at each of the two dots, where one does. */
+  finish: JoinAtDot | null;
+  start: JoinAtDot | null;
+  /** How long the shortest closing line is on screen at zoom 0, in pixels; null without any. */
+  shortestPx0: number | null;
+}
+
+export function closingOf(selected: FeatureCollection): Closing {
+  const dots: { finish: Position | null; start: Position | null } = { finish: null, start: null };
+  const lines: [Position, Position][] = [];
+  for (const feature of selected.features) {
+    const name: unknown = feature.properties?.['kind'];
+    const geometry = feature.geometry;
+    if ((name === 'finish' || name === 'start') && geometry.type === 'Point') {
+      dots[name] = [geometry.coordinates[0]!, geometry.coordinates[1]!];
+    } else if (name === 'bridge') {
+      const parts =
+        geometry.type === 'LineString'
+          ? [geometry.coordinates]
+          : geometry.type === 'MultiLineString'
+            ? geometry.coordinates
+            : [];
+      for (const part of parts) {
+        const first = part[0];
+        const last = part[part.length - 1];
+        if (first && last && part.length >= 2) {
+          lines.push([
+            [first[0]!, first[1]!],
+            [last[0]!, last[1]!],
+          ]);
+        }
+      }
+    }
+  }
+  const lengths = lines.map(([from, to]) => lengthAtZoom0(from, to)).filter((px0) => px0 > 0);
+  return {
+    finish: dots.finish ? joinAtDot(dots.finish, dots.start, lines) : null,
+    start: dots.start ? joinAtDot(dots.start, dots.finish, lines) : null,
+    shortestPx0: lengths.length ? Math.min(...lengths) : null,
+  };
+}
 
 /**
  * Owns the MapLibre map. Knows nothing about runs or settings: it is handed GeoJSON and an
@@ -290,11 +388,13 @@ export class MapController {
     paint('rl-sel-route-case', 'line-color', paper);
     paint('rl-sel-route-case', 'line-opacity', 0.85);
     paint('rl-sel-route', 'line-color', ink);
+    paint('rl-sel-bridge-case', 'line-color', paper);
     paint('rl-sel-bridge', 'line-color', ink);
     paint('rl-sel-start', 'circle-color', paper);
     paint('rl-sel-start', 'circle-stroke-color', ink);
     paint('rl-sel-finish', 'circle-color', ink);
     paint('rl-sel-finish', 'circle-stroke-color', paper);
+    this.styleClosing();
 
     show('rl-heat', viewMode === 'heat');
     show('rl-routes', showRoutes);
@@ -324,6 +424,60 @@ export class MapController {
     ] as never);
   }
 
+  /**
+   * A closing line has to be seen as the dashed line the run's card says it is, also when a whole
+   * run is fitted on a phone and the line is a dozen pixels long. So at zooms where it is short
+   * on screen its dashes are finer, and the start and finish dots give way to it: they are drawn
+   * smaller and step back from it (see `dotLook`). Without such a line the dots are simply drawn
+   * at their usual size.
+   */
+  private styleClosing(): void {
+    if (!this.map.getLayer('rl-sel-finish')) return;
+    const closing = closingOf(this.data.selected);
+    this.map.setPaintProperty(
+      'rl-sel-bridge',
+      'line-dasharray',
+      (closing.shortestPx0 === null
+        ? DASHES.usual
+        : [
+            'step',
+            ['zoom'],
+            ['literal', DASHES.fine],
+            ...dashSteps(closing.shortestPx0).flatMap((step) => [
+              step.zoom,
+              ['literal', DASHES[step.dashes]],
+            ]),
+          ]) as never,
+    );
+    for (const name of ['finish', 'start'] as const) {
+      const join = closing[name];
+      const zooms = dotZooms(join);
+      const over = (pick: (look: DotLook) => unknown): unknown =>
+        zooms.length
+          ? [
+              'interpolate',
+              ['linear'],
+              ['zoom'],
+              ...zooms.flatMap((zoom) => [zoom, pick(dotLook(DOTS[name], join, zoom))]),
+            ]
+          : pick(dotLook(DOTS[name], null, 0));
+      const paint = (property: string, value: unknown) =>
+        this.map.setPaintProperty(`rl-sel-${name}`, property as never, value as never);
+      paint(
+        'circle-radius',
+        over((look) => look.radius),
+      );
+      paint(
+        'circle-stroke-width',
+        over((look) => look.stroke),
+      );
+      paint(
+        'circle-translate',
+        over((look) => ['literal', look.shift]),
+      );
+    }
+  }
+
   // -------------------------------------------------------------------------------------------
   // Data and camera
   // -------------------------------------------------------------------------------------------
@@ -338,6 +492,7 @@ export class MapController {
       const source = this.map.getSource(SOURCES[key]) as maplibregl.GeoJSONSource | undefined;
       if (source) void source.setData(value);
       if (key === 'routes') this.styleRoutes();
+      if (key === 'selected') this.styleClosing();
     }
   }
 

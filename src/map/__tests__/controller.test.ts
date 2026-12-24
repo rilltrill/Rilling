@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { BBox } from '../../core/types';
+import type { FeatureCollection } from '../geojson';
 import { paddingFor, type Padding, type Rect } from '../layout';
 
 /*
@@ -165,7 +166,7 @@ vi.mock('../style', () => ({
   wantsBlankMap: () => false,
 }));
 
-const { MapController } = await import('../controller');
+const { MapController, closingOf } = await import('../controller');
 
 const APPEARANCE = {
   theme: 'dark',
@@ -206,8 +207,202 @@ const SMALL_PHONE = {
   ],
 };
 
+/** What is handed to the map for a selected run: route, closing lines, the two dots. */
+function selected(
+  finish: [number, number],
+  startAt: [number, number],
+  closing: [number, number][][] = [],
+): FeatureCollection {
+  return {
+    type: 'FeatureCollection',
+    features: [
+      {
+        type: 'Feature',
+        properties: { kind: 'route' },
+        geometry: { type: 'MultiLineString', coordinates: [[startAt, [0.01, 51.51], finish]] },
+      },
+      ...closing.map((line) => ({
+        type: 'Feature' as const,
+        properties: { kind: 'bridge' },
+        geometry: { type: 'LineString' as const, coordinates: line },
+      })),
+      {
+        type: 'Feature',
+        properties: { kind: 'finish' },
+        geometry: { type: 'Point', coordinates: finish },
+      },
+      {
+        type: 'Feature',
+        properties: { kind: 'start' },
+        geometry: { type: 'Point', coordinates: startAt },
+      },
+    ],
+  };
+}
+
+/** Forty-odd metres apart in London. */
+const FINISH: [number, number] = [-0.12, 51.5];
+const START: [number, number] = [-0.1194, 51.5];
+
 beforeEach(() => {
   lib.state.maps.length = 0;
+});
+
+describe('the layers of the selected run', () => {
+  it('put the dashes of a closing line where nothing fills the gaps between them', () => {
+    const { map } = start();
+    const order = map.layers.map((layer) => layer.id).filter((id) => id.startsWith('rl-sel-'));
+    expect(order).toEqual([
+      'rl-sel-loops-fill',
+      // The outline of the loops runs along every closing line, in the colour of the dashes.
+      // It has to lie under the dark band the dashes are drawn on.
+      'rl-sel-loops-line',
+      'rl-sel-bridge-case',
+      'rl-sel-route-case',
+      'rl-sel-route',
+      'rl-sel-bridge',
+      'rl-sel-finish',
+      'rl-sel-start',
+    ]);
+    const paint = (id: string) => map.layers.find((layer) => layer.id === id)!.paint;
+    expect(paint('rl-sel-bridge')['line-dasharray']).toEqual([1.2, 1.2]);
+    expect(paint('rl-sel-bridge-case')['line-dasharray']).toBeUndefined();
+    // Dashes in the colour of the route, on a band of the colour around it, wide enough to
+    // cover the outline underneath.
+    expect(paint('rl-sel-bridge')['line-color']).toBe(paint('rl-sel-route')['line-color']);
+    expect(paint('rl-sel-bridge-case')['line-color']).toBe(
+      paint('rl-sel-route-case')['line-color'],
+    );
+    expect(paint('rl-sel-bridge-case')['line-color']).not.toBe(
+      paint('rl-sel-bridge')['line-color'],
+    );
+    expect(paint('rl-sel-bridge-case')['line-width'] as number).toBeGreaterThan(
+      (paint('rl-sel-loops-line')['line-width'] as number) + 2,
+    );
+  });
+});
+
+describe('the start and finish dots', () => {
+  const look = (map: InstanceType<typeof lib.FakeMap>, id: string) =>
+    map.layers.find((layer) => layer.id === id)!.paint;
+
+  it('are drawn at their usual size and in their place when no closing line ends at them', () => {
+    const { controller, map } = start();
+    controller.setData({ selected: selected(FINISH, [-0.11, 51.5]) });
+    expect(look(map, 'rl-sel-finish')).toMatchObject({
+      'circle-radius': 6,
+      'circle-stroke-width': 2.5,
+      'circle-translate': ['literal', [0, 0]],
+    });
+    expect(look(map, 'rl-sel-start')).toMatchObject({
+      'circle-radius': 4.5,
+      'circle-stroke-width': 2.5,
+      'circle-translate': ['literal', [0, 0]],
+    });
+  });
+
+  it('give way to a closing line between them: smaller and stepped back while it is short', () => {
+    const { controller, map } = start();
+    controller.setData({ selected: selected(FINISH, START, [[FINISH, START]]) });
+    for (const [id, radius] of [
+      ['rl-sel-finish', 6],
+      ['rl-sel-start', 4.5],
+    ] as const) {
+      const size = look(map, id)['circle-radius'] as unknown[];
+      expect(size.slice(0, 3)).toEqual(['interpolate', ['linear'], ['zoom']]);
+      const stops = size.slice(3) as number[];
+      const zooms = stops.filter((_, i) => i % 2 === 0);
+      const radii = stops.filter((_, i) => i % 2 === 1);
+      // The stops rise, as the map demands, from the small dot to the full one.
+      for (let i = 1; i < zooms.length; i++) expect(zooms[i]!).toBeGreaterThan(zooms[i - 1]!);
+      expect(radii[0]!).toBeCloseTo(radius * 0.6, 5);
+      expect(radii[radii.length - 1]!).toBeCloseTo(radius, 5);
+
+      const moved = look(map, id)['circle-translate'] as unknown[];
+      const first = (moved[4] as ['literal', [number, number]])[1];
+      const last = (moved[moved.length - 1] as ['literal', [number, number]])[1];
+      // Zoomed out the dot stands back from the line by its whole (small) radius, away from the
+      // other dot, which lies due east or west of it here. Zoomed in it is back in place.
+      expect(Math.abs(first[0])).toBeCloseTo((radius + 2.5) * 0.6, 5);
+      expect(first[1]).toBeCloseTo(0, 5);
+      expect(Math.sign(first[0])).toBe(id === 'rl-sel-finish' ? -1 : 1);
+      expect(last).toEqual([0, 0]);
+    }
+  });
+
+  it('leave a short closing line finer dashes to be seen by', () => {
+    const { controller, map } = start();
+    controller.setData({ selected: selected(FINISH, START, [[FINISH, START]]) });
+    const dashes = look(map, 'rl-sel-bridge')['line-dasharray'] as unknown[];
+    expect(dashes.slice(0, 3)).toEqual(['step', ['zoom'], ['literal', [0.8, 0.8]]]);
+    const zooms = dashes.slice(3).filter((_, i) => i % 2 === 0) as number[];
+    const patterns = dashes.slice(3).filter((_, i) => i % 2 === 1);
+    for (let i = 1; i < zooms.length; i++) expect(zooms[i]!).toBeGreaterThan(zooms[i - 1]!);
+    // The usual dashes from the zoom at which these 0.0006 degrees are 30 pixels long; finer
+    // ones, of two kinds in turn, below it.
+    expect(patterns[patterns.length - 1]).toEqual(['literal', [1.2, 1.2]]);
+    const px0 = (0.0006 / 360) * 512;
+    expect(px0 * 2 ** zooms[zooms.length - 1]!).toBeCloseTo(30, 6);
+    expect(patterns.slice(0, -1).map((p) => (p as [string, number[]])[1][0])).toEqual(
+      zooms.slice(0, -1).map((zoom) => (Number.isInteger(zoom) ? 0.8 : 0.57)),
+    );
+    // The next run has no closing line: nothing to step for.
+    controller.setData({ selected: selected(FINISH, [-0.11, 51.5]) });
+    expect(look(map, 'rl-sel-bridge')['line-dasharray']).toEqual([1.2, 1.2]);
+  });
+
+  it('are back to normal for the next run, and stay as they are when the background map changes', () => {
+    const { controller, map } = start();
+    controller.setData({ selected: selected(FINISH, START, [[FINISH, START]]) });
+    const giving = look(map, 'rl-sel-finish')['circle-radius'];
+    // A phone took the graphics away from the tab, or the theme was switched: all layers are new.
+    map.styleLoaded();
+    expect(look(map, 'rl-sel-finish')['circle-radius']).toEqual(giving);
+    controller.setData({ selected: selected(FINISH, [-0.11, 51.5]) });
+    expect(look(map, 'rl-sel-finish')['circle-radius']).toBe(6);
+  });
+
+  it('know which closing line is theirs', () => {
+    // Closed from finish to start: one line, a dot at each end.
+    const both = closingOf(selected(FINISH, START, [[FINISH, START]]));
+    expect(both.finish?.shared).toBe(true);
+    expect(both.start?.shared).toBe(true);
+    expect(both.finish!.away[0]).toBeCloseTo(-1, 5);
+    expect(both.start!.away[0]).toBeCloseTo(1, 5);
+
+    // Stopped short of a street run earlier: a line from the finish to that street, due south.
+    const street: [number, number] = [FINISH[0], 51.4996];
+    const one = closingOf(selected(FINISH, [-0.11, 51.5], [[FINISH, street]]));
+    expect(one.start).toBeNull();
+    expect(one.finish?.shared).toBe(false);
+    // The dot lies north of the line's other end: up the screen.
+    expect(one.finish!.away[0]).toBeCloseTo(0, 5);
+    expect(one.finish!.away[1]).toBeCloseTo(-1, 5);
+
+    // The lines of a run joined at both ends come as one feature.
+    const two: FeatureCollection = selected(FINISH, START);
+    two.features.push({
+      type: 'Feature',
+      properties: { kind: 'bridge' },
+      geometry: {
+        type: 'MultiLineString',
+        coordinates: [
+          [FINISH, street],
+          [START, [START[0], 51.5004]],
+        ],
+      },
+    });
+    const each = closingOf(two);
+    expect(each.finish!.away[1]).toBeCloseTo(-1, 5);
+    expect(each.start!.away[1]).toBeCloseTo(1, 5);
+    expect(each.finish!.shared || each.start!.shared).toBe(false);
+
+    expect(closingOf({ type: 'FeatureCollection', features: [] })).toEqual({
+      finish: null,
+      start: null,
+      shortestPx0: null,
+    });
+  });
 });
 
 describe('fit', () => {
