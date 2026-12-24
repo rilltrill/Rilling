@@ -1,5 +1,6 @@
 import type { ParsedActivity, RawSegment } from '../types';
 import { sportFromFit } from './sport';
+import { settleTimes } from './times';
 
 /*
  * FIT in one paragraph, for whoever maintains this without the Garmin SDK at hand.
@@ -380,8 +381,15 @@ export function parseFit(bytes: Uint8Array, fileName?: string): ParsedActivity[]
       if (sessionStart === undefined || start < sessionStart) sessionStart = start;
     }
   }
-  if (fit.firstRecordTime !== undefined) activity.startTime = fit.firstRecordTime * 1000;
-  else if (sessionStart !== undefined) activity.startTime = (sessionStart + FIT_EPOCH_S) * 1000;
+  // The first record's time, else the session's. Both, and the times of the points, are only
+  // believed if they can be those of a recording: FIT rules out a clock that was never set (see
+  // MIN_REAL_TIMESTAMP), `settleTimes` rules out the future and times that stand still.
+  settleTimes(activity, {
+    stated: [
+      fit.firstRecordTime === undefined ? undefined : fit.firstRecordTime * 1000,
+      sessionStart === undefined ? undefined : (sessionStart + FIT_EPOCH_S) * 1000,
+    ],
+  });
   // Zero means "the device did not fill this in" as often as it means zero, and the engine can
   // work both out from the track.
   if (distanceM > 0) activity.distanceM = distanceM;

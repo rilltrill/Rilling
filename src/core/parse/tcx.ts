@@ -1,6 +1,7 @@
 import type { ParsedActivity, RawSegment } from '../types';
 import { SegmentBuilder, nameFromFileName } from './gpx';
 import { sportFromLabel } from './sport';
+import { settleTimes } from './times';
 import { detachString, parseXmlDateTime, parseXmlNumber, tidyText, walkXml } from './xml';
 
 /**
@@ -41,6 +42,8 @@ interface Draft {
  * Parse a Garmin Training Center (TCX) document: one ParsedActivity per `<Activity>` element.
  * - Every `<Track>` becomes one RawSegment; trackpoints without a `<Position>` are skipped.
  * - Sport comes from the `Sport` attribute; start time from `<Id>` or the first trackpoint.
+ * - Times that cannot be those of a recording (1970, a damaged year, every point stamped with the
+ *   same moment) are not handed on: the activity then has no point times and no exact start.
  * - Leading whitespace/BOM before the XML declaration (seen in Strava exports) is tolerated.
  * - Returns [] when nothing usable is found. Never throws.
  *
@@ -54,7 +57,7 @@ interface Draft {
  *   a file holding a single activity), else undefined.
  * - An activity with fewer than two positioned trackpoints is left out.
  * - `<Courses><Course>` (planned routes; name from `<Name>`, no sport) are returned only when the
- *   file yields no activity at all.
+ *   file yields no activity at all, and always without times: those of a course are made up.
  */
 export function parseTcx(text: string, fileName?: string): ParsedActivity[] {
   if (typeof text !== 'string' || text === '') return [];
@@ -265,11 +268,20 @@ function toActivity(draft: Draft): ParsedActivity {
   const sport = sportFromLabel(draft.sportLabel);
   if (sport !== undefined) activity.sport = sport;
 
-  // <Id> is, by convention, the start time of the activity and doubles as its identifier.
-  let startS = draft.idTimeS;
-  if (Number.isNaN(startS)) startS = draft.firstLapStartS;
-  if (Number.isNaN(startS)) startS = draft.firstPointTimeS;
-  if (!Number.isNaN(startS)) activity.startTime = Math.round(startS * 1000);
+  if (draft.isCourse) {
+    // A course is a plan, but the format demands a time on every point, so planners make them
+    // up: a schedule at the pace asked for, starting at the moment of export or at a fixed date
+    // (1 January 2010 is a favourite). None of it says when anybody was here, so a course is
+    // handed on as a route without times and without a date.
+    for (const segment of activity.segments) delete segment.time;
+  } else {
+    // <Id> is, by convention, the start time of the activity and doubles as its identifier. Each
+    // of the three is only believed if it can be the time of a recording (see `settleTimes`): a
+    // damaged <Id> gives way to the lap, and that to the first trackpoint.
+    settleTimes(activity, {
+      stated: [draft.idTimeS * 1000, draft.firstLapStartS * 1000, draft.firstPointTimeS * 1000],
+    });
+  }
 
   // The finiteness test is for sums that overflow: two laps of 1e308 m are each a (silly) number,
   // their total is Infinity, and that must not be handed on as a distance.

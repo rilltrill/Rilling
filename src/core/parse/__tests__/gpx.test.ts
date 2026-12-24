@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { ingestActivity } from '../../engine';
 import type { ParsedActivity } from '../../types';
 import { nameFromFileName, parseGpx } from '../gpx';
@@ -651,6 +651,143 @@ describe('parseGpx: time handling', () => {
     </trkseg></trk></gpx>`;
     const t = utcS(2023, 4, 1, 14, 0, 0);
     expect(only(parseGpx(xml)).segments[0]!.time).toEqual([t, t + 10]);
+  });
+});
+
+describe('parseGpx: times that are not those of a recording', () => {
+  const points = (times: (string | null)[], metadata = '') =>
+    `<gpx>${metadata}<trk><name>Lake loop</name><trkseg>${times
+      .map(
+        (t, i) =>
+          `<trkpt lat="${50 + i / 1000}" lon="8">${t === null ? '' : `<time>${t}</time>`}</trkpt>`,
+      )
+      .join('')}</trkseg></trk></gpx>`;
+  const UNTIMED = [{ lat: [50, 50.001, 50.002], lng: [8, 8, 8] }];
+
+  it('imports a planner file stamped with 1970 as a route without a date', () => {
+    for (const times of [
+      ['1970-01-01T00:00:00Z', '1970-01-01T00:00:00Z', '1970-01-01T00:00:00Z'],
+      // A made-up schedule that starts at zero.
+      ['1970-01-01T00:00:00Z', '1970-01-01T00:04:10Z', '1970-01-01T00:08:20Z'],
+    ]) {
+      const a = only(parseGpx(points(times)));
+      expect(a.segments).toEqual(UNTIMED);
+      expect(a).not.toHaveProperty('startTime');
+      expect(a).not.toHaveProperty('startApprox');
+      expect(a.name).toBe('Lake loop');
+    }
+  });
+
+  it('takes the moment a planner stamped on every point as an approximate date only', () => {
+    const stamp = '2024-03-09T17:45:12Z';
+    const a = only(parseGpx(points([stamp, stamp, stamp])));
+    expect(a.segments).toEqual(UNTIMED);
+    expect(a.startTime).toBe(Date.UTC(2024, 2, 9, 17, 45, 12));
+    expect(a.startApprox).toBe(true);
+  });
+
+  it('prefers nothing over 1970, and the date of the file over nothing', () => {
+    const zero = '1970-01-01T00:00:00Z';
+    const dated = points(
+      [zero, zero, zero],
+      '<metadata><time>2024-03-09T17:45:12Z</time></metadata>',
+    );
+    const a = only(parseGpx(dated));
+    expect(a.segments).toEqual(UNTIMED);
+    expect(a.startTime).toBe(Date.UTC(2024, 2, 9, 17, 45, 12));
+    expect(a.startApprox).toBe(true);
+
+    // A file date of 1970 is no better than the points'.
+    const b = only(
+      parseGpx(points([zero, zero, zero], `<metadata><time>${zero}</time></metadata>`)),
+    );
+    expect(b).not.toHaveProperty('startTime');
+    expect(b).not.toHaveProperty('startApprox');
+  });
+
+  it('does not believe a damaged year, in the past or in the future', () => {
+    for (const year of ['1025', '0001', '1989', '2999', '9999']) {
+      const times = [0, 5, 10].map((s) => `${year}-05-01T06:30:${String(s).padStart(2, '0')}Z`);
+      const a = only(parseGpx(points(times)));
+      expect(a.segments, year).toEqual(UNTIMED);
+      expect(a, year).not.toHaveProperty('startTime');
+    }
+  });
+
+  it('strips the times of a segment with one damaged year, and dates the run by the others', () => {
+    const xml = `<gpx><trk>
+      <trkseg>
+        <trkpt lat="50" lon="8"><time>2023-05-01T14:00:00Z</time></trkpt>
+        <trkpt lat="50.001" lon="8"><time>1023-05-01T14:00:10Z</time></trkpt>
+      </trkseg>
+      <trkseg>
+        <trkpt lat="50.002" lon="8"><time>2023-05-01T14:00:20Z</time></trkpt>
+        <trkpt lat="50.003" lon="8"><time>2023-05-01T14:00:30Z</time></trkpt>
+      </trkseg>
+    </trk></gpx>`;
+    const t = utcS(2023, 4, 1, 14, 0, 0);
+    const a = only(parseGpx(xml));
+    expect(a.segments).toEqual([
+      { lat: [50, 50.001], lng: [8, 8] },
+      { lat: [50.002, 50.003], lng: [8, 8], time: [t + 20, t + 30] },
+    ]);
+    // The first point's time is believable and agrees with the rest of the recording.
+    expect(a.startTime).toBe(t * 1000);
+    expect(a).not.toHaveProperty('startApprox');
+  });
+
+  it('strips times that run backwards, as in a route reversed by a tool', () => {
+    const a = only(
+      parseGpx(points(['2023-05-01T14:00:20Z', '2023-05-01T14:00:10Z', '2023-05-01T14:00:00Z'])),
+    );
+    expect(a.segments).toEqual(UNTIMED);
+    expect(a.startTime).toBe(Date.UTC(2023, 4, 1, 14, 0, 20));
+    expect(a.startApprox).toBe(true);
+  });
+
+  it('keeps a recording with the odd repeated second exactly as it is', () => {
+    const a = only(
+      parseGpx(
+        points([
+          '2023-05-01T14:00:00Z',
+          '2023-05-01T14:00:01Z',
+          '2023-05-01T14:00:01Z',
+          '2023-05-01T14:00:02Z',
+        ]),
+      ),
+    );
+    const t = utcS(2023, 4, 1, 14, 0, 0);
+    expect(a.segments[0]!.time).toEqual([t, t + 1, t + 1, t + 2]);
+    expect(a.startTime).toBe(t * 1000);
+    expect(a).not.toHaveProperty('startApprox');
+  });
+
+  it('judges the future by the clock at the moment of import', () => {
+    const xml = points(['2031-05-01T06:30:00Z', '2031-05-01T06:30:05Z', '2031-05-01T06:30:10Z']);
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.UTC(2026, 11, 5) });
+    try {
+      const early = only(parseGpx(xml));
+      expect(early.segments).toEqual(UNTIMED);
+      expect(early).not.toHaveProperty('startTime');
+      // The same file, imported once that day has come (and up to two days before it).
+      vi.setSystemTime(Date.UTC(2031, 3, 29, 12));
+      const later = only(parseGpx(xml));
+      expect(later.segments[0]!.time).toHaveLength(3);
+      expect(later.startTime).toBe(Date.UTC(2031, 4, 1, 6, 30, 0));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('becomes a route without a date in the engine, filed under the moment of import', () => {
+    const zero = '1970-01-01T00:00:00Z';
+    const now = Date.UTC(2026, 11, 5, 9, 0, 0);
+    const stored = ingestActivity(only(parseGpx(points([zero, zero, zero]))), 'file', now);
+    expect(stored?.startTime).toBe(now);
+    expect(stored?.startApprox).toBe(true);
+    expect(stored?.durationS).toBeNull();
+    // Recognised by its content when it is imported again, not by a time.
+    expect(stored?.sourceId.startsWith('route-')).toBe(true);
   });
 });
 

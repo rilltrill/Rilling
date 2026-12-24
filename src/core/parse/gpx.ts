@@ -1,5 +1,6 @@
 import type { ParsedActivity, RawSegment } from '../types';
 import { sportFromLabel } from './sport';
+import { settleTimes } from './times';
 import { detachString, parseXmlDateTime, parseXmlNumber, tidyText, walkXml } from './xml';
 
 /**
@@ -120,6 +121,9 @@ type PointKind = '' | 'track' | 'route';
  * - name: first `<trk><name>`, else `<metadata><name>` (GPX 1.0: `<gpx><name>`), else a meaningful
  *   file name. sport: `<trk><type>`. startTime: first point time, else the metadata time, which
  *   is then marked `startApprox`.
+ * - Times that cannot be those of a recording (1970, a damaged year, every point stamped with the
+ *   same moment by a route planner) are not handed on: see `settleTimes`. Such a file comes out
+ *   as a route without point times and without an exact start.
  * - `sourceId` is never set: GPX has no activity id, and the engine derives one from the content.
  */
 export function parseGpx(text: string, fileName?: string): ParsedActivity[] {
@@ -338,16 +342,12 @@ export function parseGpx(text: string, fileName?: string): ParsedActivity[] {
   const sport = sportFromLabel(useRoute ? routeType : trackType);
   if (sport !== undefined) activity.sport = sport;
 
+  // The start is the time of the first point. When no sample carries a believable time, this is a
+  // drawn route or a recording stripped of its times, and the one date in the file says when the
+  // file was written: good enough to put the route in order among the others (`startApprox`), not
+  // to say when it was run or to recognise it by.
   const pointStartS = useRoute ? routeStartS : trackStartS;
-  if (!Number.isNaN(pointStartS)) {
-    activity.startTime = Math.round(pointStartS * 1000);
-  } else if (!Number.isNaN(metadataTimeS)) {
-    // No sample carries a time: this is a drawn route or a recording stripped of its times, and
-    // the one date in the file says when the file was written. Good enough to put the route in
-    // order among the others, not to say when it was run or to recognise it by.
-    activity.startTime = Math.round(metadataTimeS * 1000);
-    activity.startApprox = true;
-  }
+  settleTimes(activity, { stated: [pointStartS * 1000], written: metadataTimeS * 1000 });
 
   return [activity];
 }

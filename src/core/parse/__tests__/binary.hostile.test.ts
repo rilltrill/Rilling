@@ -433,9 +433,16 @@ describe('parseFit under attack', () => {
     ];
     const fit = new Fit().def(0, RECORD, TLL, true);
     cases.forEach((iso, i) => fit.msg(0, [fitTime(iso), semicircles(1 + i), semicircles(2 + i)]));
-    const activity = parseFit(fit.file())[0]!;
-    expect(activity.segments[0]!.time).toEqual(cases.map((iso) => Date.parse(iso) / 1000));
-    expect(activity.startTime).toBe(Date.parse(cases[0]!));
+    // Read on a day after the last of them: times that lie ahead of the clock are not believed
+    // (see times.ts), and this test is about the numbers, not about that.
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.parse('2126-03-01T00:00:00Z') });
+    try {
+      const activity = parseFit(fit.file())[0]!;
+      expect(activity.segments[0]!.time).toEqual(cases.map((iso) => Date.parse(iso) / 1000));
+      expect(activity.startTime).toBe(Date.parse(cases[0]!));
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('carries compressed timestamps across 32-second wraps for hours without drifting', () => {

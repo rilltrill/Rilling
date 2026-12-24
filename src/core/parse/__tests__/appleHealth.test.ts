@@ -1488,6 +1488,111 @@ describe('importAppleHealthExport: exports without the XML, or without routes', 
 
 // ---------------------------------------------------------------------------------------------
 
+describe('importAppleHealthExport: times that are not those of a recording', () => {
+  const ROUTE = 'route_2024-05-01_8.06am.gpx';
+  const withRoute = (workout: string, route: string): Promise<ZipArchive> =>
+    archive({
+      'apple_health_export/export.xml': exportXml([workout], 50),
+      'apple_health_export/export_cda.xml': CDA,
+      [`apple_health_export/workout-routes/${ROUTE}`]: route,
+    });
+
+  it('keeps the workout’s own start for a route file whose times stand still', async () => {
+    // Every point stamped with the same second: nothing to judge speed by.
+    const frozen = routeGpx({ start: RUN.start + 2 }).replace(
+      /<time>[^<]*<\/time><extensions>/g,
+      `<time>${isoTime(RUN.start + 2)}</time><extensions>`,
+    );
+    const rec = await importArchive(
+      await withRoute(workoutXml({ ...RUN, routes: [ROUTE] }), frozen),
+    );
+    expect(rec.skips).toEqual([]);
+    expect(rec.activities).toHaveLength(1);
+    const run = rec.activities[0];
+    expect(points(run)).toBe(30);
+    expect(run?.segments[0]).not.toHaveProperty('time');
+    // The workout record is the Health app's own statement of when the run was.
+    expect(run?.startTime).toBe(RUN.start * 1000);
+    expect(run).not.toHaveProperty('startApprox');
+    expect(run?.sport).toBe('run');
+  });
+
+  it('imports a route file stamped with 1970 without point times', async () => {
+    const zero = routeGpx({ start: 0 });
+    const rec = await importArchive(await withRoute(workoutXml({ ...RUN, routes: [ROUTE] }), zero));
+    expect(points(rec.activities[0])).toBe(30);
+    expect(rec.activities[0]?.segments[0]).not.toHaveProperty('time');
+    expect(rec.activities[0]?.startTime).toBe(RUN.start * 1000);
+  });
+
+  it('does not date a workout by a start that cannot be real, but still knows it by it', async () => {
+    // The year 9999: what damage to one of the dates of the export can look like.
+    const start = utc(9999, 5, 1, 5, 35, 10);
+    const end = utc(9999, 5, 1, 6, 6, 40);
+    const rec = await importArchive(
+      await withRoute(
+        workoutXml({ start, end, routes: [ROUTE] }),
+        routeGpx({ start: RUN.start + 2 }),
+      ),
+    );
+    expect(rec.activities).toHaveLength(1);
+    const run = rec.activities[0];
+    expect(run).not.toHaveProperty('startTime');
+    expect(run?.sourceId).toBe(workoutId(start, end));
+    // The route's own times are real, and they are what the engine then goes by.
+    expect(run?.segments[0]?.time?.[0]).toBe(RUN.start + 2);
+    expect(points(run)).toBe(30);
+  });
+
+  it('strips unbelievable times from routes listed inside the XML', async () => {
+    const run = { start: utc(2018, 6, 1, 5), end: utc(2018, 6, 1, 5, 40) };
+    const locations = (date: (i: number) => string): string => {
+      let xml = '  <WorkoutRoute sourceName="Watch" sourceVersion="4.3">\n';
+      for (let i = 0; i < 20; i++) {
+        xml += `   <Location date="${date(i)}" latitude="52.5" longitude="${(13.4 + i * 0.00004).toFixed(6)}" altitude="35.1" horizontalAccuracy="5" verticalAccuracy="3" course="90" speed="2.7"/>\n`;
+      }
+      return `${xml}  </WorkoutRoute>\n`;
+    };
+    for (const [what, date] of [
+      ['one moment for every point', () => appleDate(run.start + 1)],
+      ['the year 2999', (i: number) => appleDate(utc(2999, 6, 1, 5) + i)],
+      ['the zero of computer clocks', (i: number) => appleDate(i)],
+    ] as const) {
+      const rec = await importArchive(
+        await archive({
+          'apple_health_export/export.xml': exportXml(
+            [workoutXml({ ...run, children: locations(date) })],
+            50,
+          ),
+          'apple_health_export/export_cda.xml': CDA,
+        }),
+      );
+      expect(rec.activities, what).toHaveLength(1);
+      expect(points(rec.activities[0]), what).toBe(20);
+      expect(rec.activities[0]?.segments[0], what).not.toHaveProperty('time');
+      expect(rec.activities[0]?.startTime, what).toBe(run.start * 1000);
+    }
+  });
+
+  it('imports an unclaimed route file with made-up times as a route without a date', async () => {
+    const rec = await importArchive(
+      await archive({
+        [`apple_health_export/workout-routes/${ROUTE}`]: routeGpx({ start: 0 }).replace(
+          /<metadata>[\s\S]*<\/metadata>/,
+          '',
+        ),
+      }),
+    );
+    expect(rec.activities).toHaveLength(1);
+    expect(points(rec.activities[0])).toBe(30);
+    expect(rec.activities[0]?.segments[0]).not.toHaveProperty('time');
+    expect(rec.activities[0]).not.toHaveProperty('startTime');
+    expect(rec.activities[0]?.sourceId).toBe('route-route_2024-05-01_8.06am');
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+
 describe('importAppleHealthExport: stopping, and input that is not what it should be', () => {
   it('stops reading the XML as soon as the import is cancelled, and stays quiet', async () => {
     const whole = rechunked(await archive(baselineFiles()), 4096);

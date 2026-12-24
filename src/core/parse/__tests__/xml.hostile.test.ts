@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { ALL_SPORTS } from '../../types';
 import type { ParsedActivity, Sport } from '../../types';
 import { nameFromFileName, parseGpx } from '../gpx';
@@ -866,8 +866,9 @@ function expectActivity(actual: ParsedActivity, expected: ExpectedActivity, cont
  * denotes. Covers 'Z', fractions, no zone at all (= UTC), and offsets including the half- and
  * quarter-hour ones (India, Nepal, Newfoundland), which shift the calendar date as well.
  */
-function randomTime(r: Rng): [text: string, epochS: number] {
-  const ms = Date.UTC(2000 + r.int(30), r.int(12), 1 + r.int(28), r.int(24), r.int(60), r.int(60));
+function randomTime(r: Rng, at?: number): [text: string, epochS: number] {
+  const ms =
+    at ?? Date.UTC(2000 + r.int(30), r.int(12), 1 + r.int(28), r.int(24), r.int(60), r.int(60));
   const written = (date: Date): string =>
     `${date.getUTCFullYear()}-${pad(date.getUTCMonth() + 1)}-${pad(date.getUTCDate())}` +
     `T${pad(date.getUTCHours())}:${pad(date.getUTCMinutes())}:${pad(date.getUTCSeconds())}`;
@@ -892,6 +893,108 @@ function randomTime(r: Rng): [text: string, epochS: number] {
     ];
   }
   return [` \n ${utc}Z \n`, ms / 1000];
+}
+
+/**
+ * The clock of the generated-document tests. It is fixed so that a seed always yields the same
+ * file and the same verdict about its times, whenever the test is run; some of the years that
+ * `randomTime` writes lie behind it and some ahead.
+ */
+const MODEL_NOW = Date.UTC(2027, 0, 1);
+
+/** Where the times of one generated file come from. */
+interface FileClock {
+  /** The time of the next point. */
+  next(): [text: string, epochS: number];
+  /** A time the file states as its start. */
+  stated(): [text: string, epochS: number];
+}
+
+/**
+ * Most generated files are recordings: their clock runs forward from point to point, standing
+ * still for a point now and then and, rarely, jumping back a little, and the start they state is
+ * usually close to their first point. The others take every time from anywhere in thirty years,
+ * which is what damaged files and the output of careless converters look like.
+ */
+function fileClock(r: Rng): FileClock {
+  if (r.chance(0.3)) return { next: () => randomTime(r), stated: () => randomTime(r) };
+  const start = Date.UTC(
+    2000 + r.int(26),
+    r.int(12),
+    1 + r.int(28),
+    r.int(24),
+    r.int(60),
+    r.int(60),
+  );
+  let ms = start;
+  return {
+    next() {
+      const kind = r.next();
+      ms += kind < 0.08 ? 0 : kind < 0.1 ? -5000 : (1 + r.int(30)) * 1000;
+      return randomTime(r, ms);
+    },
+    stated: () => (r.chance(0.7) ? randomTime(r, start - r.int(300) * 1000) : randomTime(r)),
+  };
+}
+
+/**
+ * What the parsers have to make of the times of an expected activity, worked out here on its own
+ * (see `settleTimes` in times.ts for the rules): which segments keep their times, and what the
+ * start is. `statedS` are the starts the file states, most trusted first; `writtenS` is the date
+ * of the file. All in epoch seconds, NaN or undefined where there is none.
+ */
+function settleExpected(
+  expected: ExpectedActivity,
+  statedS: readonly (number | undefined)[],
+  writtenS = NaN,
+): void {
+  const earliest = Date.UTC(1990, 0, 1) / 1000;
+  const latest = MODEL_NOW / 1000 + 2 * 86_400;
+  const real = (t: number | undefined): t is number =>
+    t !== undefined && t >= earliest && t <= latest;
+
+  let hadTimes = false;
+  let firstRealPointS: number | undefined;
+  let forward = 0;
+  let backward = 0;
+  for (const segment of expected.segments) {
+    const time = segment.time;
+    if (!time) continue;
+    hadTimes = true;
+    firstRealPointS ??= time.find(real);
+    // One time that cannot be real costs the segment all of its times.
+    if (!time.every(real)) {
+      delete segment.time;
+      continue;
+    }
+    for (let i = 1; i < time.length; i++) {
+      if ((time[i] as number) > (time[i - 1] as number)) forward++;
+      else if ((time[i] as number) < (time[i - 1] as number)) backward++;
+    }
+  }
+  // A recording moves forward in time, from one point to the next, more often than not.
+  const advancing = forward > 0 && forward > backward;
+  if (!advancing) for (const segment of expected.segments) delete segment.time;
+  const trackStartS = expected.segments.find((segment) => segment.time)?.time?.[0];
+
+  const stated = statedS.filter(real);
+  let startS: number | undefined;
+  if (advancing || !hadTimes) {
+    startS =
+      stated.find((t) => trackStartS === undefined || Math.abs(t - trackStartS) <= 86_400) ??
+      trackStartS;
+  }
+  if (startS === undefined) {
+    startS = [...stated, writtenS, firstRealPointS].find(real);
+    if (startS !== undefined) expected.startApprox = true;
+  }
+  if (startS !== undefined) expected.startTime = Math.round(startS * 1000);
+}
+
+/** How an expected activity ended up dated, for checking that the generator covers every way. */
+function startKind(expected: ExpectedActivity): 'exact' | 'approximate' | 'none' {
+  if (expected.startTime === undefined) return 'none';
+  return expected.startApprox ? 'approximate' : 'exact';
 }
 
 /** A coordinate in one of the spellings a number can have, with the value that text denotes. */
@@ -945,6 +1048,7 @@ function randomGpx(seed: number): { xml: string; expected: ExpectedActivity | nu
     (r.chance(0.15) ? r.pick(['<!-- <trkpt lat="9" lon="9"/> -->', '<?pi x?>', '<!---->']) : '') +
     newline;
 
+  const clock = fileClock(r);
   const point = (tag: 'trkpt' | 'rtept' | 'wpt'): { xml: string; point: ModelPoint } => {
     const [latText, lat] = randomCoordinate(r, 90);
     const [lonText, lng] = randomCoordinate(r, 180);
@@ -969,7 +1073,7 @@ function randomGpx(seed: number): { xml: string; expected: ExpectedActivity | nu
     if (r.chance(0.3)) children.push(el('ele', (r.next() * 3000).toFixed(1)));
     const timeKind = r.next();
     if (timeKind < 0.75) {
-      const [text, epochS] = randomTime(r);
+      const [text, epochS] = clock.next();
       time = epochS;
       if (r.chance(0.05)) children.push(el('time', `<![CDATA[${text}]]>`));
       else if (r.chance(0.05)) children.push(el('time', text.replace('-', '-<!-- c -->')));
@@ -1173,20 +1277,23 @@ function randomGpx(seed: number): { xml: string; expected: ExpectedActivity | nu
   if (name !== undefined) expected.name = name;
   const sport = useRoute ? routeSport : trackSport;
   if (sport !== undefined) expected.sport = sport;
+  // The first kept point that has a time states the start; the metadata time is the file's date.
   const firstTimed = (useRoute ? routeLists : trackLists)
     .flat()
     .find((p) => p.kept && !Number.isNaN(p.time));
-  const startS = firstTimed ? firstTimed.time : metadataTime;
-  if (!Number.isNaN(startS)) expected.startTime = Math.round(startS * 1000);
-  if (!firstTimed && !Number.isNaN(metadataTime)) expected.startApprox = true;
+  settleExpected(expected, [firstTimed?.time], metadataTime);
   return { xml, expected };
 }
 
 describe('parseGpx: generated documents', () => {
+  beforeAll(() => void vi.useFakeTimers({ toFake: ['Date'], now: MODEL_NOW }));
+  afterAll(() => void vi.useRealTimers());
+
   it('reads 2000 random valid files exactly as their model says', () => {
     let withTrack = 0;
     let timedSegments = 0;
     let untimedSegments = 0;
+    const starts = { exact: 0, approximate: 0, none: 0 };
     for (let seed = 1; seed <= 2000; seed++) {
       const { xml, expected } = randomGpx(seed);
       // A file name that is only an id, so that no name can come from there.
@@ -1203,11 +1310,17 @@ describe('parseGpx: generated documents', () => {
         if (seg.time) timedSegments++;
         else untimedSegments++;
       }
+      starts[startKind(expected)]++;
     }
     // The generator must not have drifted into producing only trivial files.
     expect(withTrack).toBeGreaterThan(1000);
     expect(timedSegments).toBeGreaterThan(500);
     expect(untimedSegments).toBeGreaterThan(500);
+    // Nor into files that all end the same way: recordings with their start, routes that only
+    // have the date of their file, and routes without any date were each seen often.
+    expect(starts.exact).toBeGreaterThan(500);
+    expect(starts.approximate).toBeGreaterThan(100);
+    expect(starts.none).toBeGreaterThan(10);
   });
 });
 
@@ -1228,12 +1341,13 @@ function randomTcx(seed: number): { xml: string; expected: ExpectedActivity[] } 
   const filler = (): string =>
     (r.chance(0.1) ? r.pick(['<!-- <Trackpoint/> -->', '<?pi?>', ' ']) : '') + newline;
 
+  const clock = fileClock(r);
   const trackpoint = (): { xml: string; point: ModelPoint } => {
     const children: string[] = [];
     let time = NaN;
     const timeKind = r.next();
     if (timeKind < 0.85) {
-      const [text, epochS] = randomTime(r);
+      const [text, epochS] = clock.next();
       time = epochS;
       children.push(el('Time', text));
     } else if (timeKind < 0.9) {
@@ -1339,7 +1453,7 @@ function randomTcx(seed: number): { xml: string; expected: ExpectedActivity[] } 
     let idS = NaN;
     let firstLapS = NaN;
     if (r.chance(0.85)) {
-      const [text, epochS] = randomTime(r);
+      const [text, epochS] = clock.stated();
       body += el('Id', text);
       idS = epochS;
     } else if (r.chance(0.3)) {
@@ -1349,7 +1463,7 @@ function randomTcx(seed: number): { xml: string; expected: ExpectedActivity[] } 
     let distanceM = 0;
     let durationS = 0;
     for (let l = r.pick([0, 1, 1, 2, 3]); l > 0; l--) {
-      const [startText, startS] = randomTime(r);
+      const [startText, startS] = clock.stated();
       if (Number.isNaN(firstLapS)) firstLapS = startS;
       let lap = '';
       if (r.chance(0.8)) {
@@ -1403,12 +1517,7 @@ function randomTcx(seed: number): { xml: string; expected: ExpectedActivity[] } 
     if (statesSport && sport !== undefined) expected.sport = sport;
     // <Id>, else the first lap, else the first trackpoint that has a time (positioned or not).
     const firstTimed = lists.flat().find((p) => !Number.isNaN(p.time));
-    const startS = !Number.isNaN(idS)
-      ? idS
-      : !Number.isNaN(firstLapS)
-        ? firstLapS
-        : firstTimed?.time;
-    if (startS !== undefined) expected.startTime = Math.round(startS * 1000);
+    settleExpected(expected, [idS, firstLapS, firstTimed?.time]);
     if (distanceM > 0) expected.distanceM = distanceM;
     if (durationS > 0) expected.durationS = durationS;
     activities.push(expected);
@@ -1447,10 +1556,10 @@ function randomTcx(seed: number): { xml: string; expected: ExpectedActivity[] } 
 
     const segments = expectedSegments(lists);
     if (segments.reduce((n, seg) => n + seg.lat.length, 0) < 2) continue;
+    // A course is a plan: whatever times its points carry are made up, and none is handed on.
+    for (const segment of segments) delete segment.time;
     const expected: ExpectedActivity = { segments };
     if (named) expected.name = 'Sunday loop';
-    const firstTimed = lists.flat().find((p) => !Number.isNaN(p.time));
-    if (firstTimed) expected.startTime = Math.round(firstTimed.time * 1000);
     if (withLap) {
       expected.distanceM = 5000.5;
       expected.durationS = 1800;
@@ -1481,9 +1590,14 @@ function randomTcx(seed: number): { xml: string; expected: ExpectedActivity[] } 
 }
 
 describe('parseTcx: generated documents', () => {
+  beforeAll(() => void vi.useFakeTimers({ toFake: ['Date'], now: MODEL_NOW }));
+  afterAll(() => void vi.useRealTimers());
+
   it('reads 2000 random valid files exactly as their model says', () => {
     let withResult = 0;
     let severalActivities = 0;
+    let timedSegments = 0;
+    const starts = { exact: 0, approximate: 0, none: 0 };
     for (let seed = 1; seed <= 2000; seed++) {
       const { xml, expected } = randomTcx(seed);
       const actual = parseTcx(xml, 'activities/1234567890.tcx');
@@ -1494,9 +1608,19 @@ describe('parseTcx: generated documents', () => {
       });
       if (expected.length > 0) withResult++;
       if (expected.length > 1) severalActivities++;
+      for (const activity of expected) {
+        starts[startKind(activity)]++;
+        for (const seg of activity.segments) if (seg.time) timedSegments++;
+      }
     }
     expect(withResult).toBeGreaterThan(1000);
     expect(severalActivities).toBeGreaterThan(200);
+    // Every way of ending up dated was seen often: recordings with their start, tracks whose
+    // times were not believed, and courses and tracks without any date.
+    expect(timedSegments).toBeGreaterThan(500);
+    expect(starts.exact).toBeGreaterThan(500);
+    expect(starts.approximate).toBeGreaterThan(100);
+    expect(starts.none).toBeGreaterThan(100);
   });
 });
 

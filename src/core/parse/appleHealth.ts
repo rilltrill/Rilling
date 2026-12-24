@@ -2,6 +2,7 @@ import type { ParsedActivity, RawSegment, Sport } from '../types';
 import { SegmentBuilder, parseGpx } from './gpx';
 import { decodeText, tooLargeReason } from './sniff';
 import { sportFromLabel } from './sport';
+import { isRecordingTimeMs, keepRecordedTimes } from './times';
 import type { ImportSink, ZipArchive, ZipEntry } from './types';
 import { detachString, parseXmlDateTime, parseXmlNumber, walkXml } from './xml';
 import { ZipError } from './zip';
@@ -948,8 +949,13 @@ function workoutActivity(workout: AppleWorkout, segments: RawSegment[]): ParsedA
   const activity: ParsedActivity = { segments, detail: 'full' };
   const sport = sportFromLabel(workout.type);
   if (sport !== undefined) activity.sport = sport;
+  // Only times that can be those of a recording are handed on. Route files have been through the
+  // GPX parser, which sees to that; points listed in the XML itself (old exports) have not.
+  keepRecordedTimes(segments);
   if (Number.isFinite(workout.startMs)) {
-    activity.startTime = workout.startMs;
+    // A start in the year 1025 or 9999 (a damaged export) still identifies the workout, but it
+    // is not when anything happened: the route's own times then say when, if it has any.
+    if (isRecordingTimeMs(workout.startMs)) activity.startTime = workout.startMs;
     const start = Math.round(workout.startMs / 1000).toString(36);
     activity.sourceId = Number.isFinite(workout.endMs)
       ? `workout-${start}-${Math.round(workout.endMs / 1000).toString(36)}`

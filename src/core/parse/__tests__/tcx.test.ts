@@ -345,6 +345,73 @@ describe('parseTcx: sport, name and start time', () => {
     ).toBe(Date.UTC(2022, 2, 4, 5, 6, 1));
   });
 
+  it('passes over a start that cannot be a recording: a damaged <Id> gives way to the lap', () => {
+    const lapWithStart = `<Lap StartTime="2022-03-04T05:06:00Z">${POINTS}</Lap>`;
+    const parsed = (inner: string) => only(parseTcx(doc('Sport="Running"', inner)));
+    // One flipped bit: the year 1025. And the zero of computer clocks, and the far future.
+    for (const id of ['1025-03-04T05:05:55Z', '1970-01-01T00:00:00Z', '9999-12-31T23:59:59Z']) {
+      const a = parsed(`<Id>${id}</Id>${lapWithStart}`);
+      expect(a.startTime, id).toBe(Date.UTC(2022, 2, 4, 5, 6, 0));
+      expect(a, id).not.toHaveProperty('startApprox');
+      // The recording itself is untouched.
+      expect(a.segments[0]!.time, id).toEqual([
+        utcS(2022, 2, 4, 5, 6, 7),
+        utcS(2022, 2, 4, 5, 6, 17),
+      ]);
+    }
+    // Lap and <Id> both damaged: the first trackpoint knows.
+    const both = parsed(
+      `<Id>1025-03-04T05:05:55Z</Id><Lap StartTime="1970-01-01T00:00:00Z">${POINTS}</Lap>`,
+    );
+    expect(both.startTime).toBe(Date.UTC(2022, 2, 4, 5, 6, 7));
+    // An <Id> that is a possible date but years away from the recording is one damaged digit
+    // (2002 for 2022) or a watch that did not know the date yet: the recording wins.
+    const years = parsed(`<Id>2002-03-04T05:05:55Z</Id><Lap>${POINTS}</Lap>`);
+    expect(years.startTime).toBe(Date.UTC(2022, 2, 4, 5, 6, 7));
+    expect(years).not.toHaveProperty('startApprox');
+  });
+
+  it('imports an activity whose times are all 1970 as a route without a date', () => {
+    const zero = POINTS.replace(/2022-03-04T05:06/g, '1970-01-01T00:00');
+    const a = only(
+      parseTcx(
+        doc(
+          'Sport="Running"',
+          `<Id>1970-01-01T00:00:00Z</Id><Lap StartTime="1970-01-01T00:00:00Z">${zero}</Lap>`,
+        ),
+      ),
+    );
+    expect(a.segments).toEqual([{ lat: [10.001, 10.002], lng: [20.001, 20.002] }]);
+    expect(a).not.toHaveProperty('startTime');
+    expect(a).not.toHaveProperty('startApprox');
+    expect(a.sport).toBe('run');
+    const now = Date.UTC(2026, 11, 5, 9, 0, 0);
+    const stored = ingestActivity(a, 'file', now);
+    expect(stored?.startTime).toBe(now);
+    expect(stored?.startApprox).toBe(true);
+  });
+
+  it('takes the stated start as an approximate date when every point carries the same time', () => {
+    // What a converter makes of a drawn route: the moment of conversion, everywhere.
+    const frozen = POINTS.replace(/2022-03-04T05:06:\d\dZ/g, '2022-03-04T05:06:07Z');
+    const a = only(
+      parseTcx(doc('Sport="Running"', `<Id>2022-03-04T05:06:07Z</Id><Lap>${frozen}</Lap>`)),
+    );
+    expect(a.segments).toEqual([{ lat: [10.001, 10.002], lng: [20.001, 20.002] }]);
+    expect(a.startTime).toBe(Date.UTC(2022, 2, 4, 5, 6, 7));
+    expect(a.startApprox).toBe(true);
+  });
+
+  it('believes <Id> when the points carry no times at all', () => {
+    const untimed = POINTS.replace(/<Time>[^<]*<\/Time>/g, '');
+    const a = only(
+      parseTcx(doc('Sport="Running"', `<Id>2022-03-04T05:05:55Z</Id><Lap>${untimed}</Lap>`)),
+    );
+    expect(a.segments[0]).not.toHaveProperty('time');
+    expect(a.startTime).toBe(Date.UTC(2022, 2, 4, 5, 5, 55));
+    expect(a).not.toHaveProperty('startApprox');
+  });
+
   it('leaves distance and duration undefined when the laps do not state them', () => {
     const a = only(parseTcx(doc('Sport="Running"', `<Lap>${POINTS}</Lap>`)));
     expect(a).not.toHaveProperty('distanceM');
@@ -586,7 +653,6 @@ describe('parseTcx: courses (planned routes)', () => {
     expect(a).toEqual({
       detail: 'full',
       name: 'Lake loop',
-      startTime: Date.UTC(2010, 0, 1),
       distanceM: 8000,
       durationS: 2400,
       segments: [
@@ -594,11 +660,29 @@ describe('parseTcx: courses (planned routes)', () => {
           // Only the track: not the lap's begin/end position, not the course point.
           lat: [47.0001, 47.0011, 47.0021],
           lng: [8.0001, 8.0011, 8.0021],
-          time: [utcS(2010, 0, 1), utcS(2010, 0, 1) + 30, utcS(2010, 0, 1) + 60],
         },
       ],
     });
     expect(a).not.toHaveProperty('sport');
+  });
+
+  it('hands on a course without a date and without point times: its schedule is made up', () => {
+    // The format wants a time on every trackpoint, so planners invent a schedule (this one starts
+    // on 1 January 2010, as the exports of two well-known route builders do). Nobody ran it then.
+    const a = only(parseTcx(COURSE, 'course_export.tcx'));
+    expect(a).not.toHaveProperty('startTime');
+    expect(a).not.toHaveProperty('startApprox');
+    expect(a.segments[0]).not.toHaveProperty('time');
+    // In the engine it becomes a route filed under the moment of import, recognised by content.
+    const now = Date.UTC(2026, 11, 5, 9, 0, 0);
+    const stored = ingestActivity(a, 'file', now);
+    expect(stored?.startTime).toBe(now);
+    expect(stored?.startApprox).toBe(true);
+    expect(stored?.sourceId.startsWith('route-')).toBe(true);
+    // A schedule that starts today is no more real than one that starts in 2010.
+    const today = only(parseTcx(COURSE.replace(/2010-01-01/g, '2024-06-01')));
+    expect(today).not.toHaveProperty('startTime');
+    expect(today.segments[0]).not.toHaveProperty('time');
   });
 
   it('does not borrow the name of a course point for a course without a name', () => {

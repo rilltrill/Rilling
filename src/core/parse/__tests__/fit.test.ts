@@ -554,6 +554,96 @@ describe('parseFit', () => {
     });
   });
 
+  describe('times that are not those of a recording', () => {
+    /** Three positioned records at the given FIT timestamps. */
+    function recordsAt(times: readonly number[]): FitWriter {
+      const w = new FitWriter().define(0, MSG_RECORD, RECORD_FIELDS);
+      times.forEach((t, i) => w.data(0, [t, ...recordValues(i).slice(1)]));
+      return w;
+    }
+
+    it('does not believe a time in the future: the points lose their times, the route stays', () => {
+      // 2090: a damaged high bit, or a device with its year set wrong.
+      const t = fitTime('2090-05-01T06:30:00Z');
+      const activity = only(parseFit(recordsAt([t, t + 1, t + 2]).file()));
+      expect(activity.segments[0]!.lat).toHaveLength(3);
+      expect(activity.segments[0]).not.toHaveProperty('time');
+      expect(activity).not.toHaveProperty('startTime');
+      expect(activity).not.toHaveProperty('startApprox');
+    });
+
+    it('accepts the same file once its date has come, going by the clock at import', () => {
+      const t = fitTime('2090-05-01T06:30:00Z');
+      const file = recordsAt([t, t + 1, t + 2]).file();
+      vi.useFakeTimers({ toFake: ['Date'], now: Date.parse('2090-05-02T00:00:00Z') });
+      try {
+        const activity = only(parseFit(file));
+        expect(activity.segments[0]!.time).toEqual([0, 1, 2].map((s) => t + s + FIT_EPOCH_S));
+        expect(activity.startTime).toBe(Date.parse('2090-05-01T06:30:00Z'));
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('strips times that never advance, and keeps the one moment as an approximate date', () => {
+      const t = fitTime(T0);
+      const activity = only(parseFit(recordsAt([t, t, t]).file()));
+      expect(activity.segments[0]).not.toHaveProperty('time');
+      expect(activity.startTime).toBe(Date.parse(T0));
+      expect(activity.startApprox).toBe(true);
+    });
+
+    it('strips the times of a recording with one damaged timestamp, and still dates it', () => {
+      const t = fitTime(T0);
+      // The third record claims the year 2110.
+      const w = recordsAt([t, t + 1, fitTime('2110-01-01T00:00:00Z'), t + 3]);
+      const activity = only(parseFit(w.file()));
+      expect(activity.segments[0]!.lat).toHaveLength(4);
+      expect(activity.segments[0]).not.toHaveProperty('time');
+      // Nothing believable shows time passing any more, so the start is only approximate.
+      expect(activity.startTime).toBe(Date.parse(T0));
+      expect(activity.startApprox).toBe(true);
+    });
+
+    it('passes over a first record whose time is far from the recording itself', () => {
+      const t = fitTime(T0);
+      // A heart-rate record written before the watch knew the date (it says 2006), then the
+      // recording proper, then the session with the real start five seconds before the track.
+      const w = new FitWriter()
+        .define(1, MSG_RECORD, [
+          [253, 'u32'],
+          [3, 'u8'],
+        ])
+        .data(1, [fitTime('2006-05-01T06:30:00Z'), 90])
+        .define(0, MSG_RECORD, RECORD_FIELDS);
+      for (let i = 0; i < 3; i++) w.data(0, recordValues(i));
+      w.define(2, MSG_SESSION, SESSION_FIELDS).data(2, [t + 3, t - 5, 1, 0, 3000, 1000]);
+      const activity = only(parseFit(w.file()));
+      expect(activity.startTime).toBe(Date.parse(T0) - 5000);
+      expect(activity).not.toHaveProperty('startApprox');
+      expect(activity.segments[0]!.time).toHaveLength(3);
+    });
+
+    it('does not take a session start in the future for a file without record times', () => {
+      const w = new FitWriter().define(0, MSG_RECORD, [
+        [0, 's32'],
+        [1, 's32'],
+      ]);
+      for (let i = 0; i < 3; i++) w.data(0, recordValues(i).slice(1));
+      w.define(1, MSG_SESSION, SESSION_FIELDS).data(1, [
+        fitTime('2090-05-01T06:31:00Z'),
+        fitTime('2090-05-01T06:30:00Z'),
+        1,
+        0,
+        60_000,
+        20_000,
+      ]);
+      const activity = only(parseFit(w.file()));
+      expect(activity).not.toHaveProperty('startTime');
+      expect(activity.sport).toBe('run');
+    });
+  });
+
   describe('chained files', () => {
     it('concatenates the points of all files into one activity, in file order', () => {
       const first = new FitWriter().define(0, MSG_RECORD, RECORD_FIELDS);
