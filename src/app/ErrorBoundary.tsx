@@ -1,5 +1,6 @@
 import { Component, useState, type ErrorInfo, type ReactNode } from 'react';
 import { reloadToNewest } from '../data/offline';
+import { isNative } from '../data/platform';
 
 interface Props {
   children: ReactNode;
@@ -36,6 +37,8 @@ export class ErrorBoundary extends Component<Props, { error: Error | null }> {
  */
 export function Crashed({ error }: { error: Error }) {
   const [looking, setLooking] = useState(false);
+  // The iPhone app carries its pages with it: there is no newer version to fetch.
+  const app = isNative();
   return (
     <main className="stranded">
       <div className="stranded-card glass">
@@ -53,12 +56,13 @@ export function Crashed({ error }: { error: Error }) {
               void reloadToNewest();
             }}
           >
-            {looking ? 'Looking for a newer version…' : 'Reload'}
+            {looking ? (app ? 'Reloading…' : 'Looking for a newer version…') : 'Reload'}
           </button>
         </div>
         <p className="fineprint">
-          Reload first looks for a newer version of Rilling, in case this has been fixed. If the
-          error keeps coming back, try again later while connected to the internet.
+          {app
+            ? 'If the error keeps coming back, close Rilling and open it again. A newer build of the app may have fixed it.'
+            : 'Reload first looks for a newer version of Rilling, in case this has been fixed. If the error keeps coming back, try again later while connected to the internet.'}
         </p>
         <p className="fineprint">{error.message}</p>
       </div>

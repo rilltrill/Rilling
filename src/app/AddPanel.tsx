@@ -7,7 +7,7 @@ import {
   removeDemo,
   summaryText,
 } from '../data/actions';
-import { isIOS } from '../data/platform';
+import { isIOS, isNative } from '../data/platform';
 import { useApp } from '../data/store';
 import { relativeTimeText } from './format';
 import { HealthSection } from './HealthSection';
@@ -175,8 +175,9 @@ export function AddPanel() {
         <section className="card">
           <h3>Apple Health and Fitness</h3>
           <p>
-            Apple gives websites no way to read Fitness data directly, so workouts recorded with an
-            Apple Watch come in through Apple&rsquo;s own export:
+            {isNative()
+              ? 'This device has no Apple Health of its own, so workouts recorded with an Apple Watch come in through the export Apple offers on the iPhone:'
+              : 'Apple gives websites no way to read Fitness data directly, so workouts recorded with an Apple Watch come in through Apple’s own export:'}
           </p>
           <ol className="steps">
             <li>

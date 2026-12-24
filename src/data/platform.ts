@@ -5,7 +5,11 @@ import { Capacitor } from '@capacitor/core';
  * see capacitor.config.ts) rather than the site in a browser or installed from one.
  */
 export function isNative(): boolean {
-  return Capacitor.isNativePlatform();
+  if (!Capacitor.isNativePlatform()) return false;
+  // The app serves its pages from an address of its own. Another app's built-in browser can
+  // look like a native shell to the check above while showing the website; that is no app.
+  // (localhost: the app's pages served from a development machine.)
+  return location.protocol === 'capacitor:' || location.hostname === 'localhost';
 }
 
 /** iPhones and iPads. (An iPad introduces itself as a Mac, but no Mac has a touch screen.) */
