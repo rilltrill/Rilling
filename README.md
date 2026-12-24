@@ -5,7 +5,8 @@ closes a loop, the ground inside it becomes yours. There are no rivals, no leade
 account. Nobody can take territory from you, and a new run can only add to it.
 
 It is a single web page with no server behind it. Your runs are read, stored and drawn on your own
-device.
+device. There is also an [iPhone app](#the-iphone-app) built from the same code, which reads your
+workouts straight from Apple Health.
 
 ## How territory works
 
@@ -63,7 +64,10 @@ Repeat whenever you want to catch up; only new runs are added.
 
 ### Apple Health and Fitness
 
-Apple gives websites no way to read Fitness data directly, so Apple Watch workouts come in through
+The [iPhone app](#the-iphone-app) reads Apple Health directly: connect once, and every workout
+with a route comes in, new ones each time you open the app.
+
+Apple gives websites no way to do that, so on the website Apple Watch workouts come in through
 Apple's own export:
 
 1. On your iPhone open **Health**, tap your picture (top right), then **Export All Health Data**.
@@ -116,7 +120,7 @@ file does not say what kind of activity it holds, the type is guessed from the p
 a guess on the run's card, where you can correct it. The same goes for a recording that says it
 was a run but never once moves slower than traffic: it is filed as a ride, which you can correct.
 
-## On an iPhone: install it first
+## The website on an iPhone: install it first
 
 Open the site in Safari, tap **Share**, then **Add to Home Screen** (leave "Open as Web App"
 switched on), and from then on open Rilling from its icon. On newer versions of iOS there is no
@@ -138,6 +142,76 @@ Strava**.
 On Android and on a computer, use the browser's own "Install" option if you like; it is optional
 there. Once visited, Rilling opens without a connection (the background map needs one; your
 territory is drawn either way).
+
+## The iPhone app
+
+`ios/` holds an iPhone app: the same pages as the website inside a small native shell
+([Capacitor](https://capacitorjs.com)). What the shell adds is the one thing a website cannot do:
+
+- **Apple Health, read directly.** Tap **Connect Apple Health**, allow _Workouts_ and _Workout
+  Routes_, and every run, walk, hike and ride with a route is read, whether an Apple Watch
+  recorded it or an app that saves to Health. After that Rilling asks Health for what is new each
+  time you open it, so a run is on the map moments after your watch has synced. Workouts are only
+  read, never changed, and nothing leaves the phone. A run you delete in Rilling is not read
+  again; **Read everything again** brings it back.
+- Strava's sign-in returns to the app by itself, backups are handed to the iOS share sheet
+  ("Save to Files"), and there is nothing to install or update from Safari.
+
+iOS never tells an app whether it was allowed to read Health; a refusal looks like a Health app
+without workouts. If nothing arrives, open the **Health** app, tap your picture, then **Apps →
+Rilling**, and switch on Workouts and Workout Routes.
+
+The app needs iOS 16 or later. Apple only lets an app onto an iPhone when it is signed with an
+Apple developer account, so getting it onto yours takes one of two routes.
+
+### With a Mac
+
+Needs Xcode 16 or newer and Node.js 24 or newer.
+
+```sh
+npm ci
+npm run ios          # builds the pages, copies them into ios/, opens Xcode
+```
+
+In Xcode select the **App** target, open **Signing & Capabilities** and choose your team (a free
+Apple ID works). If Xcode says the bundle identifier is taken, change it to one of your own.
+Connect the iPhone, pick it at the top of the window and press Run. With a free Apple ID the app
+stops opening after seven days and has to be run from Xcode again; with a paid membership it
+lasts a year, or use TestFlight as below.
+
+### Without a Mac: built in the cloud
+
+The **iPhone app** workflow (`.github/workflows/iphone.yml`) builds the app on GitHub's Macs. On
+every push it compiles the app, starts it in the iOS Simulator and checks that it comes up. With
+a paid Apple Developer Program membership it can also sign the app and send it to TestFlight,
+from where it installs on your iPhone like any app:
+
+1. In [App Store Connect](https://appstoreconnect.apple.com) open **Users and Access →
+   Integrations → App Store Connect API** and create a team key with the **Admin** role (the
+   build creates its own signing certificate with it). Note the Key ID and the Issuer ID and
+   download the `.p8` file.
+2. Under [Identifiers](https://developer.apple.com/account/resources/identifiers/list) register
+   an App ID with the bundle identifier `io.github.rilltrill.rilling` and tick **HealthKit**.
+   Then in App Store Connect create the app (**Apps → + → New App**) with that identifier. If
+   you want an identifier of your own, change `appId` in `capacitor.config.ts` and
+   `PRODUCT_BUNDLE_IDENTIFIER` in `ios/App/App.xcodeproj/project.pbxproj` to match.
+3. In the repository's **Settings → Secrets and variables → Actions** add four secrets:
+   `APPLE_TEAM_ID` (ten characters, shown under Membership details),
+   `APP_STORE_CONNECT_API_KEY_ID`, `APP_STORE_CONNECT_API_ISSUER_ID` and
+   `APP_STORE_CONNECT_API_KEY_BASE64` (the `.p8` file, base64-encoded).
+4. Run the workflow (**Actions → iPhone app → Run workflow**), or push to `main`. About a quarter
+   of an hour after it finishes the build appears in App Store Connect under **TestFlight**. Add
+   yourself as an internal tester and install it with the TestFlight app. A TestFlight build
+   works for 90 days; run the workflow again for a fresh one.
+
+Without the secrets the workflow only does the Simulator check.
+
+The app keeps its runs in its own storage, separate from Safari and from the website installed
+to the Home Screen. To move over, save a backup there (**Settings → Save a backup**) and add
+that file in the app.
+
+There is no Android app. On Android, install the website from the browser's menu; it works
+offline and reads the same files.
 
 ## Your data
 
@@ -199,6 +273,11 @@ npm run e2e          # browser tests against the built site (build first)
 
 The browser tests need Chromium once: `npx playwright install chromium`.
 
+For the iPhone app (Node.js 24 or newer): `npm run ios:sync` builds the pages and copies them into
+`ios/`; `npm run ios` also opens Xcode. `e2e/iphone-app.spec.ts` runs the pages inside a stand-in
+for the native shell, so most of the app's behaviour is tested without a Mac; the Swift side is
+compiled and started in a simulator by the **iPhone app** workflow.
+
 ### Where things are
 
 | Path                  | What it holds                                                                                                                                                                                                                  |
@@ -207,6 +286,9 @@ The browser tests need Chromium once: `npx playwright install chromium`.
 | `src/worker/`         | Runs the engine in a background thread so the map never stutters.                                                                                                                                                              |
 | `src/data/`           | App state, storage (IndexedDB), settings, backup, offline support.                                                                                                                                                             |
 | `src/sources/strava/` | The optional Strava connection.                                                                                                                                                                                                |
+| `src/sources/health/` | Apple Health in the iPhone app: the reader, and the web side of the native plugin.                                                                                                                                             |
+| `native/health/`      | The native plugin (Swift, HealthKit) that hands workouts and routes to the page.                                                                                                                                               |
+| `ios/`                | The Xcode project of the iPhone app.                                                                                                                                                                                           |
 | `src/map/`            | The map (MapLibre GL) and what is drawn on it.                                                                                                                                                                                 |
 | `src/app/`            | The interface.                                                                                                                                                                                                                 |
 | `src/sw/`             | The service worker that makes the app work offline.                                                                                                                                                                            |

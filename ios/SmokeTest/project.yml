@@ -1,0 +1,27 @@
+# The build check's UI test (see .github/workflows/iphone.yml). The Xcode project for it is made
+# from this file with XcodeGen on the build machine and is not kept in the repository:
+#
+#   brew install xcodegen && xcodegen --spec ios/SmokeTest/project.yml
+#
+# The test drives the app that is already installed in the Simulator; it has no app of its own.
+name: SmokeTest
+options:
+  deploymentTarget:
+    iOS: '16.0'
+targets:
+  SmokeTest:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [Sources]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.rilltrill.rilling.smoketest
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_VERSION: '5.0'
+schemes:
+  SmokeTest:
+    build:
+      targets:
+        SmokeTest: [test]
+    test:
+      targets: [SmokeTest]

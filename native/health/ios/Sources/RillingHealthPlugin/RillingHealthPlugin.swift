@@ -44,13 +44,35 @@ public class RillingHealthPlugin: CAPPlugin, CAPBridgedPlugin {
             call.reject("Apple Health is not available on this device.", "unavailable")
             return
         }
-        store.requestAuthorization(toShare: [], read: readTypes) { _, error in
+        let store = self.store
+        store.requestAuthorization(toShare: Self.writeTypes, read: readTypes) { _, error in
             if let error {
                 call.reject(error.localizedDescription, Self.code(for: error), error)
-            } else {
-                call.resolve()
+                return
             }
+            #if DEBUG && targetEnvironment(simulator)
+            if SampleWorkouts.wanted {
+                SampleWorkouts.saveOnce(to: store) { error in
+                    if let error {
+                        call.reject("The sample workouts could not be saved: \(error.localizedDescription)", "failed", error)
+                    } else {
+                        call.resolve()
+                    }
+                }
+                return
+            }
+            #endif
+            call.resolve()
         }
+    }
+
+    /// Nothing: Rilling never writes to Health. The one exception is the build check in the
+    /// Simulator (see `SampleWorkouts`), which is not compiled into a build for a real iPhone.
+    private static var writeTypes: Set<HKSampleType> {
+        #if DEBUG && targetEnvironment(simulator)
+        if SampleWorkouts.wanted { return SampleWorkouts.types }
+        #endif
+        return []
     }
 
     /// The workouts saved to Health since `anchor` (a bookmark from an earlier call; none for
@@ -275,3 +297,152 @@ private final class RoutePoints {
         ["lat": lat, "lng": lng, "time": time]
     }
 }
+
+#if DEBUG && targetEnvironment(simulator)
+/// Sample workouts for the build check (.github/workflows/iphone.yml).
+///
+/// The Simulator's Health app is empty and nothing can put a recorded run into it from outside.
+/// So when the app is started there with RILLING_SAMPLE_WORKOUTS=1, the permission sheet also
+/// asks to write, and three small workouts are saved before the first read: two outdoor runs
+/// round a block each, and a treadmill run. The check then reads them back through the same
+/// code a real iPhone uses. (Asking to write needs NSHealthUpdateUsageDescription in Info.plist;
+/// the workflow adds it for its own build.)
+enum SampleWorkouts {
+    static var wanted: Bool {
+        ProcessInfo.processInfo.environment["RILLING_SAMPLE_WORKOUTS"] == "1"
+    }
+
+    static let types: Set<HKSampleType> = [HKObjectType.workoutType(), HKSeriesType.workoutRoute()]
+
+    private static let savedKey = "rilling.sampleWorkoutsSaved"
+
+    static func saveOnce(to store: HKHealthStore, completion: @escaping (Error?) -> Void) {
+        if UserDefaults.standard.bool(forKey: savedKey) {
+            completion(nil)
+            return
+        }
+        let day: TimeInterval = 86_400
+        let now = Date()
+        let first = block(latitude: 51.5, longitude: -0.12, start: now.addingTimeInterval(-3 * day))
+        let second = block(latitude: 51.5, longitude: -0.09, start: now.addingTimeInterval(-2 * day))
+        save(route: first, start: first[0].timestamp, to: store) { error in
+            if let error {
+                completion(error)
+                return
+            }
+            save(route: second, start: second[0].timestamp, to: store) { error in
+                if let error {
+                    completion(error)
+                    return
+                }
+                save(route: [], start: now.addingTimeInterval(-day), to: store) { error in
+                    if error == nil {
+                        UserDefaults.standard.set(true, forKey: savedKey)
+                    }
+                    completion(error)
+                }
+            }
+        }
+    }
+
+    /// A lap round a square of 500 metres a side, a point every ten metres at five minutes a
+    /// kilometre.
+    private static func block(latitude: Double, longitude: Double, start: Date) -> [CLLocation] {
+        let side = 500.0
+        let perSide = 50
+        let dLat = side / 111_320
+        let dLng = side / (111_320 * cos(latitude * .pi / 180))
+        let corners: [(Double, Double)] = [
+            (latitude, longitude),
+            (latitude + dLat, longitude),
+            (latitude + dLat, longitude + dLng),
+            (latitude, longitude + dLng),
+            (latitude, longitude)
+        ]
+        var points: [CLLocation] = []
+        for leg in 0..<4 {
+            let (fromLat, fromLng) = corners[leg]
+            let (toLat, toLng) = corners[leg + 1]
+            for step in 0..<perSide {
+                let part = Double(step) / Double(perSide)
+                points.append(location(
+                    latitude: fromLat + (toLat - fromLat) * part,
+                    longitude: fromLng + (toLng - fromLng) * part,
+                    at: start.addingTimeInterval(Double(points.count) * 3)
+                ))
+            }
+        }
+        points.append(location(latitude: latitude, longitude: longitude, at: start.addingTimeInterval(Double(points.count) * 3)))
+        return points
+    }
+
+    private static func location(latitude: Double, longitude: Double, at time: Date) -> CLLocation {
+        CLLocation(
+            coordinate: CLLocationCoordinate2D(latitude: latitude, longitude: longitude),
+            altitude: 20,
+            horizontalAccuracy: 5,
+            verticalAccuracy: 5,
+            course: -1,
+            speed: 3.3,
+            timestamp: time
+        )
+    }
+
+    /// Saves a running workout: outdoors with `route`, or on a treadmill when the route is empty.
+    private static func save(
+        route: [CLLocation],
+        start: Date,
+        to store: HKHealthStore,
+        completion: @escaping (Error?) -> Void
+    ) {
+        let indoor = route.isEmpty
+        let end = route.last?.timestamp ?? start.addingTimeInterval(1800)
+        let configuration = HKWorkoutConfiguration()
+        configuration.activityType = .running
+        configuration.locationType = indoor ? .indoor : .outdoor
+        let builder = HKWorkoutBuilder(healthStore: store, configuration: configuration, device: nil)
+        builder.beginCollection(withStart: start) { began, error in
+            guard began else {
+                completion(error ?? failure("the workout could not be started"))
+                return
+            }
+            builder.addMetadata([HKMetadataKeyIndoorWorkout: indoor]) { added, error in
+                guard added else {
+                    completion(error ?? failure("the workout could not be described"))
+                    return
+                }
+                builder.endCollection(withEnd: end) { ended, error in
+                    guard ended else {
+                        completion(error ?? failure("the workout could not be ended"))
+                        return
+                    }
+                    builder.finishWorkout { workout, error in
+                        guard let workout else {
+                            completion(error ?? failure("the workout could not be saved"))
+                            return
+                        }
+                        if indoor {
+                            completion(nil)
+                            return
+                        }
+                        let routeBuilder = HKWorkoutRouteBuilder(healthStore: store, device: nil)
+                        routeBuilder.insertRouteData(route) { inserted, error in
+                            guard inserted else {
+                                completion(error ?? failure("the route could not be added"))
+                                return
+                            }
+                            routeBuilder.finishRoute(with: workout, metadata: nil) { saved, error in
+                                completion(saved == nil ? (error ?? failure("the route could not be saved")) : nil)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static func failure(_ what: String) -> Error {
+        NSError(domain: "RillingSampleWorkouts", code: 1, userInfo: [NSLocalizedDescriptionKey: what])
+    }
+}
+#endif

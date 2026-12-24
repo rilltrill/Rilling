@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { bboxOfPoints, unionBBox } from '../core/geo/measure';
 import type { BBox, LngLat } from '../core/types';
 import { closePanel, isCounted, selectRun } from '../data/actions';
-import { isWideLayout } from '../data/platform';
+import { isNative, isWideLayout } from '../data/platform';
 import { getState, toast, useApp } from '../data/store';
 import { onMapCommand } from './commands';
 import { MapController } from './controller';
@@ -150,7 +150,9 @@ export default function MapView() {
     controller.onLocateError = (reason) =>
       toast(
         reason === 'denied'
-          ? 'Location access is switched off for this site. Allow it in your browser settings to see where you are.'
+          ? isNative()
+            ? 'Location access is switched off for Rilling. Allow it in Settings → Privacy & Security → Location Services to see where you are.'
+            : 'Location access is switched off for this site. Allow it in your browser settings to see where you are.'
           : 'Could not find your position.',
         'error',
       );
@@ -315,11 +317,18 @@ export default function MapView() {
       <div ref={container} className="map" aria-label="Map of your territory" role="application" />
       {failed && (
         <div className="map-failed">
-          <p>
-            <strong>The map cannot be drawn in this browser</strong> (it needs WebGL&nbsp;2). Your
-            runs and statistics still work; try a current version of Safari, Chrome or Firefox to
-            see the map.
-          </p>
+          {isNative() ? (
+            <p>
+              <strong>The map cannot be drawn on this device</strong> (it needs WebGL&nbsp;2). Your
+              runs and statistics still work.
+            </p>
+          ) : (
+            <p>
+              <strong>The map cannot be drawn in this browser</strong> (it needs WebGL&nbsp;2). Your
+              runs and statistics still work; try a current version of Safari, Chrome or Firefox to
+              see the map.
+            </p>
+          )}
         </div>
       )}
     </>
