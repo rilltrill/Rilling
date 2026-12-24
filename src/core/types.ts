@@ -86,6 +86,12 @@ export interface Activity {
   pointCount: number;
   bbox: BBox;
   importedAt: number;
+  /**
+   * Which version of the track cleaner made `track` (see CLEANER_VERSION). Absent on runs stored
+   * before this was recorded. When the same run arrives again, cleaned by a newer version, the
+   * newer copy replaces this one.
+   */
+  cleaner?: number;
   externalUrl?: string;
   /**
    * Set (epoch ms) only for records fetched through the Strava API. Strava's API terms allow such
@@ -102,7 +108,14 @@ export interface Activity {
 /** The few fields needed to recognise duplicates without shipping whole tracks around. */
 export type ActivityLite = Pick<
   Activity,
-  'id' | 'startTime' | 'startApprox' | 'distanceM' | 'bbox' | 'trackDetail' | 'importedAt'
+  | 'id'
+  | 'startTime'
+  | 'startApprox'
+  | 'distanceM'
+  | 'bbox'
+  | 'trackDetail'
+  | 'importedAt'
+  | 'cleaner'
 >;
 
 /** Tunable rules for what counts as a loop. See `src/core/geo/loops.ts` for the algorithm. */
@@ -145,9 +158,17 @@ export interface ActivityLoops {
   /**
    * Why finish and start were left apart, when they were and do not touch as it is. `far`: beyond
    * the finish setting. `long`: the joining line would be more than a quarter of the route.
-   * `passed`: the route had already come back past its start, so the line had little left to close.
+   * `passed`: the route itself already leads from one to the other by a short way (it came back
+   * past its start, say), so the line would only have cut a corner.
    */
   unjoined?: 'far' | 'long' | 'passed';
+  /** With `passed`: how far it is from finish to start along the route itself, metres. */
+  wayRoundM?: number;
+  /**
+   * Shorter lines drawn instead of the finish-to-start line: from the finish (or the start) to
+   * the nearest ground the route covers at another time. See `Join` in `geo/loops.ts`.
+   */
+  joins?: { end: 'finish' | 'start'; line: [LngLat, LngLat]; lengthM: number }[];
   /** The largest area the route does go round that the smallest-loop setting threw out, m². */
   tooSmallM2?: number;
 }

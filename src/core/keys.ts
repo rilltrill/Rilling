@@ -8,7 +8,15 @@ import { decodePolyline } from './geo/polyline';
  */
 
 /** Bump when the loop algorithm changes in a way that should invalidate cached results. */
-export const ENGINE_VERSION = 3;
+export const ENGINE_VERSION = 4;
+
+/**
+ * Bump when the cleaning of raw tracks (`geo/clean.ts`) changes what a file is stored as. A
+ * stored run keeps the route the cleaner of its day made of it, because the file it came from is
+ * not kept; when the same run arrives again, a copy made by a newer cleaner replaces it. Runs
+ * stored before the version was recorded count as version 1.
+ */
+export const CLEANER_VERSION = 2;
 
 export const TRACK_PRECISION = 6;
 
@@ -57,14 +65,31 @@ export function loopCacheKey(
  * Two activities are "the same run" when they started within two minutes of each other, are of
  * similar length and overlap on the map. Happens when one workout arrives via two sources (for
  * example an Apple Watch run that Strava also imported).
+ *
+ * Two copies that started in the very same second are the same recording whatever their lengths:
+ * a newer cleaner may have cut a drive out of one of them.
+ *
+ * Routes nobody recorded a start for have no time to go by. Those are recognised by their content
+ * (see the id) and, failing that, by covering the same ground: the same four edges and the same
+ * length, which is what the same route exported by another tool looks like.
  */
 export function isSameRun(a: ActivityLite, b: ActivityLite): boolean {
-  // Without a recorded start there is nothing to compare: files imported together would all
-  // "start" at the same moment. Those are recognised by their content instead (see the id).
-  if (a.startApprox || b.startApprox) return false;
-  if (Math.abs(a.startTime - b.startTime) > 120_000) return false;
+  if (a.startApprox || b.startApprox) {
+    if (!(a.startApprox && b.startApprox)) return false;
+    const longer = Math.max(a.distanceM, b.distanceM);
+    if (!(longer > 0) || Math.abs(a.distanceM - b.distanceM) / longer > SAME_ROUTE_LENGTH) {
+      return false;
+    }
+    // About ten metres north-south; east-west the same figure is tighter, which errs on the
+    // side of keeping both.
+    return a.bbox.every((edge, i) => Math.abs(edge - b.bbox[i]!) <= SAME_ROUTE_EDGE_DEG);
+  }
+  const apart = Math.abs(a.startTime - b.startTime);
+  if (apart > 120_000) return false;
   const longer = Math.max(a.distanceM, b.distanceM);
-  if (longer > 0 && Math.abs(a.distanceM - b.distanceM) / longer > 0.2) return false;
+  if (apart >= 1000 && longer > 0 && Math.abs(a.distanceM - b.distanceM) / longer > 0.2) {
+    return false;
+  }
   return (
     a.bbox[0] <= b.bbox[2] &&
     b.bbox[0] <= a.bbox[2] &&
@@ -72,6 +97,9 @@ export function isSameRun(a: ActivityLite, b: ActivityLite): boolean {
     b.bbox[1] <= a.bbox[3]
   );
 }
+
+const SAME_ROUTE_LENGTH = 0.02;
+const SAME_ROUTE_EDGE_DEG = 0.0001;
 
 export function toLite(a: Activity): ActivityLite {
   return {
@@ -82,6 +110,7 @@ export function toLite(a: Activity): ActivityLite {
     bbox: a.bbox,
     trackDetail: a.trackDetail,
     importedAt: a.importedAt,
+    ...(a.cleaner !== undefined ? { cleaner: a.cleaner } : {}),
   };
 }
 
@@ -94,16 +123,19 @@ export type MergeDecision =
 
 /**
  * Decide what to do with a freshly ingested activity given what is already stored.
- * A recorded track ("full") beats a simplified preview ("summary"); otherwise first come, first
- * kept. Works across sources: an Apple Health import and a Strava sync of the same run do not
- * produce two entries.
+ * A recorded track ("full") beats a simplified preview ("summary"), and of two copies of the same
+ * kind the one made by the newer cleaner wins; otherwise first come, first kept. Works across
+ * sources: an Apple Health import and a Strava sync of the same run do not produce two entries.
  */
 export function mergeDecision(
   incoming: ActivityLite,
   existing: readonly ActivityLite[],
 ): MergeDecision {
+  const cleanerOf = (o: ActivityLite) => o.cleaner ?? 1;
   const better = (o: ActivityLite) =>
-    incoming.trackDetail === 'full' && o.trackDetail === 'summary';
+    incoming.trackDetail === o.trackDetail
+      ? cleanerOf(incoming) > cleanerOf(o)
+      : incoming.trackDetail === 'full';
   const same = existing.find((e) => e.id === incoming.id);
   if (same)
     return better(same)

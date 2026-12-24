@@ -54,6 +54,9 @@ import { bboxOfMultiPolygon, EARTH_RADIUS_M } from './measure';
 
 const DEG = 1e7;
 const RAD = Math.PI / 180;
+/** Once round the globe, and half of that, in integer units. */
+const TURN = 360 * DEG;
+const HALF_TURN = 180 * DEG;
 /** Edge of a tile in integer units: 0.01 degrees. */
 const TILE = 100_000;
 /** Quadtree height: the largest block is 2^TOP tiles (10.24 degrees) on a side. */
@@ -271,16 +274,41 @@ export class TerritoryBuilder {
       regionCount: polygons.length,
       contributions: this.contributions.slice(),
       loopCount: this.loopCount,
-      bbox: bboxOfMultiPolygon(polygons),
+      bbox: compactBBox(bboxOfMultiPolygon(polygons), polygons),
     };
   }
 
   // ------------------------------------------------------------------------------------ merging
 
-  /** Merge clean polygons (in a frame whose origin is the absolute point cx, cy) into the grid. */
+  /**
+   * Merge clean polygons (in a frame whose origin is the absolute point cx, cy) into the grid.
+   *
+   * One spelling per place: a loop that lies across the 180° meridian arrives with longitudes
+   * that run on past 180, while a loop wholly beyond the line arrives with longitudes from -180
+   * up. Stored as they come, the ground they share would be held twice, a world apart. So a shape
+   * is cut at the line, and what lies beyond it is stored where that ground is always written.
+   * (The two halves of a block across the line then count as two regions; its area is right.)
+   */
   private merge(piece: Paths64, cx: number, cy: number): void {
     if (!piece.length) return;
     const b = getBoundsPaths(piece);
+    if (b.left + cx >= -HALF_TURN && b.right + cx <= HALF_TURN) {
+      this.mergeWithin(piece, b, cx, cy);
+      return;
+    }
+    const first = Math.floor((b.left + cx + HALF_TURN) / TURN);
+    const last = Math.ceil((b.right + cx + HALF_TURN) / TURN) - 1;
+    for (let turn = first; turn <= last; turn++) {
+      const west = turn * TURN - HALF_TURN - cx;
+      const part = rectClip(
+        { left: west, top: b.top, right: west + TURN, bottom: b.bottom },
+        piece,
+      );
+      if (part.length) this.mergeWithin(part, getBoundsPaths(part), cx - turn * TURN, cy);
+    }
+  }
+
+  private mergeWithin(piece: Paths64, b: Rect64, cx: number, cy: number): void {
     const top = TILE << TOP;
     const x1 = Math.floor((b.right + cx - 1) / top);
     const y1 = Math.floor((b.bottom + cy - 1) / top);
@@ -617,6 +645,25 @@ function toLocal(mp: MultiPolygon): { paths: Paths64; cx: number; cy: number } |
   if (!raw.length) return null;
   const paths = unite(raw, []);
   return paths.length ? { paths, cx, cy } : null;
+}
+
+/**
+ * Ground on both sides of the 180° meridian has a box that runs all the way round the world the
+ * long way. Give the box that runs across the line instead (its east edge is then past 180), so
+ * that "show my territory" shows an island and not the Pacific.
+ */
+function compactBBox(bbox: BBox | null, polygons: MultiPolygon): BBox | null {
+  if (!bbox || bbox[2] - bbox[0] <= 180) return bbox;
+  let west = Infinity;
+  let east = -Infinity;
+  for (const polygon of polygons) {
+    for (const [lng] of polygon[0] ?? []) {
+      const turned = lng < 0 ? lng + 360 : lng;
+      if (turned < west) west = turned;
+      if (turned > east) east = turned;
+    }
+  }
+  return east - west < bbox[2] - bbox[0] ? [west, bbox[1], east, bbox[3]] : bbox;
 }
 
 function toRing(path: Path64, ox: number, oy: number, wantPositive: boolean): Ring {

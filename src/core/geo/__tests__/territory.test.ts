@@ -252,3 +252,83 @@ describe('TerritoryBuilder', () => {
     expect(t1.areaM2 / t2.areaM2).toBeCloseTo(1, 6);
   });
 });
+
+describe('territory at the 180° meridian', () => {
+  // Taveuni, where streets do cross the line. A loop that lies across it is written with
+  // longitudes that run on past 180; a loop wholly east of it is written from -180 up.
+  const LINE: LngLat = [180, -16.8];
+  const wrap = (p: LngLat): LngLat => [p[0] > 180 ? p[0] - 360 : p[0], p[1]];
+  const at = (w: number, h: number, x0: number, y0: number): MultiPolygon =>
+    findLoops([place(densify(rect(w, h, x0, y0)), LINE).map(wrap)], P).polygons;
+
+  it('holds ground beyond the line once, however the loops over it are written', () => {
+    const across = at(500, 300, -300, 0); // from 300 m west of the line to 200 m east of it
+    const east = at(300, 300, 50, 100); // wholly east of it, overlapping the first
+    expect(Math.max(...across[0]![0]!.map((p) => p[0]))).toBeGreaterThan(180);
+    expect(Math.max(...east[0]![0]!.map((p) => p[0]))).toBeLessThan(-179);
+
+    const t = buildTerritory([input('a', 1, across), input('b', 2, east)]);
+    // 500 x 300, plus the part of the second block that sticks out: 150 x 300 + 150 x 100.
+    expect(t.areaM2 / 210000).toBeCloseTo(1, 1);
+    expect(t.contributions[1]!.gainedM2 / 60000).toBeCloseTo(1, 1);
+    // The other way round, the first run holds the overlap and the second gains the rest.
+    const reversed = buildTerritory([input('b', 1, east), input('a', 2, across)]);
+    expect(reversed.areaM2 / t.areaM2).toBeCloseTo(1, 4);
+    expect(reversed.contributions[1]!.gainedM2 / 120000).toBeCloseTo(1, 1);
+  });
+
+  it('counts a block on the line once when the recordings wander either side of it', () => {
+    // The same block, whose western street lies within a metre or two of the line, run on eight
+    // days. On some of them the recording strays just west of the line.
+    const days = [1.5, -1, 2, 0.5, -2, 1, -0.5, 3].map((x0, i) =>
+      input(`day${i}`, i, at(300, 260, x0, 0)),
+    );
+    const spellings = new Set(days.map((d) => Math.sign(d.polygons[0]![0]![0]![0])));
+    expect(spellings.size).toBe(2);
+    const t = buildTerritory(days);
+    expect(t.areaM2).toBeGreaterThan(78000);
+    expect(t.areaM2).toBeLessThan(80500);
+    for (const c of t.contributions.slice(1)) expect(c.gainedM2).toBeLessThan(900);
+  });
+
+  it('stores every point within ±180, and frames the ground rather than the globe', () => {
+    const t = buildTerritory([input('a', 1, at(500, 300, -300, 0))]);
+    expect(t.areaM2 / 150000).toBeCloseTo(1, 1);
+    for (const polygon of t.polygons) {
+      for (const ring of polygon) {
+        for (const [lng] of ring) expect(Math.abs(lng)).toBeLessThanOrEqual(180);
+      }
+    }
+    expect(multiPolygonAreaM2(t.polygons) / t.areaM2).toBeCloseTo(1, 3);
+    // The box runs across the line: 500 m wide, not 360 degrees.
+    const [west, , east] = t.bbox!;
+    expect(west).toBeGreaterThan(179.99);
+    expect(east).toBeLessThan(180.01);
+    expect(east - west).toBeGreaterThan(0.004);
+    // Ground on one side only keeps its ordinary box.
+    const oneSide = buildTerritory([input('b', 1, at(300, 300, 50, 100))]);
+    expect(oneSide.bbox![0]).toBeGreaterThan(-180);
+    expect(oneSide.bbox![2]).toBeLessThan(-179.99);
+  });
+
+  it('is the same after it has been stored and resumed', () => {
+    const across = at(500, 300, -300, 0);
+    const east = at(300, 300, 50, 100);
+    const first = buildTerritory([input('a', 1, across)]);
+    const resumed = TerritoryBuilder.resume(first, { activityId: 'a', startTime: 1 });
+    resumed.add(input('b', 2, east));
+    const whole = buildTerritory([input('a', 1, across), input('b', 2, east)]);
+    expect(resumed.snapshot().areaM2 / whole.areaM2).toBeCloseTo(1, 5);
+    expect(resumed.snapshot().contributions[1]!.gainedM2 / 60000).toBeCloseTo(1, 1);
+  });
+
+  it('leaves ground far from the line exactly as it was', () => {
+    for (const origin of [NYC, SYDNEY, [179.5, 10], [-179.5, -40]] as LngLat[]) {
+      const t = buildTerritory([input('a', 1, block(300, 200, 0, 0, origin))]);
+      expect(t.regionCount).toBe(1);
+      expect(t.areaM2 / 60000).toBeCloseTo(1, 1);
+      expect(t.bbox![2] - t.bbox![0]).toBeLessThan(0.01);
+      expect(Math.abs(t.bbox![0] - origin[0])).toBeLessThan(0.01);
+    }
+  });
+});

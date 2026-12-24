@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  CLEANER_VERSION,
   computeLoops,
   decodeTrack,
   hashString,
@@ -89,6 +90,114 @@ describe('ingestActivity', () => {
     expect(ride.sport).toBe('ride');
   });
 
+  it('cleans a file that does not state its sport as what it turns out to be', () => {
+    // Run 2 km east, pause, 3 km north by car in under four minutes, run home. With a ride's
+    // limits the car is nothing unusual; the file is filed as a run, and for a run it is a lift.
+    const leg = (from: XY, to: XY, t0: number): RawSegment => {
+      const seg = raw(densify([from, to], 3), NYC, t0);
+      return seg;
+    };
+    const out = leg([0, 0], [2000, 0], 1_700_000_000);
+    const home = leg([2000, 3000], [0, 0], 1_700_000_000 + 667 + 230);
+    const untyped = ingestActivity({ segments: [out, home] }, 'file', NOW)!;
+    expect(untyped.sport).toBe('run');
+    expect(untyped.sportGuessed).toBe(true);
+    expect(untyped.track.length).toBe(2);
+    expect(computeLoops(untyped, DEFAULT_LOOP_PARAMS).areaM2).toBe(0);
+    // Stated as a ride, the same file is one line: a rider covers 3 km in four minutes.
+    const ride = ingestActivity({ segments: [out, home], sport: 'ride' }, 'file', NOW)!;
+    expect(ride.track.length).toBe(1);
+  });
+
+  it('judges the sport on the stretches that were recorded, not on what a pause skipped', () => {
+    // A ride nobody typed stays a ride and stays whole.
+    const ride = ingestActivity({ segments: [raw(densify(rect(4000, 3000), 9))] }, 'file', NOW)!;
+    expect(ride.sport).toBe('ride');
+    expect(ride.track.length).toBe(1);
+    // A fast 10 km (33 minutes) is a run: quick on average, but never 30 km/h for a minute.
+    const fast = ingestActivity({ segments: [raw(densify(rect(3000, 2000), 5.05))] }, 'file', NOW)!;
+    expect(fast.sport).toBe('run');
+  });
+
+  it('files a "run" that never moved slower than traffic as a ride, not as nothing', () => {
+    // 14 km at 32 km/h (9 m every second), recorded with the watch still set to "Run".
+    const fast = raw(densify(rect(4000, 3000), 9));
+    const mislabelled = ingestActivity({ segments: [fast], sport: 'run' }, 'file', NOW)!;
+    expect(mislabelled).not.toBeNull();
+    expect(mislabelled.sport).toBe('ride');
+    // Marked as a guess, which the run's card says and lets the user correct.
+    expect(mislabelled.sportGuessed).toBe(true);
+    expect(mislabelled.track.length).toBe(1);
+    expect(mislabelled.distanceM / 14000).toBeCloseTo(1, 1);
+    // A run with a lift in it is still a run, less the lift: the label is only doubted when
+    // nothing on foot is left of it.
+    const out = raw(
+      densify(
+        [
+          [0, 0],
+          [2000, 0],
+        ],
+        3,
+      ),
+      NYC,
+      1_700_000_000,
+    );
+    const driven = raw(
+      densify(
+        [
+          [2000, 0],
+          [2000, 6000],
+        ],
+        15,
+      ),
+      NYC,
+      1_700_000_000 + 667,
+    );
+    const lifted = ingestActivity({ segments: [out, driven], sport: 'run' }, 'file', NOW)!;
+    expect(lifted.sport).toBe('run');
+    expect(lifted.sportGuessed).toBe(false);
+    expect(lifted.distanceM).toBeLessThan(2100);
+    // A file with no usable points is still nothing, whatever it says it was.
+    expect(ingestActivity({ segments: [], sport: 'run' }, 'file', NOW)).toBeNull();
+  });
+
+  it('uses the distance the source reports to tell a lift from a straight road', () => {
+    // What a synced run looks like: a line without times. 2 km east, a lift 6 km north during a
+    // pause, then home. The source says 8.3 km were run; the line is 14.3 km long.
+    const pts = densify(
+      [
+        [0, 0],
+        [2000, 0],
+      ],
+      100,
+    ).concat(
+      densify(
+        [
+          [2000, 6000],
+          [0, 0],
+        ],
+        100,
+      ),
+    );
+    const { lat, lng } = raw(pts);
+    const synced: ParsedActivity = {
+      sourceId: '55',
+      sport: 'run',
+      detail: 'summary',
+      startTime: 1_700_000_000_000,
+      distanceM: 8325,
+      segments: [{ lat, lng }],
+    };
+    const lifted = ingestActivity(synced, 'strava', NOW)!;
+    expect(lifted.track.length).toBe(2);
+    expect(computeLoops(lifted, DEFAULT_LOOP_PARAMS).areaM2).toBe(0);
+    // When the source says all 14.3 km were covered, the long straight is a road and the
+    // triangle is ground.
+    const whole = ingestActivity({ ...synced, distanceM: 14_330 }, 'strava', NOW)!;
+    expect(whole.track.length).toBe(1);
+    expect(computeLoops(whole, DEFAULT_LOOP_PARAMS).areaM2).toBeGreaterThan(5_000_000);
+  });
+
   it('returns null without a usable route', () => {
     expect(ingestActivity({ segments: [] }, 'file', NOW)).toBeNull();
     expect(ingestActivity({ segments: [{ lat: [1], lng: [1] }] }, 'file', NOW)).toBeNull();
@@ -149,7 +258,7 @@ describe('duplicates', () => {
 
   it('does not match runs of clearly different length or place', () => {
     const longer = ingestActivity(
-      { segments: [raw(densify(rect(900, 700), 3))], sport: 'run' },
+      { segments: [raw(densify(rect(900, 700), 3), NYC, 1_700_000_030)], sport: 'run' },
       'file',
       NOW,
     )!;
@@ -206,6 +315,70 @@ describe('duplicates', () => {
   it('works on the lightweight form too', () => {
     expect(mergeDecision(toLite(other), [toLite(stravaSummary)])).toEqual({ action: 'add' });
   });
+
+  it('takes two copies that started in the same second for one recording, whatever their length', () => {
+    // The same file read by an older cleaner, which left a drive home in the route.
+    const drive = densify(
+      [
+        [0, 0],
+        [0, -3000],
+      ],
+      15,
+    );
+    const file = { segments: [raw(densify(rect(400, 300), 3).concat(drive.slice(1)))] };
+    const today = ingestActivity({ ...file, sport: 'run' }, 'file', NOW)!;
+    const before: Activity = { ...ingestActivity({ ...file, sport: 'ride' }, 'file', NOW)! };
+    delete before.cleaner;
+    expect(before.distanceM).toBeGreaterThan(2 * today.distanceM);
+    expect(before.id).not.toBe(today.id);
+    expect(isSameRun(toLite(before), toLite(today))).toBe(true);
+    // ...but a second apart, such a difference means two recordings.
+    expect(isSameRun(toLite(before), { ...toLite(today), startTime: today.startTime + 1000 })).toBe(
+      false,
+    );
+  });
+});
+
+describe('runs cleaned by an older version', () => {
+  const fresh = ingestActivity(parsed({ sport: 'run' }), 'file', NOW)!;
+  /** The same run as it was stored before cleaner versions were recorded, cut differently. */
+  const old: Activity = { ...fresh, id: 'file:older-cut', sourceId: 'older-cut' };
+  delete old.cleaner;
+
+  it('records which cleaner made the stored route', () => {
+    expect(fresh.cleaner).toBe(CLEANER_VERSION);
+    expect(toLite(fresh).cleaner).toBe(CLEANER_VERSION);
+    expect('cleaner' in toLite(old)).toBe(false);
+  });
+
+  it('replaces them when the same file is imported again', () => {
+    expect(mergeDecision(toLite(fresh), [toLite(old)])).toEqual({
+      action: 'replace',
+      existingId: 'file:older-cut',
+    });
+    // Also when the route came out the same, so that it is not offered again next time.
+    expect(mergeDecision(toLite(fresh), [{ ...toLite(fresh), cleaner: 1 }])).toEqual({
+      action: 'replace',
+      existingId: fresh.id,
+    });
+  });
+
+  it('never replaces a copy made by the same or a newer cleaner', () => {
+    expect(mergeDecision(toLite(fresh), [toLite(fresh)]).action).toBe('skip');
+    expect(mergeDecision(toLite(old), [toLite(fresh)]).action).toBe('skip');
+    const newer = { ...toLite(fresh), cleaner: CLEANER_VERSION + 1 };
+    expect(mergeDecision(toLite(fresh), [newer]).action).toBe('skip');
+  });
+
+  it('still prefers a recorded track over a preview line, whichever cleaner made them', () => {
+    const preview = ingestActivity(
+      parsed({ sourceId: '7', detail: 'summary', sport: 'run' }),
+      'strava',
+      NOW,
+    )!;
+    expect(mergeDecision(toLite(preview), [toLite(old)]).action).toBe('skip');
+    expect(mergeDecision(toLite(old), [toLite(preview)]).action).toBe('replace');
+  });
 });
 
 describe('routes without a recorded start time', () => {
@@ -249,6 +422,21 @@ describe('routes without a recorded start time', () => {
       NOW,
     )!;
     expect(later.id).toBe(a.id);
+  });
+
+  it('recognises the same route exported by another tool', () => {
+    // The same line to within half a metre (other rounding), and so another id.
+    const a = ingestActivity(timeless(400, 300), 'file', NOW)!;
+    const nudged = timeless(400, 300);
+    nudged.segments[0]!.lat = nudged.segments[0]!.lat.map((v) => v + 4e-6);
+    nudged.segments[0]!.lng = nudged.segments[0]!.lng.map((v) => v - 3e-6);
+    const b = ingestActivity(nudged, 'file', NOW + 86_400_000)!;
+    expect(b.id).not.toBe(a.id);
+    expect(mergeDecision(toLite(b), [toLite(a)])).toEqual({ action: 'skip', existingId: a.id });
+    // The recording of a planned route is another matter: it has a date, and both are kept.
+    const recorded = ingestActivity(parsed({ sport: 'run' }), 'file', NOW)!;
+    expect(mergeDecision(toLite(recorded), [toLite(a)])).toEqual({ action: 'add' });
+    expect(mergeDecision(toLite(a), [toLite(recorded)])).toEqual({ action: 'add' });
   });
 
   it('does not flag recorded runs, nor runs whose source states the start', () => {

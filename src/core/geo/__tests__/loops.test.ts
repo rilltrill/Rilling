@@ -446,6 +446,230 @@ describe('findLoops: start/finish forgiveness', () => {
     const reversed = [run[0]!.slice().reverse()];
     expect(total(reversed, { ...P, finishSnapM: 200 }).area).toBe(0);
   });
+  it('does not cut the corner when the watch was started up a side street', () => {
+    // 100 m down a side street to the main street, out and back along it, 100 m on past the
+    // junction. The route went round nothing; finish and start are 137 m apart, but the way
+    // between them along the route is only 200 m.
+    const tee = [
+      densify([
+        [0, 100],
+        [0, 0],
+        [1000, 0],
+        [1000, 6],
+        [-100, 6],
+      ]),
+    ];
+    const { area, res } = total(tee, { ...P, finishSnapM: 200 });
+    expect(area).toBe(0);
+    expect(res.bridge).toBeNull();
+    expect(res.unjoined).toBe('passed');
+    expect(res.joins).toBeUndefined();
+    // By the route it is 100 m down the side street and 100 m along the main street (a little
+    // less, since places within reach of each other count as joined).
+    expect(res.wayRoundM).toBeGreaterThan(170);
+    expect(res.wayRoundM).toBeLessThan(215);
+    // Nor from a car park 40 m off the road.
+    const carPark = [
+      densify([
+        [0, 40],
+        [0, 0],
+        [900, 0],
+        [900, 6],
+        [-150, 6],
+      ]),
+    ];
+    expect(total(carPark, { ...P, finishSnapM: 200 }).area).toBe(0);
+  });
+  it('measures the way round, not whatever else the route did on the way', () => {
+    // Three sides of a 150 x 120 m block are no loop...
+    const threeSides: XY[] = [
+      [0, 0],
+      [0, 120],
+      [150, 120],
+      [150, 0],
+    ];
+    expect(total([densify(threeSides)], { ...P, finishSnapM: 200 }).area).toBe(0);
+    // ...and do not become one because 700 m of out-and-back hang off the far corner.
+    const withSpur: XY[] = [
+      [0, 0],
+      [0, 120],
+      [0, 820],
+      [5, 820],
+      [5, 120],
+      [150, 120],
+      [150, 0],
+    ];
+    const { area, res } = total([densify(withSpur)], { ...P, finishSnapM: 200 });
+    expect(area).toBe(0);
+    expect(res.unjoined).toBe('passed');
+    // A loop that really is five times as long as the gap still closes, whatever hangs off it.
+    const realLoop: XY[] = [
+      [0, 0],
+      [0, 300],
+      [0, 1000],
+      [5, 1000],
+      [5, 300],
+      [150, 300],
+      [150, 0],
+    ];
+    const closed = total([densify(realLoop)], { ...P, finishSnapM: 200 });
+    expect(closed.res.bridge).not.toBeNull();
+    expect(closed.area / 45000).toBeCloseTo(1, 1);
+  });
+
+  describe('a run that comes home but stops short of closing its last block', () => {
+    // Out and back along the home street, on past home to the corner, then round the home
+    // block (250 x 95 m), stopping `short` metres before the home street. Every side of the
+    // block was run, the south side during the out-and-back.
+    const run = (short: number, height = 95): XY[] => [
+      [0, 0],
+      [1000, 0],
+      [1000, 5],
+      [-100, 5],
+      [-100, height],
+      [150, height],
+      [150, short],
+    ];
+    const rules = { ...P, finishSnapM: 200 };
+
+    it('joins the finish to the street it stops short of, not to the start', () => {
+      const { area, res } = total([densify(run(45))], rules);
+      // The line home (158 m) would cut a diagonal through the block, and is refused...
+      expect(res.unjoined).toBe('passed');
+      expect(res.bridge).toBeNull();
+      // ...the 40 m that are missing to the street are not.
+      expect(res.joins?.length).toBe(1);
+      const join = res.joins![0]!;
+      expect(join.end).toBe('finish');
+      expect(join.lengthM).toBeGreaterThan(38);
+      expect(join.lengthM).toBeLessThan(47);
+      const route = place(densify(run(45)), NYC);
+      expect(haversineM(join.line[0], route[route.length - 1]!)).toBeLessThan(1);
+      expect(haversineM(join.line[1], place([[150, 2.5]], NYC)[0]!)).toBeLessThan(8);
+      // The block is claimed whole, not along a diagonal.
+      expect(area / (250 * 92.5)).toBeCloseTo(1, 1);
+    });
+
+    it('does the same for a start, when the route is run the other way', () => {
+      const { area, res } = total([densify(run(45)).reverse()], rules);
+      expect(res.joins?.map((j) => j.end)).toEqual(['start']);
+      expect(area / (250 * 92.5)).toBeCloseTo(1, 1);
+    });
+
+    it('joins nothing when the street is further than half the finish setting', () => {
+      // 110 m short on a block 200 m deep: finish and start are 186 m apart.
+      const far = total([densify(run(110, 200))], rules);
+      expect(far.area).toBe(0);
+      expect(far.res.joins).toBeUndefined();
+      expect(far.res.unjoined).toBe('passed');
+      // With the setting at 240 m the same 110 m are within its half.
+      const allowed = total([densify(run(110, 200))], { ...P, finishSnapM: 240 });
+      expect(allowed.res.joins?.length).toBe(1);
+      expect(allowed.area / (250 * 197.5)).toBeCloseTo(1, 1);
+    });
+
+    it('joins nothing when the finish setting is off, or the ends are too far apart for it', () => {
+      for (const finishSnapM of [0, 100]) {
+        const { area, res } = total([densify(run(45))], { ...P, finishSnapM });
+        expect(area, `${finishSnapM}`).toBe(0);
+        expect(res.joins, `${finishSnapM}`).toBeUndefined();
+        expect(res.unjoined, `${finishSnapM}`).toBe('far');
+      }
+    });
+
+    it('does not join an end to its own approach, or across a street corner', () => {
+      // An L: no place on it is four times further by the route than by the line.
+      const ell: XY[] = [
+        [0, 0],
+        [400, 0],
+        [400, 150],
+      ];
+      // A plain out-and-back that stops 150 m short.
+      const outAndBack: XY[] = [
+        [0, 0],
+        [900, 0],
+        [900, 5],
+        [150, 5],
+      ];
+      for (const shape of [ell, outAndBack]) {
+        const { area, res } = total([densify(shape)], rules);
+        expect(area).toBe(0);
+        expect(res.joins).toBeUndefined();
+      }
+      // Stopping short on an out-and-back: the way back to the start is the street itself.
+      const back = total([densify(outAndBack)], rules).res;
+      expect(back.unjoined).toBe('passed');
+      expect(back.wayRoundM! / back.endGapM).toBeLessThan(1.1);
+      // Only a refused line has a way round to report.
+      expect(total([densify(ell)], rules).res.wayRoundM).toBeUndefined();
+    });
+  });
+
+  it('draws the line between ends that touch, so the loop has no dent', () => {
+    // A 60 x 50 m block that stops 23 m short of its start: within the near-miss distance, so
+    // the two ends count as touching. Joined by the ribbon alone the corner would be dented.
+    const lap = [
+      densify(
+        [
+          [0, 0],
+          [60, 0],
+          [60, 50],
+          [0, 50],
+          [0, 23],
+        ],
+        3,
+      ),
+    ];
+    const rules = { gapM: 25, finishSnapM: 200, minAreaM2: 1000 };
+    const straight = total(lap, rules);
+    expect(straight.area).toBeGreaterThan(2950);
+    expect(straight.area).toBeLessThan(3050);
+    // Too short a line to mention.
+    expect(straight.res.bridge).toBeNull();
+    expect(straight.res.unjoined).toBeUndefined();
+    // With joining switched off, the ribbon alone closes it, less neatly.
+    const dented = total(lap, { ...rules, finishSnapM: 0 });
+    expect(dented.area).toBeGreaterThan(2500);
+    expect(dented.area).toBeLessThan(straight.area - 100);
+  });
+
+  it('copes with a route in pieces', () => {
+    // Out 800 m, a lift (no line), and the last 100 m home from the other side: two pieces that
+    // do not touch. Nothing to close, nothing claimed, no crash.
+    const apart = total(
+      [
+        densify([
+          [0, 0],
+          [800, 0],
+        ]),
+        densify([
+          [-160, 0],
+          [-60, 0],
+        ]),
+      ],
+      { ...P, finishSnapM: 200 },
+    );
+    expect(apart.area).toBe(0);
+    // Two pieces that meet (a pause at a corner) are one route: the loop closes as usual.
+    const meeting = total(
+      [
+        densify([
+          [0, 0],
+          [300, 0],
+          [300, 300],
+        ]),
+        densify([
+          [290, 305],
+          [0, 300],
+          [0, 80],
+        ]),
+      ],
+      { ...P, finishSnapM: 200 },
+    );
+    expect(meeting.res.bridge).not.toBeNull();
+    expect(meeting.area / 90000).toBeCloseTo(1, 1);
+  });
+
   it('still closes a loop after a warm-up that doubles back past the start', () => {
     // 60 m the wrong way, back past the start, then a 600 x 500 m loop that stops 150 m short.
     const run = [
@@ -648,6 +872,32 @@ describe('findLoops: degenerate input', () => {
     expect(count).toBe(1);
     expect(Math.abs(area - infield) / infield).toBeLessThan(0.03);
   });
+  it('finds the same loop under hours of shimmer from a watch left running at home', () => {
+    // A 1.5 x 1 km loop, then four hours of the position wandering around the front door.
+    const r = rng(42);
+    const noise = () => {
+      let sum = 0;
+      for (let i = 0; i < 6; i++) sum += r();
+      return (sum - 3) * Math.SQRT2;
+    };
+    const loop = densify(rect(1500, 1000), 3);
+    const pts = loop.slice();
+    let x = 0;
+    let y = 0;
+    for (let i = 0; i < 4 * 3600; i++) {
+      x = x * 0.99 + noise() * 1.5;
+      y = y * 0.99 + noise() * 1.5;
+      pts.push([x, y]);
+    }
+    const rules = { ...DEFAULT_LOOP_PARAMS };
+    const clean = total([loop], rules);
+    const piled = total([pts], rules);
+    expect(piled.count).toBe(1);
+    // The wander adds its own blob at the corner, nothing more.
+    expect(piled.area).toBeGreaterThan(clean.area - 50);
+    expect(piled.area).toBeLessThan(clean.area * 1.01);
+  });
+
   it('is deterministic', () => {
     const segs = [jitter(densify(rect(400, 250)), 5, 99)];
     expect(total(segs).res).toEqual(total(segs).res);
