@@ -62,6 +62,9 @@ export const STRAVA_CACHE_MS = 7 * 86_400_000;
 /**
  * What the user decided about a run. Kept apart from the run itself so that the decision is still
  * there when a Strava-cached run is dropped and later fetched again.
+ *
+ * A note with nothing in it is a decision too: the user took a choice back ("Count this run").
+ * It is kept so that an older backup, restored later, does not bring the choice back.
  */
 interface Decision {
   excluded?: true;
@@ -627,18 +630,17 @@ function agreeing(
   const out = { ...notes };
   for (const a of activities) {
     const d = decisionOf(a);
-    if (Object.keys(d).length) out[a.id] = d;
+    const noted = out[a.id];
+    // A choice that was taken back stays noted as that (see `Decision`).
+    if (Object.keys(d).length || (noted && !noted.removed)) out[a.id] = d;
     else delete out[a.id];
   }
   return out;
 }
 
+/** Note what the user has just decided about a run: also that nothing is chosen any more. */
 function saveDecision(activity: Activity): void {
-  const d = decisionOf(activity);
-  const next = { ...decisions };
-  if (Object.keys(d).length) next[activity.id] = d;
-  else delete next[activity.id];
-  decisions = next;
+  decisions = { ...decisions, [activity.id]: decisionOf(activity) };
   void persist(() => kvSet('decisions', decisions));
 }
 
@@ -1773,12 +1775,13 @@ export async function restoreBackup(file: File): Promise<void> {
   for (const [id, decision] of Object.entries(restored)) {
     if (decision.removed && byId.has(id)) delete restored[id];
   }
+  // What was decided here is newer than the backup, and that includes taking a choice back.
   const fresh = new Set(Object.keys(restored).filter((id) => !(id in decisions)));
   if (fresh.size) {
     decisions = { ...restored, ...decisions };
     void persist(() => kvSet('decisions', decisions));
-    // Runs that are already here take the restored choices as well: a Strava sync before the
-    // restore must give the same result as one after it.
+    // Runs that are already here and that nothing was decided about take the restored choices
+    // as well: a Strava sync before the restore must give the same result as one after it.
     const changed: Activity[] = [];
     const next = getState().activities.map((a) => {
       if (!fresh.has(a.id)) return a;

@@ -381,6 +381,62 @@ describe('a run the user deleted', () => {
       expect(area()).toBe(without);
     });
 
+    it('does not bring back a choice that was taken back here since', async () => {
+      // At backup time the first run was set aside and the second closed by hand.
+      await fromFile([recorded('14000000001', 0), recorded('14000000002', 2000, T0 + DAY)]);
+      await actions.updateActivity('strava:14000000001', { excluded: true });
+      await actions.updateActivity('strava:14000000002', { forceClose: true });
+      const file = backup({
+        activities: store.getState().activities,
+        decisions: (await stored()).decisions,
+      });
+      // Since then: "Count this run", and the closing by hand was undone.
+      await actions.updateActivity('strava:14000000001', { excluded: false });
+      await actions.updateActivity('strava:14000000002', { forceClose: false });
+      const before = area();
+
+      await actions.restoreBackup(file);
+      await actions.territorySettled();
+      expect(runs()).toEqual(['strava:14000000001 full', 'strava:14000000002 full']);
+      expect(area()).toBe(before);
+      expect((await stored()).runs).toEqual(runs());
+    });
+
+    it('nor when its copy of the run is the better one', async () => {
+      await fromFile([recorded('14000000001', 0), recorded('14000000002', 2000, T0 + DAY)]);
+      await actions.updateActivity('strava:14000000001', { excluded: true });
+      await actions.updateActivity('strava:14000000002', { forceClose: true });
+      const file = backup({
+        activities: store.getState().activities,
+        decisions: (await stored()).decisions,
+      });
+      // Here the runs are previews from a sync; both choices were made again and taken back.
+      await actions.deleteEverything();
+      await sync([listed('14000000001', 0), listed('14000000002', 2000, T0 + DAY)]);
+      await actions.updateActivity('strava:14000000001', { excluded: true });
+      await actions.updateActivity('strava:14000000002', { forceClose: true });
+      await actions.updateActivity('strava:14000000001', { excluded: false });
+      await actions.updateActivity('strava:14000000002', { forceClose: false });
+      const before = area();
+
+      await actions.restoreBackup(file);
+      await actions.territorySettled();
+      // The recorded routes are taken; what was decided here about the runs stays.
+      expect(runs()).toEqual(['strava:14000000001 full', 'strava:14000000002 full']);
+      expect(area()).toBe(before);
+    });
+
+    it('still gives its choices to runs nothing was ever decided about here', async () => {
+      await fromFile([recorded('14000000001', 0)]);
+      await actions.updateActivity('strava:14000000001', { excluded: true });
+      const file = backup({ activities: [], decisions: (await stored()).decisions });
+      // Another device, or this one after "Delete all runs": the sync came before the restore.
+      await actions.deleteEverything();
+      await sync([listed('14000000001', 0)]);
+      await actions.restoreBackup(file);
+      expect(runs()).toEqual(['strava:14000000001 excluded summary synced']);
+    });
+
     it('remembers which version cleaned a route, so the same file is not taken for a newer copy', async () => {
       await fromFile([recorded('14000000001', 0)]);
       const [run] = store.getState().activities;
