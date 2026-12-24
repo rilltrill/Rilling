@@ -25,7 +25,10 @@ export interface Gain {
   areaM2: number;
   /** How many of the runs that just came in added ground. */
   runs: number;
-  /** How many runs came in altogether, with or without loops. */
+  /**
+   * How many new runs came in altogether, with or without loops. The same as `runs` when one
+   * of the runs that added ground is not new but a better copy of a run that was here.
+   */
   imported: number;
   /** The runs that added ground, so the banner can show them on the map. */
   ids: string[];

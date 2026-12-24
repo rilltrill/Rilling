@@ -1,6 +1,7 @@
 import 'fake-indexeddb/auto';
 import { IDBFactory } from 'fake-indexeddb';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { gainRunsText } from '../../app/runsList';
 import type { Activity, ParsedActivity } from '../../core/types';
 
 /*
@@ -11,11 +12,16 @@ import type { Activity, ParsedActivity } from '../../core/types';
  *    same activity on Strava with no copy here; it must not put it back, and neither may a full
  *    copy of it in a later import. Restoring a backup that holds it, disconnecting Strava and
  *    "Delete all runs" are the ways to get it back.
+ *  - The banner about new ground names the runs that added it: not the runs a sync merely
+ *    looked at again, and not a better copy of a run whose ground was on the map already.
  *  - Synced runs that were only cleared for being a week old and are then fetched again are not
  *    announced as new ground.
- *  - Restoring a backup keeps the choices made here since it was written.
+ *  - Restoring a backup keeps the choices made here since it was written, taking one back
+ *    included.
  *  - Nothing is written before the stored runs were read: a start at which storage could not be
- *    opened must not overwrite what is there once it can.
+ *    opened must not overwrite what is there once it can. What was done on the page until then
+ *    is merged with what is stored: a deleted run stays deleted, a choice made by hand holds.
+ *  - Two tabs do not undo each other's work.
  *  - Settings changed in another tab are taken over, not fought.
  *  - After an update to the loop finder the old territory stays on screen until the new one is
  *    worked out.
@@ -509,6 +515,79 @@ describe('a run the user deleted', () => {
       await sync(odd.map((_, i) => listed(`1500000000${i}`, i * 2000, T0 + i * DAY)));
       expect(ids()).toHaveLength(odd.length);
     });
+  });
+});
+
+describe('the banner about new ground', () => {
+  /** The words the banner uses for where the ground came from. */
+  const from = () => {
+    const gain = store.getState().gain;
+    return gain ? gainRunsText(gain.runs, gain.imported) : null;
+  };
+  const one = () => area() / store.getState().territory.contributions.length;
+
+  it('names the one new run after a sync, not every run the sync looked at again', async () => {
+    const twelve = Array.from({ length: 12 }, (_, i) =>
+      listed(String(14000000001 + i), i * 2000, T0 + i * DAY),
+    );
+    await sync(twelve);
+    const each = one();
+    store.setState({ gain: null });
+    // Strava lists everything again, and one run more.
+    const summary = await sync([...twelve, listed('14000000013', 24_000, T0 + 12 * DAY)]);
+    expect(summary).toMatchObject({ added: 1, replaced: 0 });
+    const gain = store.getState().gain;
+    expect(gain).toMatchObject({ runs: 1, imported: 1, ids: ['strava:14000000013'] });
+    expect(from()).toBe('from 1 run');
+    expect(gain!.areaM2 / each).toBeCloseTo(1, 2);
+  });
+
+  it('counts the runs that are new, and of those the ones that went round new ground', async () => {
+    // A first sync was stopped after two runs. The next one brings three more, one of them
+    // round a block that is on the map already.
+    await sync([listed('14000000001', 0), listed('14000000002', 2000, T0 + DAY)]);
+    store.setState({ gain: null });
+    await sync([
+      listed('14000000001', 0),
+      listed('14000000002', 2000, T0 + DAY),
+      listed('14000000003', 4000, T0 + 2 * DAY),
+      listed('14000000004', 0, T0 + 3 * DAY),
+      listed('14000000005', 6000, T0 + 4 * DAY),
+    ]);
+    const gain = store.getState().gain;
+    expect(gain).toMatchObject({ runs: 2, imported: 3 });
+    expect([...gain!.ids].sort()).toEqual(['strava:14000000003', 'strava:14000000005']);
+    expect(from()).toBe('from 2 of 3 new runs');
+  });
+
+  it('does not name a run that only came as a better copy of one that is here', async () => {
+    await sync([listed('14000000001', 0)]);
+    store.setState({ gain: null });
+    // The watch's files: the same run with every recorded point, and a run that is new.
+    const summary = await fromFile([
+      recorded('14000000001', 0),
+      recorded('14000000002', 2000, T0 + DAY),
+    ]);
+    expect(summary).toMatchObject({ added: 1, replaced: 1 });
+    expect(store.getState().gain).toMatchObject({
+      runs: 1,
+      imported: 1,
+      ids: ['strava:14000000002'],
+    });
+    expect(from()).toBe('from 1 run');
+  });
+
+  it('does not call a better copy a new run when it is the one that added the ground', async () => {
+    // The preview of the first run stops well short of where it began: no loop, no ground.
+    const preview = listed('14000000001', 0);
+    const line = preview.segments[0]!;
+    preview.segments = [{ lat: line.lat.slice(0, 80), lng: line.lng.slice(0, 80) }];
+    await sync([preview]);
+    expect(area()).toBe(0);
+    // Its recorded route closes the loop. With it comes a second lap of the same block.
+    await fromFile([recorded('14000000001', 0), recorded('14000000002', 0, T0 + DAY)]);
+    expect(store.getState().gain).toMatchObject({ runs: 1, ids: ['strava:14000000001'] });
+    expect(from()).toBe('from 1 run');
   });
 });
 

@@ -1185,8 +1185,16 @@ export interface IngestTally {
   /** How much ground the map showed before the first part. */
   areaBefore: number;
   hadRuns: boolean;
-  /** The runs the job brought in, to say afterwards which of them added ground. */
+  /** What each run that was here before the first part had added to the map. */
+  before: ReadonlyMap<string, ActivityContribution>;
+  /**
+   * The runs the job brought in, to say afterwards which of them added ground: new runs, and
+   * better copies of runs that were here. A synced run that was only looked at again and found
+   * unchanged is not one of them.
+   */
   brought: Set<string>;
+  /** For a better copy among them: the run that was here before the job and gave way to it. */
+  tookPlaceOf: Map<string, string>;
   summary: ImportSummary;
 }
 
@@ -1194,7 +1202,9 @@ export function beginTally(): IngestTally {
   return {
     areaBefore: getState().territory.areaM2,
     hadRuns: getState().activities.length > 0,
+    before: getState().contributions,
     brought: new Set(),
+    tookPlaceOf: new Map(),
     summary: {
       added: 0,
       replaced: 0,
@@ -1219,6 +1229,24 @@ function addToTally(tally: IngestTally, part: ImportSummary): void {
   sum.cancelled ||= part.cancelled;
 }
 
+/** Keep in mind what a job delivered, for the banner (see `IngestTally.brought`). */
+function noteBrought(tally: IngestTally, item: IngestedActivity): void {
+  const { id } = item.activity;
+  const { replaces } = item;
+  // A synced run refreshed in place, its loops as they were: the sync brought nothing with it.
+  if (replaces !== undefined && !item.loops) return;
+  if (replaces !== undefined) {
+    // A copy that this job brought itself and then bettered does not count as having been here.
+    const here = tally.tookPlaceOf.get(replaces) ?? (tally.brought.has(replaces) ? null : replaces);
+    if (replaces !== id) {
+      tally.brought.delete(replaces);
+      tally.tookPlaceOf.delete(replaces);
+    }
+    if (here !== null) tally.tookPlaceOf.set(id, here);
+  }
+  tally.brought.add(id);
+}
+
 /**
  * Put up the report of what a job did and, when it added ground, the banner that says so. Called
  * by `runIngest` for a job in one part; a job in several parts calls it itself at the end.
@@ -1234,22 +1262,26 @@ export function reportIngest(
   // Runs that were only cleared for a while and are fetched again give back ground the map
   // already showed: the banner is for what goes beyond that, and for the other runs.
   const again = held ? [...brought].filter((id) => held.ids.has(id)).length : 0;
-  const gained = territory.areaM2 - Math.max(tally.areaBefore, held?.areaM2 ?? 0);
+  const grew = territory.areaM2 - Math.max(tally.areaBefore, held?.areaM2 ?? 0);
   if (summary.added + summary.replaced > 0) {
-    // Only some of the runs that came in went round anything new: the banner counts those.
+    // Only some of the runs that came in went round anything new: the banner names those. A
+    // run is one of them when it adds more to the map now than it, or the copy it took the
+    // place of, did before the job.
     const { contributions } = getState();
-    const ids =
-      gained > 0.5
-        ? [...brought].filter(
-            (id) => !held?.ids.has(id) && (contributions.get(id)?.gainedM2 ?? 0) > 0,
-          )
-        : [];
+    const adds = (id: string) =>
+      (contributions.get(id)?.gainedM2 ?? 0) -
+      (tally.before.get(tally.tookPlaceOf.get(id) ?? id)?.gainedM2 ?? 0);
+    const ids = grew > 0.5 ? [...brought].filter((id) => !held?.ids.has(id) && adds(id) > 0.5) : [];
+    const gained = grew;
     if (gained > 0.5 && (ids.length || !held)) {
+      // "from 2 of 5 new runs" is said of new runs only: with a better copy among the named
+      // ones, the banner leaves the count of new runs out.
+      const allNew = !ids.some((id) => tally.tookPlaceOf.has(id));
       setState({
         gain: {
           areaM2: gained,
           runs: ids.length,
-          imported: Math.max(ids.length, summary.added + summary.replaced - again),
+          imported: allNew ? Math.max(ids.length, summary.added - again) : ids.length,
           ids,
         },
       });
@@ -1275,7 +1307,7 @@ async function runIngest(
     onActivities: (items) => {
       // After "Delete all runs" or a Strava sign-out, what this job still delivers is not wanted.
       if (epoch !== ingestEpoch) return undefined;
-      for (const item of items) tally.brought.add(item.activity.id);
+      for (const item of items) noteBrought(tally, item);
       return applyIngested(items, unasked);
     },
   });
