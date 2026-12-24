@@ -46,15 +46,12 @@ env:
 
 jobs:
   simulator:
-    name: Build and start in the iOS Simulator (${{ matrix.mac }})
-    # GitHub's Macs are sometimes all taken; asking for two kinds gets an answer from whichever
-    # is free first. One green job is enough.
-    strategy:
-      fail-fast: false
-      matrix:
-        mac: [macos-latest, macos-15-intel]
-    runs-on: ${{ matrix.mac }}
-    timeout-minutes: 60
+    name: Build and try in the iOS Simulator
+    # An Apple-silicon Mac. (On GitHub's Intel Macs the Simulator has no graphics card to draw
+    # the map with, and the test below crawls.) These are sometimes all taken for a while; the
+    # job then waits in the queue.
+    runs-on: macos-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
 
@@ -131,6 +128,7 @@ jobs:
       # A UI test taps through the app like a person would: Connect Apple Health, Apple's
       # permission sheet, and then waits for territory from the workouts in Health.
       - name: Connect Apple Health and read workouts (UI test)
+        timeout-minutes: 20
         run: |
           brew install xcodegen > /dev/null 2>&1 || brew install xcodegen
           xcodegen --spec ios/SmokeTest/project.yml --project ios/SmokeTest > /dev/null
@@ -160,7 +158,7 @@ jobs:
           xcrun simctl io "$UDID" screenshot pictures/9-at-the-end.png > /dev/null 2>&1 || true
           for png in pictures/*.png; do
             [ -f "$png" ] || continue
-            sips -Z 640 -s format jpeg -s formatOptions 40 "$png" --out "${png%.png}.jpg" > /dev/null
+            sips -Z 1100 -s format jpeg -s formatOptions 45 "$png" --out "${png%.png}.jpg" > /dev/null
             echo "-----BEGIN PICTURE $(basename "${png%.png}")-----"
             base64 -i "${png%.png}.jpg" | fold -w 2000
             echo
@@ -173,14 +171,14 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           xcrun simctl spawn "$UDID" log show --last 15m --style compact \
-            --predicate 'process == "App" AND (subsystem CONTAINS "HealthKit" OR eventMessage CONTAINS[c] "health" OR messageType == error)' \
+            --predicate 'process == "App" AND (subsystem CONTAINS[c] "healthkit" OR eventMessage CONTAINS[c] "healthkit")' \
             2> /dev/null | cut -c1-300 | tail -n 60 || true
           sleep 5
 
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:
-          name: iphone-simulator-${{ matrix.mac }}
+          name: iphone-simulator
           path: |
             xcodebuild.log
             smoke.log

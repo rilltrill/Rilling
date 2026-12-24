@@ -26,7 +26,7 @@ final class SmokeTest: XCTestCase {
         }
         print("SMOKE: the page is up and offers Apple Health")
         picture("1-welcome")
-        connect.tap()
+        press(connect)
 
         // Apple's permission sheet.
         guard let everything = find(["Turn On All", "Turn All On", "Turn All Categories On"], within: 90) else {
@@ -61,7 +61,7 @@ final class SmokeTest: XCTestCase {
         // The Apple Health card under Add runs says what Health has shown.
         let add = app.buttons["Add runs"]
         if add.waitForExistence(timeout: 10) {
-            add.tap()
+            press(add)
             let shown = app.descendants(matching: .any)
                 .matching(NSPredicate(format: "label CONTAINS[c] %@", "Health has shown 3 workouts so far, 2 with a route"))
                 .firstMatch
@@ -72,6 +72,12 @@ final class SmokeTest: XCTestCase {
             }
             picture("4-add-runs")
         }
+    }
+
+    /// Taps the middle of something on the page. (For what a web view shows, XCUITest knows the
+    /// frame but cannot work out a "hit point", so a plain tap() fails.)
+    private func press(_ element: XCUIElement) {
+        element.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
     }
 
     /// Saves a picture of the screen where the build machine can pick it up. (Programs in the
