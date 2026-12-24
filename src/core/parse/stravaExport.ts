@@ -9,6 +9,7 @@ import {
 } from './sniff';
 import type { FileFormat } from './sniff';
 import { sportFromLabel } from './sport';
+import { isRecordingTimeMs } from './times';
 import type { ImportSink, ZipArchive, ZipEntry } from './types';
 import { detachString, parseXmlNumber } from './xml';
 import { ZipError } from './zip';
@@ -527,6 +528,20 @@ export function parseActivityDate(text: string | undefined): number | undefined 
   return undefined;
 }
 
+/**
+ * The start the table gives for an activity: its "Activity Date" when that can be read and can be
+ * the time of a recording, otherwise undefined.
+ *
+ * Reading is one thing (`parseActivityDate`), believing another. A date that reads perfectly well
+ * as 1 January 1970 is the zero of a computer clock, written where nothing was known, and one
+ * decades ahead is a damaged digit. The same rule decides as for the times inside the recordings
+ * (`isRecordingTimeMs`), so that no activity is filed under a day on which nobody was out.
+ */
+function tableStart(text: string | undefined): number | undefined {
+  const millis = parseActivityDate(text);
+  return isRecordingTimeMs(millis) ? millis : undefined;
+}
+
 /** The named parts of a DATE_FORMS match as epoch milliseconds; undefined if they are no date. */
 function utcMillis(parts: Readonly<Record<string, string | undefined>>): number | undefined {
   const year = Number(parts.year);
@@ -766,10 +781,13 @@ async function importRow(
   // The other way round for the start: the recording's own clock is exact and unambiguous, the
   // table's date is formatted for reading. Unless the recording has no clock and its "start" is
   // only a stand-in, such as the date the file was written (`startApprox`): then the table knows
-  // better. If the table cannot be read either, the stand-in is handed on marked as one, so that
-  // nobody mistakes it for the moment the activity began.
+  // better. If the table cannot be read either (a date written in the language of the account,
+  // "5 déc. 2026 à 08:12:33", or one that is no date of a recording), the stand-in is handed on
+  // marked as one, so that nobody mistakes it for the moment the activity began. With nothing to
+  // go by at all the activity goes on without a start: it is never left out for that, and never
+  // given a made-up one.
   const recordedStart = recorded?.startApprox ? undefined : recorded?.startTime;
-  const exactStart = recordedStart ?? parseActivityDate(cell(row, columns.date));
+  const exactStart = recordedStart ?? tableStart(cell(row, columns.date));
   if (exactStart !== undefined) {
     activity.startTime = exactStart;
   } else if (recorded?.startTime !== undefined) {
