@@ -228,6 +228,7 @@ beforeEach(async () => {
 afterEach(() => {
   for (const timer of pending) clearTimeout(timer);
   pending.clear();
+  vi.doUnmock('../db');
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -894,6 +895,88 @@ describe('a start at which storage could not be opened', () => {
         'strava:14000000001': { forceClose: true, sport: 'trail-run' },
       });
     });
+  });
+
+  it('shows the stored runs on the map and hears other tabs even when the first save fails', async () => {
+    let channels = 0;
+    class Channel {
+      onmessage: (() => void) | null = null;
+      constructor() {
+        channels++;
+      }
+      postMessage(): void {}
+      close(): void {}
+    }
+    vi.stubGlobal('BroadcastChannel', Channel);
+    vi.stubGlobal('addEventListener', () => undefined);
+    await fromFile(three());
+    const before = area();
+
+    await openAppBlind();
+    channels = 0;
+    await fromFile([recorded('14000000004', 6000, T0 + 3 * DAY)]);
+    // Storage can be read again, but the first thing written to it is refused: it is full.
+    vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementationOnce(function (
+      this: IDBObjectStore,
+    ) {
+      this.transaction.abort();
+      throw new DOMException('The quota has been exceeded.', 'QuotaExceededError');
+    });
+    blocked = false;
+    expect(await actions.retrySaving()).toBe(false);
+    await actions.territorySettled();
+    // The list shows four runs, and so does the map.
+    expect(ids()).toHaveLength(4);
+    expect(store.getState().territory.contributions).toHaveLength(4);
+    expect(area()).toBeGreaterThan(before);
+    expect(channels).toBe(1);
+
+    expect(await actions.retrySaving()).toBe(true);
+    await openApp();
+    expect(ids()).toHaveLength(4);
+  });
+
+  it('waits for a job that began while the stored runs were being read', async () => {
+    // Stored: the recorded route of one run, closed by hand, and another run from a watch file.
+    await fromFile([recorded('14000000001', 0)]);
+    await fromFile([recorded('watch.gpx', 2000, T0 + DAY)], 'file');
+    await actions.updateActivity('strava:14000000001', { forceClose: true });
+    const before = await stored();
+
+    // Reading what is stored takes a while (a large library on a phone that is waking up).
+    let release = (): void => undefined;
+    const slow = new Promise<void>((resolve) => (release = resolve));
+    vi.doMock('../db', async () => {
+      const real = await vi.importActual<typeof import('../db')>('../db');
+      return {
+        ...real,
+        loadAll: async () => {
+          const all = await real.loadAll();
+          await slow;
+          return all;
+        },
+      };
+    });
+    await openAppBlind();
+    blocked = false;
+    const retry = actions.retrySaving();
+    // Meanwhile the automatic sync starts, against the page as it is: empty.
+    const syncing = sync(
+      [listed('14000000001', 0), listed('14000000002', 2000, T0 + DAY + 15_000)],
+      { cachedAt: T0 + 3 * DAY },
+    );
+    release();
+    // "Try again" could not finish, and says why: not that storage is refusing.
+    expect(await retry).toBe(false);
+    expect(store.getState().toasts.at(-1)?.text).toBe(
+      'Still busy with the last job. Rilling tries to save again as soon as it is done.',
+    );
+    await syncing;
+    await vi.waitFor(() => expect(store.getState().storageError).toBeNull(), { timeout: 5000 });
+    await actions.territorySettled();
+    // The preview did not overwrite the recorded route, and the watch's run is there once.
+    expect(runs()).toEqual(before.runs);
+    expect(await stored()).toEqual(before);
   });
 
   it('lets what is stored about a run win over what a backup restored meanwhile says', async () => {

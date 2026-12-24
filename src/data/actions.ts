@@ -227,9 +227,10 @@ async function catchUp(): Promise<void> {
     return;
   }
   catchingUp = true;
+  const adopting = !loaded;
   try {
-    const adopting = !loaded;
-    if (adopting) await adoptStored();
+    // Put off when a job began while storage was being read: it is done after the job.
+    if (adopting && !(await adoptStored())) return;
     const s = getState();
     const removed = [...unsaved.removed];
     const cleared = unsaved.cleared;
@@ -248,14 +249,16 @@ async function catchUp(): Promise<void> {
       toast('Storage is working again. Everything you see here is saved.', 'success');
       announceChange();
     }
-    if (adopting) {
-      listenToOtherTabs();
-      void refreshTerritory();
-    }
   } catch (err) {
     console.error('Storage is still not taking everything', err);
   } finally {
     catchingUp = false;
+    if (adopting && loaded) {
+      // The stored runs are on the page now, whether or not saving worked just now: the map
+      // has to show them, and from here on this tab is one of those that share the database.
+      listenToOtherTabs();
+      void refreshTerritory();
+    }
   }
 }
 
@@ -280,10 +283,20 @@ function adoptWhenIdle(): void {
  *    fetched it while the page knew nothing (only because the user imported it again), and one
  *    deleted on the page since goes from what is stored as well.
  *  - In the end the runs and the notes kept about them (`decisions`) say the same.
+ *
+ * False when it was put off because a job began in the meantime.
  */
-async function adoptStored(): Promise<void> {
+async function adoptStored(): Promise<boolean> {
   const stored = await loadAll();
   const storedDecisions = (await kvGet<Record<string, Decision>>('decisions')) ?? {};
+  if (isBusy()) {
+    // An import or a sync began while storage was being read (which can take seconds). It goes
+    // by the page as it was, without the stored runs: were they put on the page now, what the
+    // job still delivers would be laid over them unmerged. So the merge waits for the job, and
+    // reads again then. From here to the end nothing waits, so no job can begin in between.
+    adoptWhenIdle();
+    return false;
+  }
   const s = getState();
   const params = s.settings.loopParams;
   const byId = new Map<string, Activity>();
@@ -404,6 +417,7 @@ async function adoptStored(): Promise<void> {
   meanwhile.unasked.clear();
   meanwhile.forgotDeleted = false;
   meanwhile.syncedReturn = false;
+  return true;
 }
 
 /**
@@ -448,8 +462,14 @@ export async function retrySaving(): Promise<boolean> {
   }
   await catchUp();
   const whole = !unsaved.any;
-  if (!whole) toast('Still not able to save here. A backup file keeps your runs safe.', 'error');
-  return whole;
+  if (whole) return true;
+  if (!loaded && isBusy()) {
+    // Not tried, or read and put off: the stored runs are taken in when the job is done.
+    toast('Still busy with the last job. Rilling tries to save again as soon as it is done.');
+  } else {
+    toast('Still not able to save here. A backup file keeps your runs safe.', 'error');
+  }
+  return false;
 }
 
 // ---------------------------------------------------------------------------------------------
