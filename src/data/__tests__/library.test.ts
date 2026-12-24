@@ -634,6 +634,27 @@ describe('synced runs that were cleared for a while and are fetched again', () =
     expect(gain!.areaM2).toBeGreaterThan(heldBefore.areaM2 * 0.4);
     expect(gain!.areaM2).toBeLessThan(heldBefore.areaM2 * 0.6);
   });
+
+  it('do not make the sync announce again what a file brought in the meantime', async () => {
+    const heldBefore = await clearedAfterAWeek();
+    // Before the next sync a file with a run somewhere else is imported, and announced.
+    await fromFile([recorded('watch.gpx', 6000, T0 + 3 * DAY)], 'file');
+    const announced = store.getState().gain!.areaM2;
+    expect(announced).toBeGreaterThan(100_000);
+    store.setState({ gain: null });
+    await sync(
+      [
+        listed('14000000001', 0),
+        listed('14000000002', 2000, T0 + DAY),
+        listed('14000000003', 4000, T0 + 2 * DAY),
+      ],
+      { heldBefore },
+    );
+    const gain = store.getState().gain;
+    expect(gain).toMatchObject({ runs: 1, imported: 1, ids: ['strava:14000000003'] });
+    // The new run's square: not the file's on top of it.
+    expect(gain!.areaM2 / announced).toBeCloseTo(1, 2);
+  });
 });
 
 describe('a start at which storage could not be opened', () => {

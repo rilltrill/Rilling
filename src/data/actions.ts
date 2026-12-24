@@ -1247,6 +1247,9 @@ function noteBrought(tally: IngestTally, item: IngestedActivity): void {
   tally.brought.add(id);
 }
 
+const sumOf = <T>(items: readonly T[], value: (item: T) => number): number =>
+  items.reduce((sum, item) => sum + value(item), 0);
+
 /**
  * Put up the report of what a job did and, when it added ground, the banner that says so. Called
  * by `runIngest` for a job in one part; a job in several parts calls it itself at the end.
@@ -1272,7 +1275,10 @@ export function reportIngest(
       (contributions.get(id)?.gainedM2 ?? 0) -
       (tally.before.get(tally.tookPlaceOf.get(id) ?? id)?.gainedM2 ?? 0);
     const ids = grew > 0.5 ? [...brought].filter((id) => !held?.ids.has(id) && adds(id) > 0.5) : [];
-    const gained = grew;
+    // With cleared runs coming back, how much the map grew cannot tell their ground from what
+    // was added while they were away (a file imported in between, announced then). The named
+    // runs' own share is the most this job can have added.
+    const gained = held ? Math.min(grew, sumOf(ids, adds)) : grew;
     if (gained > 0.5 && (ids.length || !held)) {
       // "from 2 of 5 new runs" is said of new runs only: with a better copy among the named
       // ones, the banner leaves the count of new runs out.
