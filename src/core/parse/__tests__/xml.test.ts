@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { growth, proportional } from '../../__tests__/cost';
 import type { XmlHandler } from '../xml';
 import {
   decodeXmlEntities,
@@ -34,6 +35,10 @@ function events(xml: string): Event[] {
 function structure(xml: string): Event[] {
   return events(xml).filter((e) => e[0] !== 'text');
 }
+
+// The documents here run to megabytes: on a busy machine a test may take many times longer than
+// usual. A hang still fails, only later.
+vi.setConfig({ testTimeout: 120_000 });
 
 describe('scanXml: elements and text', () => {
   it('reports start tags, text and end tags in document order', () => {
@@ -459,7 +464,7 @@ describe('scanXml: speed', () => {
     return { xml: parts.join(''), points };
   }
 
-  it('tokenizes a 20 MB GPX in well under two seconds', { timeout: 60_000 }, () => {
+  it('tokenizes a 20 MB GPX completely, at a cost in proportion to its length', async () => {
     const { xml, points } = syntheticGpx(20 * 1024 * 1024);
     expect(xml.length).toBeGreaterThan(20 * 1024 * 1024);
 
@@ -468,7 +473,6 @@ describe('scanXml: speed', () => {
     let trkpts = 0;
     let textChars = 0;
     let latSum = 0;
-    const started = performance.now();
     const consumed = scanXml(xml, {
       open(name, attrs) {
         opens++;
@@ -484,7 +488,6 @@ describe('scanXml: speed', () => {
         textChars += t.length;
       },
     });
-    const elapsedMs = performance.now() - started;
 
     expect(consumed).toBe(xml.length);
     expect(trkpts).toBe(points);
@@ -493,40 +496,62 @@ describe('scanXml: speed', () => {
     expect(closes).toBe(opens);
     expect(textChars).toBeGreaterThan(points * 20);
     expect(latSum).toBeGreaterThan(points * 38);
-    expect(elapsedMs).toBeLessThan(2000);
+
+    // The work grows as the document does: 64 times the length must not cost 64 x 64 times more.
+    let seen = 0;
+    const count = { open: () => void seen++, close: () => void seen++, text: () => void seen++ };
+    const cost = await growth(
+      [xml.length / 64, xml.length],
+      (length) => (length === xml.length ? xml : syntheticGpx(length).xml),
+      (document) => scanXml(document, count),
+      2,
+    );
+    expect(seen).toBeGreaterThan(opens);
+    expect(cost.ratio).toBeLessThan(proportional(64));
   });
 
-  it('stays linear on inputs built to provoke repeated long searches', { timeout: 60_000 }, () => {
+  it('stays linear on inputs built to provoke repeated long searches', async () => {
     const size = 2_000_000;
-    const hostile = [
-      '<a>' + '&'.repeat(size), // bare ampersands, no ';' anywhere
-      '<a>' + '&'.repeat(size) + ';',
-      '<a>' + '< '.repeat(size / 2), // '<' that never starts a tag
-      '<a ' + 'b '.repeat(size / 2), // a tag that never ends
-      '<a ' + "b=' ".repeat(size / 4), // quotes that pair up badly
-      '<a>' + '<b c="'.repeat(size / 6), // each tag swallows the next one
-      '<!DOCTYPE x [' + '<!ELEMENT y EMPTY>'.repeat(size / 18),
-      '<a>' + '<!-- x '.repeat(size / 7),
-      '<a>' + '</'.repeat(size / 2),
-      ' '.repeat(size) + '<a/>',
+    const hostile: [label: string, build: (size: number) => string][] = [
+      ['bare ampersands, no ";" anywhere', (n) => '<a>' + '&'.repeat(n)],
+      ['bare ampersands, one ";" at the end', (n) => '<a>' + '&'.repeat(n) + ';'],
+      ['"<" that never starts a tag', (n) => '<a>' + '< '.repeat(n / 2)],
+      ['a tag that never ends', (n) => '<a ' + 'b '.repeat(n / 2)],
+      ['quotes that pair up badly', (n) => '<a ' + "b=' ".repeat(n / 4)],
+      ['each tag swallows the next one', (n) => '<a>' + '<b c="'.repeat(n / 6)],
+      ['a long DOCTYPE', (n) => '<!DOCTYPE x [' + '<!ELEMENT y EMPTY>'.repeat(n / 18)],
+      ['comments that never end', (n) => '<a>' + '<!-- x '.repeat(n / 7)],
+      ['end tags without a name', (n) => '<a>' + '</'.repeat(n / 2)],
+      ['a megabyte of spaces first', (n) => ' '.repeat(n) + '<a/>'],
     ];
-    const started = performance.now();
-    for (const xml of hostile) expect(() => events(xml)).not.toThrow();
+    // What "linear" means: 64 times the input costs about 64 times as much. A search that starts
+    // over at every character costs 64 x 64 times as much.
+    for (const [label, build] of hostile) {
+      expect(() => events(build(size / 64))).not.toThrow();
+      const cost = await growth([size / 64, size], build, (xml) => events(xml), 2);
+      expect(cost.ratio, label).toBeLessThan(proportional(64));
+    }
 
     // walkXml: unclosed elements piling up, then end tags that match none of them.
     let entered = 0;
     let left = 0;
     const count = { enter: () => void entered++, leave: () => void left++ };
-    walkXml('<a>'.repeat(size / 8) + '</b>'.repeat(size / 8) + '</a>'.repeat(size / 8), count);
+    const piledUp = (n: number): string =>
+      '<a>'.repeat(n / 8) + '</b>'.repeat(n / 8) + '</a>'.repeat(n / 8);
+    walkXml(piledUp(size), count);
     expect(entered).toBe(size / 8);
     // The stray tags may cost the later, matching end tags their effect, but never time.
     expect(left).toBeLessThanOrEqual(entered);
     // The other way round (deep nesting closed by one outer end tag) is exact.
+    const nested = (n: number): string => '<r>' + '<pt>'.repeat(n / 8) + '</r>';
     entered = 0;
     left = 0;
-    walkXml('<r>' + '<pt>'.repeat(size / 8) + '</r>', count);
+    walkXml(nested(size), count);
     expect([entered, left]).toEqual([size / 8 + 1, size / 8 + 1]);
-    expect(performance.now() - started).toBeLessThan(3000);
+    for (const build of [piledUp, nested]) {
+      const cost = await growth([size / 64, size], build, (xml) => walkXml(xml, count), 2);
+      expect(cost.ratio).toBeLessThan(proportional(64));
+    }
   });
 });
 
@@ -797,11 +822,18 @@ describe('parseXmlDateTime', () => {
     expect(parseXmlDateTime(undefined)).toBeNaN();
   });
 
-  it('rejects oversized input quickly', () => {
-    const started = performance.now();
-    expect(parseXmlDateTime('2023-05-01T14:01:02' + ' '.repeat(1_000_000) + 'x')).toBeNaN();
-    expect(parseXmlDateTime('2023-05-01T14:01:02.' + '9'.repeat(1_000_000))).toBeNaN();
-    expect(performance.now() - started).toBeLessThan(500);
+  it('rejects oversized input without reading through it again and again', async () => {
+    const oversized: ((length: number) => string)[] = [
+      (length) => '2023-05-01T14:01:02' + ' '.repeat(length) + 'x',
+      (length) => '2023-05-01T14:01:02.' + '9'.repeat(length),
+    ];
+    for (const build of oversized) {
+      expect(parseXmlDateTime(build(1_000_000))).toBeNaN();
+      // A pattern that backs up over the long run at every position would take 64 x 64 times
+      // longer for 64 times the length.
+      const cost = await growth([15_625, 1_000_000], build, (text) => parseXmlDateTime(text));
+      expect(cost.ratio).toBeLessThan(proportional(64));
+    }
   });
 });
 
