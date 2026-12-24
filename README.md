@@ -165,7 +165,8 @@ without workouts. If nothing arrives, open the **Health** app, tap your picture,
 Rilling**, and switch on Workouts and Workout Routes.
 
 The app needs iOS 16 or later. Apple only lets an app onto an iPhone when it is signed with an
-Apple developer account, so getting it onto yours takes one of two routes.
+Apple account, so getting it onto yours takes one of three routes. (The website installed to the
+Home Screen needs none of this, and gets Apple Health through the export file.)
 
 ### With a Mac
 
@@ -225,6 +226,19 @@ from where it installs on your iPhone like any app. Two things to know first:
 
 Without the secrets the workflow only does the Simulator check, and says in its summary which
 secrets are missing.
+
+### Without a Mac and without the membership: sideloading
+
+Every run of the workflow also builds the app for a real iPhone and keeps it with the run as
+`Rilling-unsigned.ipa` (**Actions → iPhone app →** the latest run **→ Artifacts →
+rilling-iphone-unsigned**; GitHub keeps it for 30 days). An iPhone will not open that file as it
+is: it has to be signed first. Sideloading tools such as AltStore or Sideloadly do that from a
+Windows PC or a Mac with a free Apple ID and put the app on the iPhone. Such an install lasts
+seven days, then the tool has to sign it again, and you hand the tool your Apple ID to do it.
+
+**Not tried.** In particular it depends on the tool whether the permission to read Apple Health
+survives the signing. Without it, Connect Apple Health says that Health could not be read, and
+everything else (files, Strava, the map) works as on the website.
 
 The app keeps its runs in its own storage, separate from Safari and from the website installed
 to the Home Screen. To move over, save a backup there (**Settings → Save a backup**) and add

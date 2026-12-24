@@ -1,7 +1,8 @@
 # The iPhone app (ios/), built on a Mac in the cloud: no Mac of your own needed.
 #
 #   simulator   every push that touches the app: builds it for the iOS Simulator, starts it there
-#               and has a UI test connect Apple Health and read workouts from it.
+#               and has a UI test connect Apple Health and read workouts from it. Then builds
+#               the app for a real iPhone, unsigned, and keeps that file with the run.
 #   testflight  optional: a signed build, uploaded to TestFlight, from where it installs on your
 #               iPhone. Runs on pushes to main and from "Run workflow", and only when the four
 #               secrets below exist. See "iPhone app" in the README.
@@ -185,6 +186,60 @@ jobs:
             smoke.log
             pictures/*.png
           retention-days: 7
+          if-no-files-found: ignore
+
+      # The app as it would go onto a real iPhone (with the map), built without an Apple
+      # account: it carries a local signature only, so an iPhone will not open it as it is.
+      # It shows that the build for a real device works, and it is the file that sideloading
+      # tools sign with your own Apple ID (see "The iPhone app" in the README).
+      - name: Build for a real iPhone (not signed)
+        if: ${{ !cancelled() }}
+        run: |
+          npx vite build > /dev/null
+          npx cap sync ios > /dev/null
+          ARCHIVE="$RUNNER_TEMP/Rilling-unsigned.xcarchive"
+          archive() {
+            xcodebuild archive \
+              -project ios/App/App.xcodeproj \
+              -scheme App \
+              -configuration Release \
+              -destination 'generic/platform=iOS' \
+              -archivePath "$ARCHIVE" \
+              CODE_SIGN_IDENTITY=- \
+              AD_HOC_CODE_SIGNING_ALLOWED=YES \
+              "$@" > device.log 2>&1
+          }
+          # As the project is set up (automatic signing, no team); if Xcode insists on a team
+          # for that, with signing set to manual.
+          if archive; then
+            echo "archived with the project's signing settings"
+          else
+            grep -nE 'error:' device.log | cut -c1-300 | head -20
+            echo "::warning::The device build needed CODE_SIGN_STYLE=Manual"
+            rm -rf "$ARCHIVE"
+            archive CODE_SIGN_STYLE=Manual || { grep -nE 'error:|fatal' device.log | cut -c1-300 | head -60; tail -n 40 device.log | cut -c1-300; exit 1; }
+          fi
+          grep -E 'ARCHIVE SUCCEEDED' device.log
+          APP="$ARCHIVE/Products/Applications/App.app"
+          # The permissions the build carries; Apple Health must be among them.
+          codesign -d --entitlements - "$APP" 2> /dev/null | tee entitlements.txt | head -30
+          grep -q 'com.apple.developer.healthkit' entitlements.txt \
+            && echo "Health entitlement: present in the device build" \
+            || echo "::warning::Health entitlement not found in the device build"
+          test -f "$APP/PrivacyInfo.xcprivacy" && echo "privacy manifest: in the app" \
+            || echo "::warning::PrivacyInfo.xcprivacy is not in the app"
+          mkdir -p ipa/Payload
+          cp -R "$APP" ipa/Payload/
+          (cd ipa && zip -qry ../Rilling-unsigned.ipa Payload)
+          ls -lh Rilling-unsigned.ipa
+          sleep 5
+
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: rilling-iphone-unsigned
+          path: Rilling-unsigned.ipa
+          retention-days: 30
           if-no-files-found: ignore
 
   # Secrets cannot be read in a job's `if`, so "are they all there?" becomes an output.
