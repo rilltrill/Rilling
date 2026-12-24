@@ -1,20 +1,30 @@
 import XCTest
 
-/// The build check, end to end, in the iOS Simulator: starts the app, connects Apple Health
-/// through Apple's own permission sheet, and waits for territory drawn from workouts that were
-/// read out of Health by the native plugin.
+/// The build check, end to end, in the iOS Simulator, in two parts.
 ///
-/// The workouts are samples the app saves itself when started with RILLING_SAMPLE_WORKOUTS=1
-/// (see SampleWorkouts in native/health): two runs round a block each, and a treadmill run.
+/// 1. The app as it ships: Connect Apple Health, Apple's own permission sheet (reading only),
+///    and the app's answer to a Health app that holds no workouts.
+/// 2. The same app started with RILLING_SAMPLE_WORKOUTS=1, which lets a Simulator build save
+///    three sample workouts to Health first (see SampleWorkouts in native/health): two runs
+///    round a block each, and a treadmill run. The test then waits for territory drawn from
+///    workouts that the native plugin read back out of Health.
 final class SmokeTest: XCTestCase {
     private let app = XCUIApplication(bundleIdentifier: "io.github.rilltrill.rilling")
 
     override func setUp() {
-        continueAfterFailure = false
+        // The second part runs even when the first found something wrong: one run of this
+        // check on a cloud Mac should tell as much as it can.
+        continueAfterFailure = true
     }
 
     func testReadsWorkoutsFromAppleHealth() {
-        app.launchEnvironment["RILLING_SAMPLE_WORKOUTS"] = "1"
+        readOnlyRequest()
+        app.terminate()
+        sampleWorkouts()
+    }
+
+    /// Part 1: what a real iPhone does. Nothing is written, so only reading is asked for.
+    private func readOnlyRequest() {
         app.launch()
 
         // The page inside the shell.
@@ -28,35 +38,65 @@ final class SmokeTest: XCTestCase {
         picture("1-welcome")
         press(connect)
 
-        // Apple's permission sheet.
-        guard let everything = find(["Turn On All", "Turn All On", "Turn All Categories On"], within: 90) else {
-            picture("2-no-permission-sheet")
-            XCTFail("Apple's permission sheet did not come up.\n\(everywhere())")
+        guard allowEverything(picture: "2-permission-read-only") else { return }
+        print("SMOKE: reading allowed (read-only request)")
+
+        // The Simulator's Health app is empty: the app says so instead of showing nothing.
+        let nothing = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "label CONTAINS[c] %@", "showed Rilling no workouts"))
+            .firstMatch
+        if nothing.waitForExistence(timeout: 120) {
+            print("SMOKE: the app read an empty Health and said so")
+        } else {
+            XCTFail("After allowing, the app did not report on the (empty) Health.\n\(app.debugDescription)")
+        }
+        picture("3-empty-health")
+    }
+
+    /// Part 2: sample workouts in Health, read through the plugin, become territory.
+    private func sampleWorkouts() {
+        app.launchEnvironment["RILLING_SAMPLE_WORKOUTS"] = "1"
+        app.launch()
+
+        // Connected in part 1, the app reads Health by itself when it starts; saving the samples
+        // needs a second permission, so Apple's sheet comes up again. If part 1 never connected,
+        // the button is still there to press.
+        let connect = app.buttons["Connect Apple Health"]
+        let deadline = Date().addingTimeInterval(240)
+        var sheetUp = false
+        var pressed = false
+        while Date() < deadline {
+            if find(["Turn On All", "Turn All On", "Turn All Categories On"], within: 2) != nil {
+                sheetUp = true
+                break
+            }
+            if !pressed, connect.exists {
+                press(connect)
+                pressed = true
+            }
+        }
+        guard sheetUp, allowEverything(picture: "4-permission-samples") else {
+            if !sheetUp {
+                picture("4-no-permission-sheet")
+                XCTFail("Apple's permission sheet did not come up for the sample workouts.\n\(everywhere())")
+            }
             return
         }
-        print("SMOKE: the permission sheet is up")
-        everything.tap()
-        picture("2-permission")
-        guard let allow = find(["Allow"], within: 20) else {
-            XCTFail("No Allow button on the permission sheet.\n\(everywhere())")
-            return
-        }
-        allow.tap()
-        print("SMOKE: reading allowed")
+        print("SMOKE: reading and saving samples allowed")
 
         // Two outdoor runs make two loops; the treadmill run claims nothing.
         let territory = app.descendants(matching: .any)
             .matching(NSPredicate(format: "label CONTAINS[c] %@", "2 loops from 2 runs"))
             .firstMatch
         guard territory.waitForExistence(timeout: 240) else {
-            picture("3-no-territory")
+            picture("5-no-territory")
             XCTFail("No territory from the workouts in Health.\n\(app.debugDescription)")
             return
         }
         print("SMOKE: territory drawn from workouts read out of Apple Health")
-        // Let the map settle on the new ground before the picture.
+        // Let the page settle on the new ground before the picture.
         Thread.sleep(forTimeInterval: 8)
-        picture("3-territory")
+        picture("5-territory")
 
         // The Apple Health card under Add runs says what Health has shown.
         let add = app.buttons["Add runs"]
@@ -70,8 +110,26 @@ final class SmokeTest: XCTestCase {
             } else {
                 print("SMOKE: (the Apple Health card did not show its count)")
             }
-            picture("4-add-runs")
+            picture("6-add-runs")
         }
+    }
+
+    /// Apple's permission sheet: switch everything on, then Allow. False when it did not work.
+    private func allowEverything(picture name: String) -> Bool {
+        guard let everything = find(["Turn On All", "Turn All On", "Turn All Categories On"], within: 90) else {
+            picture("\(name)-missing")
+            XCTFail("Apple's permission sheet did not come up.\n\(everywhere())")
+            return false
+        }
+        print("SMOKE: the permission sheet is up")
+        everything.tap()
+        picture(name)
+        guard let allow = find(["Allow"], within: 20) else {
+            XCTFail("No Allow button on the permission sheet.\n\(everywhere())")
+            return false
+        }
+        allow.tap()
+        return true
     }
 
     /// Taps the middle of something on the page. (For what a web view shows, XCUITest knows the

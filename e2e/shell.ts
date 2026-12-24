@@ -97,6 +97,11 @@ export async function asIPhoneApp(page: Page, workouts: ShellWorkout[] = []): Pr
       add(workout: ShellWorkout) {
         localStorage.setItem(key, JSON.stringify([...load(), workout]));
       },
+      /** The route of a workout that is in Health already arrives (the watch hands it over). */
+      attachRoute(id: string, route: ShellWorkout['route']) {
+        const all = load().map((w) => (w.id === id ? { ...w, route } : w));
+        localStorage.setItem(key, JSON.stringify(all));
+      },
       /** iOS opens the app with an address. */
       open(url: string) {
         const callbackId = shell.listeners.appUrlOpen;
@@ -143,6 +148,7 @@ export async function asIPhoneApp(page: Page, workouts: ShellWorkout[] = []): Pr
             })),
           };
         },
+        keepAwake: () => ({}),
       },
       App: {
         // A listener is kept, not answered: the native side calls it when something happens.
@@ -215,7 +221,9 @@ export async function asIPhoneApp(page: Page, workouts: ShellWorkout[] = []): Pr
       name: 'RillingHealth',
       methods: [
         ...always,
-        ...['available', 'requestAccess', 'changes', 'route'].map((n) => method(n, 'promise')),
+        ...['available', 'requestAccess', 'changes', 'route', 'keepAwake'].map((n) =>
+          method(n, 'promise'),
+        ),
       ],
     },
     { name: 'App', methods: always },
@@ -234,6 +242,21 @@ export async function saveToHealth(page: Page, workout: ShellWorkout): Promise<v
   await page.evaluate(
     (w) => (window as unknown as { __shell: { add(w: unknown): void } }).__shell.add(w),
     workout,
+  );
+}
+
+/** The route of a workout that Health already lists arrives after the workout itself. */
+export async function attachRoute(
+  page: Page,
+  id: string,
+  route: NonNullable<ShellWorkout['route']>,
+): Promise<void> {
+  await page.evaluate(
+    ([i, r]) =>
+      (
+        window as unknown as { __shell: { attachRoute(i: unknown, r: unknown): void } }
+      ).__shell.attachRoute(i, r),
+    [id, route] as const,
   );
 }
 

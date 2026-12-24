@@ -8,7 +8,14 @@ import {
   subline,
   territoryHa,
 } from './helpers';
-import { asIPhoneApp, healthWorkout, openWithAddress, saveToHealth, shell } from './shell';
+import {
+  asIPhoneApp,
+  attachRoute,
+  healthWorkout,
+  openWithAddress,
+  saveToHealth,
+  shell,
+} from './shell';
 
 /*
  * The page as it runs inside the iPhone app (see shell.ts for what stands in for the app):
@@ -112,6 +119,38 @@ test('a run finished later is picked up, and nothing is read twice', async ({ pa
   await expect(toast(page, 'Apple Health: 1 run added')).toBeVisible();
   const calls = (await shell(page)).calls;
   expect(calls.filter((c) => c === 'RillingHealth.route')).toHaveLength(1);
+});
+
+test('a workout that is in Health before its route waits for it', async ({ page }) => {
+  // A run that ended half an hour ago: the watch has handed over the workout, not yet its route.
+  const run = block(0, { start: new Date(Date.now() - 45 * 60_000).toISOString() });
+  const route = run.route!;
+  delete run.route;
+  await asIPhoneApp(page, [run]);
+  await openApp(page);
+  await page.getByRole('button', { name: 'Connect Apple Health' }).click();
+
+  // Not written off as a run without a route, and the empty screen says what is going on.
+  await expect(
+    toast(page, /nothing new yet\. One recent workout has no route in Health so far/),
+  ).toBeVisible();
+  await expect(
+    page.getByText('Apple Health has a recent workout without its route so far.', { exact: false }),
+  ).toBeVisible();
+  await openSection(page, 'Add runs');
+  const card = page.locator('.card', {
+    has: page.getByRole('heading', { name: 'Apple Health', exact: true }),
+  });
+  await expect(card).toContainText('One recent workout is in Health without its route so far.');
+  await expect(page.locator('.card', { hasText: /^Apple Health ·/ })).toHaveCount(0);
+
+  // The route arrives. Health's list of workouts does not change, yet the next start finds it.
+  await attachRoute(page, run.id, route);
+  await page.reload();
+  await expect(subline(page)).toHaveText('1 loop from 1 run');
+  await expect(toast(page, 'Apple Health: 1 run added')).toBeVisible();
+  const calls = (await shell(page)).calls;
+  expect(calls.filter((c) => c === 'RillingHealth.keepAwake')).toHaveLength(2);
 });
 
 test('a run deleted here stays deleted until everything is read again', async ({ page }) => {

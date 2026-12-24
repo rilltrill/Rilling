@@ -17,12 +17,14 @@ createRoot(document.getElementById('root')!).render(
   </StrictMode>,
 );
 
-// One after the other: each may start a job of its own (a sync, a read), and there is one
-// progress bar. Apple Health only exists in the iPhone app; elsewhere `initHealth` does nothing.
+// One after the other: each may start a job of its own (a read, a sync), and there is one
+// progress bar. Apple Health goes first: it is read on the iPhone itself and takes a moment,
+// while Strava's sync waits on the network for as long as the network likes. Apple Health only
+// exists in the iPhone app; elsewhere `initHealth` does nothing.
 void init()
-  .then(() => initStrava())
-  .catch((err: unknown) => console.error('Strava could not be started', err))
   .then(() => initHealth())
-  .catch((err: unknown) => console.error('Apple Health could not be started', err));
+  .catch((err: unknown) => console.error('Apple Health could not be started', err))
+  .then(() => initStrava())
+  .catch((err: unknown) => console.error('Strava could not be started', err));
 
 registerOffline();

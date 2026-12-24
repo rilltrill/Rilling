@@ -83,6 +83,8 @@ export interface HealthStatus {
   withRoute: number;
   /** How many were outdoor runs, walks, hikes or rides: the ones that should have a route. */
   outdoor: number;
+  /** Recent outdoor workouts whose route has not reached Health yet; asked for again. */
+  waiting: number;
   /** A message for the user when the last read failed. */
   error: string | null;
 }
@@ -152,6 +154,7 @@ let state: AppState = {
     seen: 0,
     withRoute: 0,
     outdoor: 0,
+    waiting: 0,
     error: null,
   },
 };

@@ -48,6 +48,8 @@ export interface HealthRoute {
   segments: HealthRouteSegment[];
   /** The workout is no longer in Health. */
   missing?: boolean;
+  /** Health could not hand this route over just now (segments is empty then). */
+  unreadable?: boolean;
 }
 
 export interface HealthPlugin {
@@ -62,6 +64,8 @@ export interface HealthPlugin {
   changes(options: { anchor?: string; limit: number }): Promise<HealthChanges>;
   /** The GPS route of one workout; no segments when it has none. */
   route(options: { id: string }): Promise<HealthRoute>;
+  /** Keep the screen from locking while a long read runs (Health is shut on a locked iPhone). */
+  keepAwake(options: { on: boolean }): Promise<void>;
 }
 
 export const Health = registerPlugin<HealthPlugin>('RillingHealth');

@@ -105,6 +105,7 @@ export function SettingsPanel() {
   const persistent = useApp((s) => s.persistent);
   const storageError = useApp((s) => s.storageError);
   const stravaConnected = useApp((s) => s.strava.connected);
+  const healthConnected = useApp((s) => s.health.connected);
   const [use, setUse] = useState<StorageUse | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const restoreInput = useRef<HTMLInputElement>(null);
@@ -289,6 +290,12 @@ export function SettingsPanel() {
           <p className="note">
             Strava stays connected, so the runs synced from it come back at the next sync. To keep
             them away, disconnect first under Add runs &rarr; Strava.
+          </p>
+        )}
+        {confirmDelete && healthConnected && (
+          <p className="note">
+            Apple Health stays connected, so its workouts are read again the next time you open
+            Rilling. To keep them away, disconnect first under Add runs &rarr; Apple Health.
           </p>
         )}
         <div className="row">

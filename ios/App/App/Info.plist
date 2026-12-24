@@ -41,6 +41,12 @@
 	<string>Rilling shows where you are on the map when you tap the location button. Your position is not stored or sent anywhere.</string>
 	<key>NSHealthShareUsageDescription</key>
 	<string>Rilling reads your workouts and their GPS routes to draw the ground you have run around. They are only read, and they stay on this iPhone.</string>
+	<key>NSHealthUpdateUsageDescription</key>
+	<string>Rilling does not save anything to Apple Health. It only reads your workouts and their routes.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>Rilling does not use the camera itself. iOS asks because the file picker for adding runs also offers to take a photo or video; runs come from files, so choose a file instead.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Rilling does not use the microphone itself. iOS asks because the file picker for adding runs also offers to record a video; runs come from files, so choose a file instead.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

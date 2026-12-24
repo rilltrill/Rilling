@@ -62,11 +62,21 @@ export function HealthSection() {
           ? 'Reading…'
           : read
             ? `Last read ${relativeTimeText(health.lastCheckAt!, Date.now())}.`
-            : 'Not read yet.'}{' '}
+            : health.seen > 0
+              ? 'The first read is not finished; Check now carries on.'
+              : 'Not read yet.'}{' '}
         {health.seen > 0 &&
           `Health has shown ${count(health.seen)} so far, ${health.withRoute.toLocaleString()} with a route.`}
       </p>
       {health.error && <p className="error-text">{health.error}</p>}
+      {!health.checking && health.waiting > 0 && (
+        <p className="note">
+          {health.waiting === 1
+            ? 'One recent workout is in Health without its route so far.'
+            : `${health.waiting.toLocaleString()} recent workouts are in Health without their routes so far.`}{' '}
+          A route can arrive a little after its workout; Rilling asks again each time it reads.
+        </p>
+      )}
       {read && !health.checking && health.seen === 0 && (
         <p className="note">
           <strong>Health showed Rilling no workouts.</strong> Either there are none yet, or reading
@@ -96,14 +106,15 @@ export function HealthSection() {
       <p className="fineprint">
         Rilling reads Health each time you open it or come back to it, so a run you have just
         finished is here a moment after your watch has handed it to the iPhone. Workouts are only
-        read, and nothing leaves this iPhone. A run you delete here is not read again.
+        read, and nothing leaves this iPhone. A run you delete here is not read again, and a workout
+        you delete in Health stays here until you delete it here too.
       </p>
       <details className="more">
         <summary>More</summary>
         <p>
           <strong>Read everything again</strong> goes through the whole Health history once more.
-          Runs that are here already are recognised and left alone; runs you deleted here come back.
-          Use it after switching on Workout Routes, or to undo a deletion.
+          Runs that are here already are recognised and left alone; runs you deleted here come back
+          if Health still has them. Use it after switching on Workout Routes, or to undo a deletion.
         </p>
         <div className="row">
           <button

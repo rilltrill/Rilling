@@ -97,12 +97,6 @@ jobs:
           print(udid)')
           echo "UDID=$UDID" >> "$GITHUB_ENV"
 
-      # The Simulator's Health app is empty, so the check lets the app save three sample
-      # workouts there first (debug builds for the Simulator only). Saving needs this line.
-      - name: Let the Simulator build save sample workouts
-        run: |
-          /usr/libexec/PlistBuddy -c "Add :NSHealthUpdateUsageDescription string 'Build check only: saves sample workouts in the Simulator.'" ios/App/App/Info.plist
-
       - name: Build (Debug, simulator)
         run: |
           xcodebuild \
@@ -130,10 +124,12 @@ jobs:
           xcrun simctl install "$UDID" build/Build/Products/Debug-iphonesimulator/App.app
           echo "installed"
 
-      # A UI test taps through the app like a person would: Connect Apple Health, Apple's
-      # permission sheet, and then waits for territory from the workouts in Health.
+      # A UI test taps through the app like a person would. First the app as it ships: Connect
+      # Apple Health, Apple's permission sheet (reading only), and an empty Health. Then the
+      # same build is allowed to save three sample workouts to the Simulator's Health (debug
+      # builds for the Simulator only), and the test waits for territory from them.
       - name: Connect Apple Health and read workouts (UI test)
-        timeout-minutes: 20
+        timeout-minutes: 25
         run: |
           brew install xcodegen > /dev/null 2>&1 || brew install xcodegen
           xcodegen --spec ios/SmokeTest/project.yml --project ios/SmokeTest > /dev/null
@@ -217,8 +213,11 @@ jobs:
             echo "::notice title=TestFlight not set up::Missing secrets: ${missing[*]} (see \"iPhone app\" in the README)"
           fi
 
-  # Signs with the App Store Connect key alone: Xcode makes the certificate and the profile
-  # itself ("cloud signing"), so there is no certificate file to export from a Mac.
+  # Signs with the App Store Connect key alone: Xcode makes the distribution certificate and
+  # the profile itself ("cloud signing"), so there is no certificate file to export from a Mac.
+  #
+  # NOT YET RUN FOR REAL: this job needs a paid Apple developer account, which the build check
+  # does not have. It follows Apple's documented flow, but expect to adjust it at the first run.
   testflight:
     name: Signed build to TestFlight
     needs: [signing-check]
@@ -257,6 +256,9 @@ jobs:
           echo -n "$KEY_BASE64" | base64 --decode > "$RUNNER_TEMP/keys/AuthKey_${KEY_ID}.p8"
           echo "KEY_PATH=$RUNNER_TEMP/keys/AuthKey_${KEY_ID}.p8" >> "$GITHUB_ENV"
 
+      # The archive gets a local ("ad hoc") signature only, the way Xcode Cloud builds one. A
+      # development signature would need an iPhone registered with the account and a private
+      # key that lives on this throw-away Mac; the real signature is made at the export below.
       - name: Archive (Release)
         run: |
           xcodebuild archive \
@@ -265,14 +267,19 @@ jobs:
             -configuration Release \
             -destination 'generic/platform=iOS' \
             -archivePath "$RUNNER_TEMP/Rilling.xcarchive" \
-            -allowProvisioningUpdates \
-            -authenticationKeyPath "$KEY_PATH" \
-            -authenticationKeyID "$KEY_ID" \
-            -authenticationKeyIssuerID "$ISSUER_ID" \
+            CODE_SIGN_STYLE=Automatic \
             DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
+            CODE_SIGN_IDENTITY=- \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES \
             CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
             > "$RUNNER_TEMP/archive.log" 2>&1 || { grep -nE 'error:|fatal' "$RUNNER_TEMP/archive.log" | head -60; tail -n 60 "$RUNNER_TEMP/archive.log"; exit 1; }
           grep -E 'ARCHIVE SUCCEEDED' "$RUNNER_TEMP/archive.log"
+          # The export signs with the permissions it finds in the archived app: without the
+          # Health one, the app on the iPhone could not read Apple Health at all.
+          APP="$RUNNER_TEMP/Rilling.xcarchive/Products/Applications/App.app"
+          codesign -d --entitlements - "$APP" 2> /dev/null | tee "$RUNNER_TEMP/entitlements.txt" | head -40
+          grep -q 'com.apple.developer.healthkit' "$RUNNER_TEMP/entitlements.txt" \
+            || { echo "::error::The archived app does not carry the Apple Health permission"; exit 1; }
 
       - name: Sign for the App Store and upload to TestFlight
         run: |

@@ -895,6 +895,12 @@ interface IngestOptions {
    * deleted count as still here, so that the next automatic read does not bring them back.
    */
   keepDeleted?: boolean;
+  /**
+   * For a job in several parts: do not work the territory out again after this part. The caller
+   * does it once, with `refreshTerritory`, when the last part is in. (Each refresh replays every
+   * run that comes after the new ones; a long history a page at a time would do that per page.)
+   */
+  deferTerritory?: boolean;
 }
 
 /** What one job brought in, added up over its parts. See `IngestOptions.tally`. */
@@ -1005,12 +1011,14 @@ async function runIngest(
   let summary: ImportSummary | null = null;
   try {
     summary = await job.promise;
-    // Nothing left that "Cancel" could stop.
-    cancelCurrent = null;
-    if (getState().job) {
-      setState({ job: { label: 'Merging territory', done: 0, total: 0, cancellable: false } });
+    if (!options.deferTerritory) {
+      // Nothing left that "Cancel" could stop.
+      cancelCurrent = null;
+      if (getState().job) {
+        setState({ job: { label: 'Merging territory', done: 0, total: 0, cancellable: false } });
+      }
+      await refreshTerritory();
     }
-    await refreshTerritory();
   } catch (err) {
     console.error(`${options.title} failed`, err);
     toast(`${options.title} failed: ${message(err)}`, 'error');
@@ -1618,10 +1626,21 @@ export async function exportGeoJSON(): Promise<void> {
 }
 
 /** Delete every run and everything derived from it. Settings stay. */
+const wipeListeners: (() => void)[] = [];
+
+/**
+ * For a source that keeps a place of its own (Apple Health's bookmark): called when "Delete all
+ * runs" empties the app, before anything is removed, so that the source can start over.
+ */
+export function onDeleteEverything(listener: () => void): void {
+  wipeListeners.push(listener);
+}
+
 export async function deleteEverything(): Promise<void> {
   // An import or sync that is still running must not put runs back after this.
   abandonJob();
   loopsJob?.cancel();
+  for (const listener of wipeListeners) listener();
   // While Strava stays connected its runs come back at the next sync. What was decided about
   // them (not counted, closed by hand, type corrected) must still hold then.
   const s = getState();

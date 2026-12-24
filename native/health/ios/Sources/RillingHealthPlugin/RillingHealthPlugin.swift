@@ -2,12 +2,13 @@ import Capacitor
 import CoreLocation
 import Foundation
 import HealthKit
+import UIKit
 
 /// Reads workouts and their GPS routes from Apple Health and hands them to the web app, which
 /// finds the loops. Reading only: this plugin never writes to Health, and nothing it reads leaves
 /// the phone.
 ///
-/// The web side is src/sources/health/ (its `HealthPlugin` interface lists these four methods).
+/// The web side is src/sources/health/ (its `HealthPlugin` interface lists these methods).
 @objc(RillingHealthPlugin)
 public class RillingHealthPlugin: CAPPlugin, CAPBridgedPlugin {
     public let identifier = "RillingHealthPlugin"
@@ -16,7 +17,8 @@ public class RillingHealthPlugin: CAPPlugin, CAPBridgedPlugin {
         CAPPluginMethod(name: "available", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "requestAccess", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "changes", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "route", returnType: CAPPluginReturnPromise)
+        CAPPluginMethod(name: "route", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "keepAwake", returnType: CAPPluginReturnPromise)
     ]
 
     /// Only used after `HKHealthStore.isHealthDataAvailable()` said yes.
@@ -66,13 +68,23 @@ public class RillingHealthPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
-    /// Nothing: Rilling never writes to Health. The one exception is the build check in the
-    /// Simulator (see `SampleWorkouts`), which is not compiled into a build for a real iPhone.
-    private static var writeTypes: Set<HKSampleType> {
+    /// Nothing (nil): Rilling never writes to Health. The one exception is the build check in
+    /// the Simulator (see `SampleWorkouts`), which is not compiled into a build for a real iPhone.
+    private static var writeTypes: Set<HKSampleType>? {
         #if DEBUG && targetEnvironment(simulator)
         if SampleWorkouts.wanted { return SampleWorkouts.types }
         #endif
-        return []
+        return nil
+    }
+
+    /// Keeps the screen from locking (`on`: true) while a long first read is under way: Health
+    /// cannot be read on a locked iPhone, and Auto-Lock would cut a read of some minutes short.
+    @objc func keepAwake(_ call: CAPPluginCall) {
+        let on = call.getBool("on") ?? false
+        DispatchQueue.main.async {
+            UIApplication.shared.isIdleTimerDisabled = on
+            call.resolve()
+        }
     }
 
     /// The workouts saved to Health since `anchor` (a bookmark from an earlier call; none for
