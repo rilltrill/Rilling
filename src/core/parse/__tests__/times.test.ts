@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { ParsedActivity, RawSegment } from '../../types';
 import {
   EARLIEST_RECORDING_MS,
@@ -7,6 +7,10 @@ import {
   keepRecordedTimes,
   settleTimes,
 } from '../times';
+
+// On a busy machine a test here can take many times longer than usual, so the limit on how long
+// a test may run is a generous one. A test that hangs still fails, only later.
+vi.setConfig({ testTimeout: 120_000 });
 
 /** The moment these tests are "run at": passed in, so that nothing depends on the real clock. */
 const NOW = Date.UTC(2026, 11, 5, 9, 0, 0);

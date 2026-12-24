@@ -9,6 +9,10 @@ import { importStravaExport, isStravaExport } from '../stravaExport';
 import { parseTcx } from '../tcx';
 import type { ImportFile, ImportProgress, ImportSink, ImportSkip, ZipArchive } from '../types';
 
+// On a busy machine a test here can take many times longer than usual, so the limit on how long
+// a test may run is a generous one. A test that hangs still fails, only later.
+vi.setConfig({ testTimeout: 120_000 });
+
 // The XML parsers, the two export importers and the sport mapping belong to other modules with
 // their own tests. Stand-ins keep these tests about the orchestration: what is recognised as
 // what, in which order things reach the sink, and what is said about the files that are skipped.

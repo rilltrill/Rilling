@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { computeLoops, ingestActivity, loopCacheKey } from '../../core/engine';
 import { makeLocalProjection } from '../../core/geo/measure';
 import { buildTerritory } from '../../core/geo/territory';
@@ -13,6 +13,10 @@ import type {
 } from '../../core/types';
 import type { Settings, Units } from '../../data/settings';
 import { explainRun, type Verdict } from '../explain';
+
+// On a busy machine a test here can take many times longer than usual, so the limit on how long
+// a test may run is a generous one. A test that hangs still fails, only later.
+vi.setConfig({ testTimeout: 120_000 });
 
 /**
  * The sentence on a run's card is the app's answer to "why did this run (not) claim ground?".

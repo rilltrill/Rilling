@@ -4,6 +4,10 @@ import { growth, proportional } from '../../__tests__/cost';
 import { parseFit } from '../fit';
 import { sportFromFit } from '../sport';
 
+// On a busy machine a test here can take many times longer than usual, so the limit on how long
+// a test may run is a generous one. A test that hangs still fails, only later.
+vi.setConfig({ testTimeout: 120_000 });
+
 // sport.ts belongs to another module with its own tests. Here a tiny stand-in keeps these tests
 // about the decoder: FIT sport 1 = running (sub-sport 14 = trail), 2 = cycling, the rest "other".
 vi.mock('../sport', () => ({

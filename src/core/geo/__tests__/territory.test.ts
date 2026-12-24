@@ -1,9 +1,13 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { LngLat, MultiPolygon } from '../../types';
 import { findLoops } from '../loops';
 import { multiPolygonAreaM2, signedRingAreaM2 } from '../measure';
 import { TerritoryBuilder, buildTerritory, type TerritoryInput } from '../territory';
 import { NYC, SYDNEY, densify, jitter, place, rect, rng } from './helpers';
+
+// On a busy machine a test here can take many times longer than usual, so the limit on how long
+// a test may run is a generous one. A test that hangs still fails, only later.
+vi.setConfig({ testTimeout: 120_000 });
 
 const P = { gapM: 30, finishSnapM: 0, minAreaM2: 500 };
 

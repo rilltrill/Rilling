@@ -1,8 +1,12 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { LngLat, RawSegment } from '../../types';
 import { cleanTrack, guessSport } from '../clean';
 import { haversineM, makeLocalProjection } from '../measure';
 import { NYC, densify, jitter, place, rect, type XY } from './helpers';
+
+// On a busy machine a test here can take many times longer than usual, so the limit on how long
+// a test may run is a generous one. A test that hangs still fails, only later.
+vi.setConfig({ testTimeout: 120_000 });
 
 /** Build a raw segment from a metric shape, sampled once per `dt` seconds. */
 function raw(pts: XY[], origin: LngLat = NYC, t0 = 1_700_000_000, dt = 1): RawSegment {

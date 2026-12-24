@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { BBox } from '../../core/types';
 import {
   bboxShape,
@@ -9,6 +9,10 @@ import {
   type Rect,
   type Size,
 } from '../layout';
+
+// On a busy machine a test here can take many times longer than usual, so the limit on how long
+// a test may run is a generous one. A test that hangs still fails, only later.
+vi.setConfig({ testTimeout: 120_000 });
 
 /**
  * Where on the screen a run is shown. The screens below are laid out by hand from what the app

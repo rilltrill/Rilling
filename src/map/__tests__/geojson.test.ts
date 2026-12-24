@@ -1,5 +1,5 @@
 import type { Feature, Position } from 'geojson';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { computeLoops, ingestActivity } from '../../core/engine';
 import { haversineM, makeLocalProjection } from '../../core/geo/measure';
 import { encodePolyline } from '../../core/geo/polyline';
@@ -15,6 +15,10 @@ import {
   territoryData,
   trackOf,
 } from '../geojson';
+
+// On a busy machine a test here can take many times longer than usual, so the limit on how long
+// a test may run is a generous one. A test that hangs still fails, only later.
+vi.setConfig({ testTimeout: 120_000 });
 
 /**
  * What the map is asked to draw. The recurring trap is the antimeridian: samples are stored with

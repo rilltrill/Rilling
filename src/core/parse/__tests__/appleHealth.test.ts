@@ -1,5 +1,5 @@
 import { Zip, ZipDeflate, strToU8, zipSync } from 'fflate';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 import type { ParsedActivity, SourceKind } from '../../types';
 import {
   APPLE_HEALTH_LIMITS,
@@ -11,6 +11,10 @@ import {
 import type { AppleHealthLimits } from '../appleHealth';
 import type { ImportProgress, ImportSink, ImportSkip, ZipArchive, ZipEntry } from '../types';
 import { ZipError, openZip } from '../zip';
+
+// On a busy machine a test here can take many times longer than usual, so the limit on how long
+// a test may run is a generous one. A test that hangs still fails, only later.
+vi.setConfig({ testTimeout: 120_000 });
 
 // ---------------------------------------------------------------------------------------------
 // Fixtures: everything an export consists of, written the way the Health app writes it

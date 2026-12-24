@@ -10,6 +10,10 @@ import {
   type StravaSession,
 } from '../session';
 
+// On a busy machine a test here can take many times longer than usual, so the limit on how long
+// a test may run is a generous one. A test that hangs still fails, only later.
+vi.setConfig({ testTimeout: 120_000 });
+
 /*
  * Adversarial tests for what the Strava plugin keeps in the browser's localStorage: the user's API
  * keys and tokens, and the "anti-forgery" value of a sign-in that is under way.

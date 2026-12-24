@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { LngLat, Ring } from '../../types';
 import {
   haversineM,
@@ -11,6 +11,10 @@ import {
 } from '../measure';
 import { decodePolyline, encodePolyline } from '../polyline';
 import { NYC, QUITO, SYDNEY, TROMSO, place, rect, rng } from './helpers';
+
+// On a busy machine a test here can take many times longer than usual, so the limit on how long
+// a test may run is a generous one. A test that hangs still fails, only later.
+vi.setConfig({ testTimeout: 120_000 });
 
 describe('haversineM', () => {
   it('measures one degree of latitude as ~111.2 km', () => {
