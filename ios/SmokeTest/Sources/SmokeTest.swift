@@ -99,8 +99,13 @@ final class SmokeTest: XCTestCase {
         picture("5-territory")
 
         // The Apple Health card under Add runs says what Health has shown.
-        let add = app.buttons["Add runs"]
-        if add.waitForExistence(timeout: 10) {
+        // (A button that can be "pressed in" is not listed among the plain buttons.)
+        let add = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "label == %@", "Add runs"))
+            .firstMatch
+        if !add.waitForExistence(timeout: 10) {
+            print("SMOKE: (no Add runs button found)")
+        } else {
             press(add)
             let shown = app.descendants(matching: .any)
                 .matching(NSPredicate(format: "label CONTAINS[c] %@", "Health has shown 3 workouts so far, 2 with a route"))
