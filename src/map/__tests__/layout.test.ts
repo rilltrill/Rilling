@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import type { BBox } from '../../core/types';
 import {
+  MIN_ROOM_PX,
   bboxShape,
   freeRect,
+  leavesRoom,
   marginFor,
   paddingChanged,
   paddingFor,
@@ -244,6 +246,88 @@ describe('paddingFor', () => {
       left: 24,
       right: 24,
     });
+  });
+});
+
+describe('leavesRoom', () => {
+  const size = { width: 375, height: 667 };
+
+  it('wants a little room left across and down, and no more than that', () => {
+    expect(leavesRoom(size, { top: 24, bottom: 24, left: 24, right: 24 })).toBe(true);
+    // A strip 52 pixels high with its margins off: 24 pixels to draw in.
+    expect(leavesRoom(size, { top: 256, bottom: 387, left: 24, right: 24 })).toBe(true);
+    expect(
+      leavesRoom(size, { top: 256, bottom: 667 - 256 - MIN_ROOM_PX, left: 24, right: 24 }),
+    ).toBe(true);
+    expect(
+      leavesRoom(size, { top: 256, bottom: 667 - 256 - MIN_ROOM_PX + 1, left: 24, right: 24 }),
+    ).toBe(false);
+    expect(leavesRoom(size, { top: 24, bottom: 24, left: 200, right: 160 })).toBe(false);
+    expect(leavesRoom(size, { top: 400, bottom: 400, left: 24, right: 24 })).toBe(false);
+  });
+
+  // The two screens on which a run used to be drawn behind its card: the patch was picked here
+  // and then turned down by the map, which had a stricter rule of its own.
+  it('accepts the low strip a long flat run is given on a 375x667 phone', () => {
+    const bounds = rect(10, 10, 365, 657);
+    const over = [
+      rect(10, 10, 217, 101),
+      rect(319, 10, 365, 100),
+      rect(319, 108, 365, 242),
+      rect(10, 294, 365, 587),
+      rect(10, 595, 365, 657),
+    ];
+    // Three kilometres along a canal and back on the other bank, 60 metres apart.
+    const canal = boxOf(50, 1);
+    expect(freeRect(bounds, over, bboxShape(canal))).toEqual(rect(10, 242, 365, 294));
+    const padding = paddingFor(size, bounds, over, canal);
+    expect(leavesRoom(size, padding)).toBe(true);
+    const drawn = shown(size, padding, 50, 1);
+    for (const o of over) expect(overlap(drawn, o), JSON.stringify(o)).toBe(false);
+    expect(drawn.right - drawn.left).toBeGreaterThan(300);
+  });
+
+  it('accepts the corridor beside a wide headline that a run straight north is given', () => {
+    const tall = { width: 360, height: 740 };
+    const bounds = rect(10, 10, 350, 730);
+    const over = [
+      rect(10, 10, 244, 101),
+      rect(304, 10, 350, 100),
+      rect(304, 108, 350, 242),
+      rect(10, 307, 350, 660),
+      rect(10, 668, 350, 730),
+    ];
+    const north = boxOf(0, 1);
+    expect(freeRect(bounds, over, bboxShape(north))).toEqual(rect(244, 10, 304, 307));
+    const padding = paddingFor(tall, bounds, over, north);
+    expect(leavesRoom(tall, padding)).toBe(true);
+    const drawn = shown(tall, padding, 0, 1);
+    for (const o of over) expect(overlap(drawn, o), JSON.stringify(o)).toBe(false);
+    expect(drawn.bottom - drawn.top).toBeGreaterThan(250);
+  });
+
+  it('holds for every padding worked out from a free patch, whatever lies where', () => {
+    const r = rng(23);
+    let answered = 0;
+    for (let round = 0; round < 400; round++) {
+      const obstacles: Rect[] = [];
+      const count = 1 + Math.floor(r() * 6);
+      for (let i = 0; i < count; i++) {
+        const left = Math.floor(r() * 390) - 20;
+        const top = Math.floor(r() * 844) - 20;
+        obstacles.push(
+          rect(left, top, left + 20 + Math.floor(r() * 360), top + 20 + Math.floor(r() * 500)),
+        );
+      }
+      const w = r() < 0.15 ? 0 : 0.05 + r() * 6;
+      const h = r() < 0.15 ? 0 : 0.05 + r() * 6;
+      const got = freeRect(PHONE_BOUNDS, obstacles, bboxShape(boxOf(w, h)));
+      const padding = paddingFor(PHONE, PHONE_BOUNDS, obstacles, boxOf(w, h));
+      if (!got) continue;
+      answered++;
+      expect(leavesRoom(PHONE, padding), JSON.stringify({ got, padding })).toBe(true);
+    }
+    expect(answered).toBeGreaterThan(250);
   });
 });
 

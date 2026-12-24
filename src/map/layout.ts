@@ -28,8 +28,13 @@ export interface Size {
   height: number;
 }
 
-/** Below this a free patch is no use: nothing fitted into it could be made out. */
-const MIN_USEFUL_PX = 48;
+/**
+ * The least room, across and down, that must be left to draw in once the margins are taken off.
+ * With less nothing fitted there could be made out. The search for a free patch and the map
+ * itself both go by this one number (see `leavesRoom`): a patch the search hands out is one the
+ * map accepts.
+ */
+export const MIN_ROOM_PX = 20;
 
 /** Used when so much of the map is covered that there is no free patch worth aiming for. */
 const FALLBACK_PADDING = 24;
@@ -51,6 +56,17 @@ export function bboxShape(bbox: BBox): { w: number; h: number } {
  */
 export function marginFor(width: number, height: number): number {
   return Math.round(Math.max(14, Math.min(44, Math.min(width, height) * 0.08)));
+}
+
+/**
+ * Whether a padding leaves enough of a map of this size to show something in. The map asks this
+ * before it uses a padding; every padding `paddingFor` works out from a free patch passes.
+ */
+export function leavesRoom(size: Size, padding: Padding): boolean {
+  return (
+    size.width - padding.left - padding.right >= MIN_ROOM_PX &&
+    size.height - padding.top - padding.bottom >= MIN_ROOM_PX
+  );
 }
 
 function overlaps(a: Rect, b: Rect): boolean {
@@ -90,20 +106,21 @@ export function freeRect(
   for (let i = 0; i < xs.length; i++) {
     for (let j = i + 1; j < xs.length; j++) {
       const w = xs[j]! - xs[i]!;
-      if (w < MIN_USEFUL_PX) continue;
+      if (w < MIN_ROOM_PX) continue;
       for (let k = 0; k < ys.length; k++) {
         for (let l = k + 1; l < ys.length; l++) {
           const h = ys[l]! - ys[k]!;
-          if (h < MIN_USEFUL_PX) continue;
+          const m = marginFor(w, h);
+          // Too narrow or too low to draw in once the margins are off.
+          if (w - 2 * m < MIN_ROOM_PX || h - 2 * m < MIN_ROOM_PX) continue;
           const rect = { left: xs[i]!, top: ys[k]!, right: xs[j]!, bottom: ys[l]! };
           if (inside.some((o) => overlaps(rect, o))) continue;
-          const m = marginFor(w, h);
           // How large the shape comes out in this patch. A shape with no width (a run straight
           // north and back) only needs height, and the other way round; a single point needs
           // neither, and simply gets the roomiest patch.
           const scale = Math.min(
-            shape.w > 0 ? Math.max(1, w - 2 * m) / shape.w : Infinity,
-            shape.h > 0 ? Math.max(1, h - 2 * m) / shape.h : Infinity,
+            shape.w > 0 ? (w - 2 * m) / shape.w : Infinity,
+            shape.h > 0 ? (h - 2 * m) / shape.h : Infinity,
           );
           const area = w * h;
           const better =

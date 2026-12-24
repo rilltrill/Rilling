@@ -5,7 +5,7 @@ import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url';
 import type { BBox, LngLat } from '../core/types';
 import type { MapTheme, ViewMode } from '../data/settings';
 import { EMPTY, type FeatureCollection } from './geojson';
-import type { Padding } from './layout';
+import { leavesRoom, type Padding } from './layout';
 import { LAP_OPACITY, TERRITORY_OPACITY, mix, territoryFill } from './shading';
 import { blankStyle, labelLayerId, loadBasemap, wantsBlankMap } from './style';
 
@@ -139,14 +139,18 @@ export class MapController {
   /** Called when it is known whether a real background map could be loaded. */
   onBasemap: (online: boolean) => void = () => undefined;
   onLocateError: (reason: 'denied' | 'unavailable') => void = () => undefined;
+  /** Called when the map has taken on a new size: the window was resized, a phone was turned. */
+  onResize: () => void = () => undefined;
 
   private data: MapData = { territory: EMPTY, loops: EMPTY, routes: EMPTY, selected: EMPTY };
   private appearance: MapAppearance;
   private basemapRequest = 0;
   private readonly geolocate: maplibregl.GeolocateControl;
   private destroyed = false;
-  /** True while the map still shows what `fit` last put there (nobody has moved it since). */
-  private fitIntact = false;
+  /** True while the map is where `fit` or `reveal` last put it: nobody has moved it since. */
+  private placed = false;
+  /** True while the map is being told its new size by us (see `catchUpWithSize`). */
+  private resizing = false;
 
   /** Throws when the browser cannot provide WebGL 2. */
   constructor(container: HTMLElement, appearance: MapAppearance) {
@@ -181,9 +185,16 @@ export class MapController {
     map.addControl(this.geolocate, 'top-right');
 
     map.on('style.load', () => this.ensureLayers());
-    // Only a drag, pinch or scroll carries the event that caused it: our own moves do not.
+    // Only a drag, pinch or key press carries the event that caused it: our own moves do not.
     map.on('movestart', (e) => {
-      if ((e as { originalEvent?: unknown }).originalEvent) this.fitIntact = false;
+      if ((e as { originalEvent?: unknown }).originalEvent) this.placed = false;
+    });
+    // A turn of the mouse wheel zooms without saying so there.
+    map.on('wheel', () => {
+      this.placed = false;
+    });
+    map.on('resize', () => {
+      if (!this.resizing) this.onResize();
     });
     map.on('click', (e) => {
       const metresPerPixel =
@@ -330,36 +341,61 @@ export class MapController {
     }
   }
 
-  /** Never let the padding eat the whole map (small windows, tall cards). */
+  /**
+   * The map hears of a new size (a window resized, a phone turned) a moment after the page does.
+   * A padding measured on the page as it is now must not be applied to the map as it was: that
+   * puts the run in the wrong place, or leaves no room at all. So before the map is asked to show
+   * something, it is told its size.
+   */
+  private catchUpWithSize(): void {
+    const container = this.map.getContainer();
+    const canvas = this.map.getCanvas();
+    if (
+      canvas.clientWidth === container.clientWidth &&
+      canvas.clientHeight === container.clientHeight
+    ) {
+      return;
+    }
+    // Whoever asked for this is fitting already: no need to tell them about the new size.
+    this.resizing = true;
+    try {
+      this.map.resize();
+    } finally {
+      this.resizing = false;
+    }
+  }
+
+  /**
+   * Never let the padding eat the whole map (small windows, tall cards). The rule is the one the
+   * layout goes by when it picks a free patch, so a patch it picked is never turned down here.
+   */
   private usable(padding: Padding): boolean {
-    const size = this.map.getContainer().getBoundingClientRect();
-    return (
-      padding.left + padding.right < size.width - 40 &&
-      padding.top + padding.bottom < size.height - 40
-    );
+    const container = this.map.getContainer();
+    return leavesRoom({ width: container.clientWidth, height: container.clientHeight }, padding);
   }
 
-  /** Show all of `bbox` inside the padding. `durationMs` 0 jumps there without animation. */
-  fit(bbox: BBox, padding: Padding, durationMs: number): void {
+  /**
+   * Show all of `bbox` inside the padding. `durationMs` 0 jumps there without animation. False
+   * when the map could not do it (no camera shows that much on a map this small).
+   */
+  fit(bbox: BBox, padding: Padding, durationMs: number): boolean {
     const [w, s, e, n] = bbox;
-    if (![w, s, e, n].every(Number.isFinite)) return;
-    this.map.fitBounds(
-      [
-        [w, Math.max(-85, s)],
-        [e, Math.min(85, n)],
-      ],
-      {
-        padding: this.usable(padding) ? padding : 24,
-        maxZoom: 16.5,
-        duration: durationMs,
-      },
-    );
-    this.fitIntact = true;
+    if (![w, s, e, n].every(Number.isFinite)) return false;
+    this.catchUpWithSize();
+    const bounds: [[number, number], [number, number]] = [
+      [w, Math.max(-85, s)],
+      [e, Math.min(85, n)],
+    ];
+    const room = { padding: this.usable(padding) ? padding : 24, maxZoom: 16.5 };
+    if (!this.map.cameraForBounds(bounds, room)) return false;
+    this.map.fitBounds(bounds, { ...room, duration: durationMs });
+    this.placed = true;
+    return true;
   }
 
-  /** Whether the map is still where `fit` last put it: nobody has dragged or zoomed it since. */
-  fitStands(): boolean {
-    return this.fitIntact;
+  /** Whether the map is still where `fit` or `reveal` last put it: nobody has moved it since. */
+  standsAsPlaced(): boolean {
+    return this.placed;
   }
 
   /**
@@ -372,6 +408,7 @@ export class MapController {
    *    and only `point` (the place that was tapped) is slid into view.
    */
   reveal(bbox: BBox, point: LngLat, padding: Padding): boolean {
+    this.catchUpWithSize();
     if (!this.usable(padding)) return false;
     const [w, s, e, n] = bbox;
     if (![w, s, e, n, point[0], point[1]].every(Number.isFinite)) return false;
@@ -389,10 +426,7 @@ export class MapController {
       (box.right - box.left) / (free.right - free.left),
       (box.bottom - box.top) / (free.bottom - free.top),
     );
-    if (tooBig > 1 && tooBig <= MAX_ZOOM_OUT_ON_TAP) {
-      this.fit(bbox, padding, 300);
-      return true;
-    }
+    if (tooBig > 1 && tooBig <= MAX_ZOOM_OUT_ON_TAP) return this.fit(bbox, padding, 300);
     if (tooBig > 1) {
       const p = this.map.project(point);
       box = { left: p.x, top: p.y, right: p.x, bottom: p.y };
@@ -401,20 +435,22 @@ export class MapController {
       lo < freeLo ? lo - freeLo : hi > freeHi ? hi - freeHi : 0;
     const dx = shift(box.left, box.right, free.left, free.right);
     const dy = shift(box.top, box.bottom, free.top, free.bottom);
+    // The view is the user's own, moved (if at all) only as far as the run needed. Until they
+    // move it again it can be put right the same way when the card grows or the phone is turned.
+    this.placed = true;
     if (Math.abs(dx) < 1 && Math.abs(dy) < 1) return false;
-    this.fitIntact = false;
     this.map.panBy([dx, dy], { duration: 300 });
     return false;
   }
 
   zoomBy(delta: number): void {
-    this.fitIntact = false;
+    this.placed = false;
     this.map.easeTo({ zoom: this.map.getZoom() + delta, duration: 250 });
   }
 
   /** Show (and follow) the user's position. Asks for permission the first time. */
   locate(): void {
-    this.fitIntact = false;
+    this.placed = false;
     this.geolocate.trigger();
   }
 }
