@@ -1,3 +1,4 @@
+import { App } from '@capacitor/app';
 import {
   abandonJob,
   beginJob,
@@ -11,8 +12,10 @@ import {
   territorySettled,
   updateJob,
 } from '../../data/actions';
+import { isNative } from '../../data/platform';
 import { getState, setState, toast, type StravaStatus } from '../../data/store';
 import {
+  APP_RETURN_ADDRESS,
   StravaError,
   authorizeUrl,
   exchangeCode,
@@ -88,6 +91,9 @@ function text(err: unknown): string {
 
 /** What to type into Strava's "create an API application" form for this copy of the app. */
 export function stravaSetupInfo(): { callbackDomain: string; website: string } {
+  // The iPhone app has no web address of its own. Strava accepts "localhost" for both fields,
+  // and sends the sign-in back to the app's own address (see APP_RETURN_ADDRESS).
+  if (isNative()) return { callbackDomain: 'localhost', website: 'http://localhost' };
   return { callbackDomain: location.hostname, website: redirectUri() };
 }
 
@@ -114,6 +120,15 @@ export function storedCredentials(): {
 export async function initStrava(): Promise<void> {
   publish();
   const handled = await handleRedirect();
+  if (isNative()) {
+    // In the iPhone app Strava's sign-in page opens in Safari and comes back by opening the app
+    // with its own address. (A sign-in that started the app is delivered once this listens.)
+    try {
+      await App.addListener('appUrlOpen', (event) => void handleAppUrl(event.url));
+    } catch (err) {
+      console.error('Cannot receive the way back from Strava', err);
+    }
+  }
   // Another tab may connect, sync or disconnect: keep this one's status honest.
   window.addEventListener('storage', (e) => {
     if (e.key === null || e.key.startsWith('rilling.strava')) publish();
@@ -208,41 +223,78 @@ async function clearExpired(): Promise<void> {
   });
 }
 
+/** Whether these are the values Strava adds to the address it sends a sign-in back to. */
+function isSignInReturn(params: URLSearchParams): boolean {
+  const state = params.get('state');
+  return (
+    !!state && state.startsWith(`${STATE_PREFIX}-`) && !!(params.get('code') || params.get('error'))
+  );
+}
+
 /** Returns true when this page load was Strava sending the browser back to us. */
 async function handleRedirect(): Promise<boolean> {
   const params = new URLSearchParams(location.search);
-  const state = params.get('state');
-  const code = params.get('code');
-  const error = params.get('error');
-  if (!state || !state.startsWith(`${STATE_PREFIX}-`) || (!code && !error)) return false;
+  if (!isSignInReturn(params)) return false;
+  const returned = new URLSearchParams(params);
 
   // Take the one-time code out of the address bar (and out of the history entry) straight away.
-  const scope = params.get('scope');
   for (const key of ['state', 'code', 'scope', 'error']) params.delete(key);
   const rest = params.toString();
   history.replaceState(null, '', location.pathname + (rest ? `?${rest}` : '') + location.hash);
+
+  await finishReturn(returned);
+  return true;
+}
+
+/**
+ * The iPhone app was opened by an address. Only Strava's way back is of interest, and only at
+ * the address the sign-in was sent to; the state check in `finishReturn` sees to it that a link
+ * made up by somebody else gets nowhere.
+ */
+async function handleAppUrl(address: string): Promise<void> {
+  let url: URL;
+  try {
+    url = new URL(address);
+  } catch {
+    return;
+  }
+  const expected = new URL(APP_RETURN_ADDRESS);
+  if (url.protocol !== expected.protocol || url.host !== expected.host) return;
+  if (url.pathname !== expected.pathname || !isSignInReturn(url.searchParams)) return;
+  // The app can be opened by a link on any web page. One that does not answer the sign-in
+  // started here is not worth a word (in a browser it would be shown a code to carry over).
+  if (loadPending()?.state !== url.searchParams.get('state')) return;
+  await finishReturn(url.searchParams);
+  await clearExpired();
+}
+
+/** Act on a sign-in that Strava sent back: complete it, call it off, or offer the code. */
+async function finishReturn(params: URLSearchParams): Promise<void> {
+  const state = params.get('state');
+  const code = params.get('code');
+  const error = params.get('error');
+  const scope = params.get('scope');
 
   const pending = loadPending();
   if (error || !code) {
     // Only the sign-in this browser started can be called off. Anybody can make a link that
     // says "cancelled"; it must not throw away a sign-in that is under way.
-    if (pending?.state !== state) return true;
+    if (pending?.state !== state) return;
     savePending(null);
     publish();
     toast('Strava sign-in was cancelled.', 'info');
-    return true;
+    return;
   }
   if (!pending || pending.state !== state) {
     // This window did not start the sign-in. That is what happens when the app is installed on an
     // iPhone home screen: Strava's page opens in Safari, which shares nothing with the installed
     // app. Offer the code for pasting into the app instead.
     publish({ strandedCode: `${code}.${state}` });
-    return true;
+    return;
   }
   savePending(null);
   setState({ panel: 'add' });
   await completeSignIn(code, scope);
-  return true;
 }
 
 async function completeSignIn(code: string, scope: string | null): Promise<void> {
@@ -320,7 +372,8 @@ export async function submitPastedCode(input: string): Promise<void> {
   let code = '';
   let state: string | null = null;
   let scope: string | null = null;
-  if (/^https?:\/\//i.test(raw)) {
+  // A whole address: the page Strava sent the browser to, or the app's own (see redirectUri).
+  if (/^(https?|rilling):\/\//i.test(raw)) {
     try {
       const params = new URL(raw).searchParams;
       code = params.get('code') ?? '';

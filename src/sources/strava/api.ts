@@ -1,3 +1,4 @@
+import { isNative } from '../../data/platform';
 import type { StravaActivity } from './convert';
 import { loadSession, patchSession, type StravaSession } from './session';
 
@@ -127,9 +128,19 @@ function has(list: StravaFault[], pattern: RegExp): boolean {
 // Sign-in
 // ---------------------------------------------------------------------------------------------
 
-/** Where Strava sends the browser back to: this page, without query or fragment. */
+/**
+ * The address the iPhone app is opened by (registered in ios/App/App/Info.plist). Strava accepts
+ * any address on "localhost" as the place to send a sign-in back to, whatever comes before the
+ * "://"; iOS then hands this one to the app instead of a browser.
+ */
+export const APP_RETURN_ADDRESS = 'rilling://localhost/strava';
+
+/**
+ * Where Strava sends the sign-in back to: this page, without query or fragment. The iPhone app
+ * is not a page with an address a browser could open, so there it is the app's own address.
+ */
 export function redirectUri(): string {
-  return location.origin + location.pathname;
+  return isNative() ? APP_RETURN_ADDRESS : location.origin + location.pathname;
 }
 
 export function authorizeUrl(clientId: string, state: string, askAgain = false): string {

@@ -1,5 +1,6 @@
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
 import type { Activity, ActivityLoops, Territory } from '../core/types';
+import { isNative } from './platform';
 
 /**
  * Everything the app knows lives in the browser, in IndexedDB:
@@ -225,6 +226,8 @@ export async function kvDelete(key: string): Promise<void> {
  * not at all; either way the app keeps working, so the answer is only used for display.
  */
 export async function requestPersistence(): Promise<boolean> {
+  // The app from the App Store keeps its data in its own space, which iOS does not clear.
+  if (isNative()) return true;
   try {
     if (!navigator.storage?.persist) return false;
     if (await navigator.storage.persisted()) return true;

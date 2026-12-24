@@ -940,6 +940,19 @@ function isOnFoot(sport: Sport | undefined): boolean {
 }
 
 /**
+ * The identifier of a workout from Apple Health, made of the instants (epoch milliseconds) it
+ * started and ended at. The iPhone app, which reads Health directly (src/sources/health), names
+ * its workouts the same way, so a workout that arrives both in an export file and straight from
+ * Health is one run, with one set of choices made about it.
+ */
+export function appleWorkoutId(startMs: number, endMs: number): string {
+  const start = Math.round(startMs / 1000).toString(36);
+  return Number.isFinite(endMs)
+    ? `workout-${start}-${Math.round(endMs / 1000).toString(36)}`
+    : `workout-${start}`;
+}
+
+/**
  * The activity for one workout. The identifier is made of the instants the workout started and
  * ended at. Those are the same in every export of the same phone (unlike the UTC offsets they are
  * printed with, and unlike the names of the route files, which follow the phone's time zone on the
@@ -956,10 +969,7 @@ function workoutActivity(workout: AppleWorkout, segments: RawSegment[]): ParsedA
     // A start in the year 1025 or 9999 (a damaged export) still identifies the workout, but it
     // is not when anything happened: the route's own times then say when, if it has any.
     if (isRecordingTimeMs(workout.startMs)) activity.startTime = workout.startMs;
-    const start = Math.round(workout.startMs / 1000).toString(36);
-    activity.sourceId = Number.isFinite(workout.endMs)
-      ? `workout-${start}-${Math.round(workout.endMs / 1000).toString(36)}`
-      : `workout-${start}`;
+    activity.sourceId = appleWorkoutId(workout.startMs, workout.endMs);
   }
   if (workout.durationS !== undefined) activity.durationS = workout.durationS;
   if (workout.distanceM !== undefined) activity.distanceM = workout.distanceM;

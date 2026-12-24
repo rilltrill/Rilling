@@ -1,3 +1,13 @@
+import { Capacitor } from '@capacitor/core';
+
+/**
+ * Whether this is the app from the App Store or TestFlight (the web app inside its native shell,
+ * see capacitor.config.ts) rather than the site in a browser or installed from one.
+ */
+export function isNative(): boolean {
+  return Capacitor.isNativePlatform();
+}
+
 /** iPhones and iPads. (An iPad introduces itself as a Mac, but no Mac has a touch screen.) */
 export function isIOS(): boolean {
   return (
@@ -11,6 +21,7 @@ export function isIOS(): boolean {
  * browser tab. iOS versions disagree about which of these signals they set, so any of them counts.
  */
 export function isInstalled(): boolean {
+  if (isNative()) return true;
   if ((navigator as Navigator & { standalone?: boolean }).standalone === true) return true;
   if (typeof matchMedia !== 'function') return false;
   return ['standalone', 'fullscreen', 'minimal-ui'].some(

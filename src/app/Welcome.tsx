@@ -1,10 +1,13 @@
 import { loadDemo, openPanel } from '../data/actions';
 import { useApp } from '../data/store';
+import { connectHealth } from '../sources/health';
 import { InstallHint } from './InstallHint';
 
 /** What a first-time visitor sees instead of an empty map. */
 export function Welcome() {
   const busy = useApp((s) => s.job !== null);
+  // The iPhone app can read Apple Health directly: one tap, and the whole history is in.
+  const health = useApp((s) => s.health.available && !s.health.connected);
   return (
     <section className="welcome glass" aria-label="Welcome">
       <h1>
@@ -19,8 +22,13 @@ export function Welcome() {
       </p>
       <InstallHint />
       <div className="welcome-actions">
-        <button className="btn primary" onClick={() => openPanel('add')}>
-          Add my runs
+        {health && (
+          <button className="btn primary" onClick={() => void connectHealth()} disabled={busy}>
+            Connect Apple Health
+          </button>
+        )}
+        <button className={health ? 'btn' : 'btn primary'} onClick={() => openPanel('add')}>
+          {health ? 'Add runs another way' : 'Add my runs'}
         </button>
         <button className="btn" onClick={() => void loadDemo()} disabled={busy}>
           Try it with demo runs

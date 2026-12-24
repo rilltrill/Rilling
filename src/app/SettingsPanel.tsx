@@ -9,6 +9,7 @@ import {
   updateSettings,
   type StorageUse,
 } from '../data/actions';
+import { isNative } from '../data/platform';
 import { MAX_GAP_M, MAX_MIN_AREA_M2, TERRITORY_COLORS } from '../data/settings';
 import { useApp } from '../data/store';
 import { SPORT_PLURAL, areaText, shortLengthText } from './format';
@@ -252,14 +253,10 @@ export function SettingsPanel() {
         <p>
           {runCount.toLocaleString()} run{runCount === 1 ? '' : 's'} on this device
           {use?.usedBytes ? `, using about ${megabytes(use.usedBytes)}` : ''}. Nothing is stored
-          anywhere else, so a backup file is the only copy that survives clearing your browser or
-          losing the phone.
+          anywhere else, so a backup file is the only copy that survives{' '}
+          {isNative() ? 'deleting the app' : 'clearing your browser'} or losing the phone.
         </p>
-        {storageError && (
-          <p className="error-text">
-            Storage is not working in this browser session: {storageError}
-          </p>
-        )}
+        {storageError && <p className="error-text">Storage is not working: {storageError}</p>}
         {persistent === false && !storageError && (
           <p className="fineprint">
             This browser has not promised to keep the data if the device runs low on space.

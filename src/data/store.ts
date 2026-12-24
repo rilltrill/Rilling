@@ -70,6 +70,21 @@ export interface StravaStatus {
   strandedCode: string | null;
 }
 
+/** Apple Health, read directly by the iPhone app (src/sources/health). */
+export interface HealthStatus {
+  /** True only in the iPhone app, on a device that has Apple Health. */
+  available: boolean;
+  connected: boolean;
+  checking: boolean;
+  lastCheckAt: number | null;
+  /** How many workouts Health has shown Rilling so far, of every kind. */
+  seen: number;
+  /** How many of them came with a GPS route. */
+  withRoute: number;
+  /** A message for the user when the last read failed. */
+  error: string | null;
+}
+
 export interface AppState {
   /** False until stored data has been read. */
   ready: boolean;
@@ -96,6 +111,7 @@ export interface AppState {
    */
   update: 'none' | 'ready' | 'reload';
   strava: StravaStatus;
+  health: HealthStatus;
 }
 
 let state: AppState = {
@@ -125,6 +141,15 @@ let state: AppState = {
     errorKind: null,
     awaitingCode: false,
     strandedCode: null,
+  },
+  health: {
+    available: false,
+    connected: false,
+    checking: false,
+    lastCheckAt: null,
+    seen: 0,
+    withRoute: 0,
+    error: null,
   },
 };
 

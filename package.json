@@ -12,18 +12,27 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "e2e": "playwright test",
+    "ios:sync": "vite build && cap sync ios",
+    "ios": "npm run ios:sync && cap open ios",
     "format": "prettier --write ."
   },
   "dependencies": {
+    "@capacitor/app": "^9.0.3",
+    "@capacitor/core": "^9.2.1",
+    "@capacitor/filesystem": "^9.0.0",
+    "@capacitor/ios": "^9.2.1",
+    "@capacitor/share": "^9.0.3",
     "@fontsource-variable/archivo": "^5.3.0",
     "clipper2-ts": "3.0.0",
     "fflate": "^0.8.3",
     "idb": "^8.0.4",
     "maplibre-gl": "^6.21.0",
     "react": "^19.3.1",
-    "react-dom": "^19.3.1"
+    "react-dom": "^19.3.1",
+    "rilling-health": "file:native/health"
   },
   "devDependencies": {
+    "@capacitor/cli": "^9.2.1",
     "@playwright/test": "^1.63.0",
     "@types/geojson": "^7946.0.16",
     "@types/node": "^26.6.11",

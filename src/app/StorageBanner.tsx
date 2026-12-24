@@ -3,7 +3,7 @@ import { exportBackup, retrySaving } from '../data/actions';
 import { useApp } from '../data/store';
 
 /**
- * Stays on screen for as long as the browser is not storing what the page shows: a toast that
+ * Stays on screen for as long as the device is not storing what the page shows: a toast that
  * fades after twenty seconds is easy to miss, and what is at stake is every run added since.
  */
 export function StorageBanner() {
@@ -16,8 +16,8 @@ export function StorageBanner() {
     <div className="update storage-warning glass" role="alert">
       <span>
         {runs
-          ? 'This browser is not saving your runs right now. A backup file keeps them safe.'
-          : 'This browser is not letting Rilling save anything right now.'}
+          ? 'Your runs are not being saved right now. A backup file keeps them safe.'
+          : 'Rilling cannot save anything on this device right now.'}
       </span>
       <button
         className="btn small"

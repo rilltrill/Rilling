@@ -18,7 +18,7 @@ import type {
   TerritoryInputRef,
   WorkerRequest,
 } from '../worker/protocol';
-import { MISSING_INPUT, inputSignature } from '../worker/protocol';
+import { MAX_SKIPS_KEPT, MISSING_INPUT, inputSignature } from '../worker/protocol';
 import {
   clearAll,
   kvGet,
@@ -31,7 +31,7 @@ import {
   type TerritoryCache,
 } from './db';
 import { download } from './download';
-import { isWideLayout } from './platform';
+import { isNative, isWideLayout } from './platform';
 import {
   SETTINGS_KEY,
   loadSettings,
@@ -506,7 +506,9 @@ export async function init(): Promise<void> {
     setState({ ready: true });
     warnStorage(
       err,
-      'Your browser is not letting Rilling store anything (private browsing, or storage is blocked or full). You can look around, but runs added now will be gone when this tab closes.',
+      isNative()
+        ? 'Rilling cannot store anything on this device right now (its storage may be full). You can look around, but runs added now will be gone when the app closes.'
+        : 'Your browser is not letting Rilling store anything (private browsing, or storage is blocked or full). You can look around, but runs added now will be gone when this tab closes.',
     );
     // Often it is only slow (a phone waking up, another tab letting go): look again by itself.
     unsaved.any = true;
@@ -882,6 +884,97 @@ interface IngestOptions {
    * so only what goes beyond it is announced.
    */
   heldBefore?: { ids: ReadonlySet<string>; areaM2: number };
+  /**
+   * For a job that hands its runs over in several parts (a long history read from Apple Health,
+   * page by page): the parts are added up here, and reported once, with `reportIngest`, when the
+   * last one is in.
+   */
+  tally?: IngestTally;
+  /**
+   * True for a source that reads by itself (Apple Health in the iPhone app): runs the user
+   * deleted count as still here, so that the next automatic read does not bring them back.
+   */
+  keepDeleted?: boolean;
+}
+
+/** What one job brought in, added up over its parts. See `IngestOptions.tally`. */
+export interface IngestTally {
+  /** How much ground the map showed before the first part. */
+  areaBefore: number;
+  hadRuns: boolean;
+  /** The runs the job brought in, to say afterwards which of them added ground. */
+  brought: Set<string>;
+  summary: ImportSummary;
+}
+
+export function beginTally(): IngestTally {
+  return {
+    areaBefore: getState().territory.areaM2,
+    hadRuns: getState().activities.length > 0,
+    brought: new Set(),
+    summary: {
+      added: 0,
+      replaced: 0,
+      duplicates: 0,
+      skipped: [],
+      skippedCount: 0,
+      withoutRoute: 0,
+      cancelled: false,
+    },
+  };
+}
+
+function addToTally(tally: IngestTally, part: ImportSummary): void {
+  const sum = tally.summary;
+  sum.added += part.added;
+  sum.replaced += part.replaced;
+  sum.duplicates += part.duplicates;
+  if (part.deleted) sum.deleted = (sum.deleted ?? 0) + part.deleted;
+  sum.skipped = [...sum.skipped, ...part.skipped].slice(0, MAX_SKIPS_KEPT);
+  sum.skippedCount += part.skippedCount;
+  sum.withoutRoute += part.withoutRoute;
+  sum.cancelled ||= part.cancelled;
+}
+
+/**
+ * Put up the report of what a job did and, when it added ground, the banner that says so. Called
+ * by `runIngest` for a job in one part; a job in several parts calls it itself at the end.
+ */
+export function reportIngest(
+  title: string,
+  tally: IngestTally,
+  held?: IngestOptions['heldBefore'],
+): void {
+  const { summary, brought } = tally;
+  setState({ importReport: { title, at: Date.now(), summary: { ...summary } } });
+  const territory = getState().territory;
+  // Runs that were only cleared for a while and are fetched again give back ground the map
+  // already showed: the banner is for what goes beyond that, and for the other runs.
+  const again = held ? [...brought].filter((id) => held.ids.has(id)).length : 0;
+  const gained = territory.areaM2 - Math.max(tally.areaBefore, held?.areaM2 ?? 0);
+  if (summary.added + summary.replaced > 0) {
+    // Only some of the runs that came in went round anything new: the banner counts those.
+    const { contributions } = getState();
+    const ids =
+      gained > 0.5
+        ? [...brought].filter(
+            (id) => !held?.ids.has(id) && (contributions.get(id)?.gainedM2 ?? 0) > 0,
+          )
+        : [];
+    if (gained > 0.5 && (ids.length || !held)) {
+      setState({
+        gain: {
+          areaM2: gained,
+          runs: ids.length,
+          imported: Math.max(ids.length, summary.added + summary.replaced - again),
+          ids,
+        },
+      });
+    }
+    if (!tally.hadRuns) focus(territory.bbox ? 'territory' : 'everything');
+    if (getState().persistent === null)
+      void requestPersistence().then((persistent) => setState({ persistent }));
+  }
 }
 
 /** Run one ingest job in the worker. Returns null when it failed (the user has been told). */
@@ -889,17 +982,14 @@ async function runIngest(
   request: IngestRequest,
   options: IngestOptions,
 ): Promise<ImportSummary | null> {
-  const before = getState().territory.areaM2;
-  const hadRuns = getState().activities.length > 0;
+  const tally = options.tally ?? beginTally();
   const epoch = ingestEpoch;
-  /** The runs this job brought in, to say afterwards which of them added ground. */
-  const brought = new Set<string>();
   const job = engine.ingest(request, {
     onProgress: updateJob,
     onActivities: (items) => {
       // After "Delete all runs" or a Strava sign-out, what this job still delivers is not wanted.
       if (epoch !== ingestEpoch) return undefined;
-      for (const item of items) brought.add(item.activity.id);
+      for (const item of items) tally.brought.add(item.activity.id);
       return applyIngested(items);
     },
   });
@@ -932,36 +1022,9 @@ async function runIngest(
   // Abandoned: the runs it brought were dropped, so there is nothing to report.
   if (!summary || epoch !== ingestEpoch) return null;
 
-  setState({ importReport: { title: options.title, at: Date.now(), summary } });
-  const territory = getState().territory;
-  // Runs that were only cleared for a while and are fetched again give back ground the map
-  // already showed: the banner is for what goes beyond that, and for the other runs.
-  const held = options.heldBefore;
-  const again = held ? [...brought].filter((id) => held.ids.has(id)).length : 0;
-  const gained = territory.areaM2 - Math.max(before, held?.areaM2 ?? 0);
-  if (summary.added + summary.replaced > 0) {
-    // Only some of the runs that came in went round anything new: the banner counts those.
-    const { contributions } = getState();
-    const ids =
-      gained > 0.5
-        ? [...brought].filter(
-            (id) => !held?.ids.has(id) && (contributions.get(id)?.gainedM2 ?? 0) > 0,
-          )
-        : [];
-    if (gained > 0.5 && (ids.length || !held)) {
-      setState({
-        gain: {
-          areaM2: gained,
-          runs: ids.length,
-          imported: Math.max(ids.length, summary.added + summary.replaced - again),
-          ids,
-        },
-      });
-    }
-    if (!hadRuns) focus(territory.bbox ? 'territory' : 'everything');
-    if (getState().persistent === null)
-      void requestPersistence().then((persistent) => setState({ persistent }));
-  }
+  addToTally(tally, summary);
+  // A job in several parts reports once, at its end.
+  if (!options.tally) reportIngest(options.title, tally, options.heldBefore);
   return summary;
 }
 
@@ -1022,7 +1085,7 @@ export async function importFiles(files: readonly File[]): Promise<void> {
   }
 }
 
-/** Used by source plugins (Strava) that fetch activities themselves. */
+/** Used by source plugins (Strava, Apple Health in the iPhone app) that fetch activities themselves. */
 export function ingestParsed(
   items: ParsedActivity[],
   source: SourceKind,
@@ -1032,8 +1095,9 @@ export function ingestParsed(
     kind: 'ingest',
     items,
     source,
-    // Only a Strava sync treats deleted runs as still here; a file is imported on purpose.
-    existing: existing(getState(), options.cachedAt !== undefined),
+    // Only a source that reads by itself treats deleted runs as still here; a file is imported
+    // on purpose.
+    existing: existing(getState(), options.cachedAt !== undefined || options.keepDeleted === true),
     params: getState().settings.loopParams,
     ...(options.cachedAt !== undefined ? { cachedAt: options.cachedAt } : {}),
   };
@@ -1268,6 +1332,10 @@ export async function exportBackup(): Promise<void> {
       'No backup was saved: the share sheet was closed before choosing where to put it.',
       'error',
     );
+    return;
+  }
+  if (how === 'failed') {
+    toast('No backup was saved: the file could not be handed to the share sheet.', 'error');
     return;
   }
   if (how === 'unsure') {
@@ -1536,6 +1604,10 @@ export async function exportGeoJSON(): Promise<void> {
     'application/geo+json',
   );
   if (how === 'cancelled') return;
+  if (how === 'failed') {
+    toast('The file could not be handed to the share sheet.', 'error');
+    return;
+  }
   if (synced) {
     toast(
       `The file lists your territory and the runs imported from files. ${synced.toLocaleString()} run${synced === 1 ? '' : 's'} synced from Strava ${synced === 1 ? 'is' : 'are'} not listed one by one (Strava's caching rule).`,

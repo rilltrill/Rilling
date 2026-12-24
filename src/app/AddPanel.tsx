@@ -10,6 +10,7 @@ import {
 import { isIOS } from '../data/platform';
 import { useApp } from '../data/store';
 import { relativeTimeText } from './format';
+import { HealthSection } from './HealthSection';
 import { IconUpload } from './icons';
 import { InstallHint } from './InstallHint';
 import { Sheet } from './Sheet';
@@ -69,7 +70,7 @@ function ImportReport() {
  * The everyday case once the history is in: one new run. Open for someone who has runs already;
  * folded away on a first visit, where the whole history further down is what is wanted.
  */
-function LatestRun({ open }: { open: boolean }) {
+function LatestRun({ open, health }: { open: boolean; health: boolean }) {
   return (
     <details className="more recipe" open={open}>
       <summary>Adding just your latest run</summary>
@@ -86,11 +87,18 @@ function LatestRun({ open }: { open: boolean }) {
         If your phone&rsquo;s browser does not show that button, asking it for the desktop version
         of the site may bring it up.
       </p>
-      <p className="fineprint">
-        Not on Strava? Apple&rsquo;s Fitness and Health apps cannot save a single workout as a file.
-        Repeat the Health export further down (it only adds the runs that are not here yet), or use
-        an app that saves a workout as a GPX or FIT file.
-      </p>
+      {health ? (
+        <p className="fineprint">
+          Recorded with an Apple Watch, or with an app that saves to Health? Then there is nothing
+          to do: Apple Health above brings the run in by itself.
+        </p>
+      ) : (
+        <p className="fineprint">
+          Not on Strava? Apple&rsquo;s Fitness and Health apps cannot save a single workout as a
+          file. Repeat the Health export further down (it only adds the runs that are not here yet),
+          or use an app that saves a workout as a GPX or FIT file.
+        </p>
+      )}
     </details>
   );
 }
@@ -100,13 +108,16 @@ export function AddPanel() {
   const busy = useApp((s) => s.job !== null);
   const demo = useApp((s) => hasDemo(s));
   const hasRuns = useApp((s) => s.activities.length > 0);
+  // The iPhone app reads Apple Health directly; everywhere else the export file is the way in.
+  const health = useApp((s) => s.health.available);
 
   return (
     <Sheet title="Add runs">
       <InstallHint />
+      <HealthSection />
       <section className="card">
         <h3>Files</h3>
-        <LatestRun open={hasRuns} />
+        <LatestRun open={hasRuns && !health} health={health} />
         <button className="dropzone" onClick={() => input.current?.click()} disabled={busy}>
           <IconUpload size={26} />
           <span className="dropzone-title">
@@ -160,28 +171,31 @@ export function AddPanel() {
         </p>
       </section>
 
-      <section className="card">
-        <h3>Apple Health and Fitness</h3>
-        <p>
-          Apple gives websites no way to read Fitness data directly, so workouts recorded with an
-          Apple Watch come in through Apple&rsquo;s own export:
-        </p>
-        <ol className="steps">
-          <li>
-            On your iPhone open <strong>Health</strong>, tap your picture (top right), then{' '}
-            <strong>Export All Health Data</strong>. It can take a few minutes.
-          </li>
-          <li>
-            Pick <strong>Save to Files</strong>, then choose that <code>export.zip</code> above.
-          </li>
-        </ol>
-        <p className="fineprint">
-          Only workout routes are read; the rest of the health archive is ignored and nothing leaves
-          the phone. Doing the export again later only adds the workouts that are not here yet. For
-          hands-off updates instead, let the Strava app import from Health (Strava → Settings →
-          Applications, Services, and Devices → Health → Automatic Uploads) and connect Strava here.
-        </p>
-      </section>
+      {!health && (
+        <section className="card">
+          <h3>Apple Health and Fitness</h3>
+          <p>
+            Apple gives websites no way to read Fitness data directly, so workouts recorded with an
+            Apple Watch come in through Apple&rsquo;s own export:
+          </p>
+          <ol className="steps">
+            <li>
+              On your iPhone open <strong>Health</strong>, tap your picture (top right), then{' '}
+              <strong>Export All Health Data</strong>. It can take a few minutes.
+            </li>
+            <li>
+              Pick <strong>Save to Files</strong>, then choose that <code>export.zip</code> above.
+            </li>
+          </ol>
+          <p className="fineprint">
+            Only workout routes are read; the rest of the health archive is ignored and nothing
+            leaves the phone. Doing the export again later only adds the workouts that are not here
+            yet. For hands-off updates instead, let the Strava app import from Health (Strava →
+            Settings → Applications, Services, and Devices → Health → Automatic Uploads) and connect
+            Strava here.
+          </p>
+        </section>
+      )}
 
       <section className="card">
         <h3>Demo</h3>

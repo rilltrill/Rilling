@@ -1,3 +1,4 @@
+import { isNative } from './platform';
 import { getState, setState } from './store';
 
 /**
@@ -43,8 +44,9 @@ function watch(worker: ServiceWorker | null): void {
 }
 
 export function registerOffline(): void {
-  // Only the built app: the development server serves modules a worker must never cache.
-  if (!import.meta.env.PROD || !('serviceWorker' in navigator)) return;
+  // Only the built app: the development server serves modules a worker must never cache. And not
+  // the iPhone app: its files are part of the app itself, and new versions come with app updates.
+  if (!import.meta.env.PROD || isNative() || !('serviceWorker' in navigator)) return;
   const sw = navigator.serviceWorker;
 
   // The first time ever, the new worker takes over a page nothing was in charge of: no reload.
