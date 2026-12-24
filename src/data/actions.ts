@@ -1,7 +1,15 @@
-import { compareByStart, hashString, loopCacheKey, mergeDecision, toLite } from '../core/keys';
+import {
+  compareByStart,
+  hashString,
+  isSameRun,
+  loopCacheKey,
+  mergeDecision,
+  toLite,
+} from '../core/keys';
 import type {
   Activity,
   ActivityContribution,
+  ActivityLite,
   ActivityLoops,
   ParsedActivity,
   SourceKind,
@@ -69,6 +77,11 @@ interface Decision {
 /** What tells one run from another without its route: when, how far and whereabouts. */
 type DeletedRun = Pick<Activity, 'startTime' | 'distanceM' | 'bbox'> & { startApprox?: true };
 
+/** The memory of a deleted run, in the form in which runs are compared (see `isSameRun`). */
+function deletedAsRun(id: string, note: DeletedRun): ActivityLite {
+  return { id, ...note, trackDetail: 'full', importedAt: 0 };
+}
+
 let decisions: Record<string, Decision> = {};
 let cancelCurrent: (() => void) | null = null;
 let focusSeq = 1;
@@ -100,28 +113,75 @@ const unsaved = { any: false, removed: new Set<string>(), cleared: false };
  */
 let loaded = false;
 
+/** What the user decided about a run by hand; a field is absent when it was not touched. */
+interface Choice {
+  excluded?: boolean;
+  forceClose?: boolean;
+  sport?: Sport;
+}
+
+/**
+ * What happened on the page while the stored library was unread. The page alone does not tell:
+ * a choice on a run may be the user's own or have come with a backup file, and a run may be
+ * there because the user added it or because a sync fetched it. Merging the page with what is
+ * stored (see `adoptStored`) goes by the difference.
+ */
+const meanwhile = {
+  /** Choices made by hand, by run: the newer word on a run that is stored as well. */
+  choices: new Map<string, Choice>(),
+  /** Runs a sync brought by itself. It could not know which runs had been deleted before. */
+  unasked: new Set<string>(),
+  /** Deleted runs were forgotten (Strava was disconnected): the stored notes go as well. */
+  forgotDeleted: false,
+  /** "Delete all runs" was used while Strava was connected, so its runs come back. */
+  syncedReturn: false,
+};
+
+/**
+ * Note how a run came onto the page while the stored library was unread: fetched by a sync
+ * (`unasked`) or put there by the user, and in place of which run, if any.
+ */
+function arrivedMeanwhile(id: string, replaces: string | undefined, unasked: boolean): void {
+  if (loaded) return;
+  // A run the user put there stays one the user put there, whatever copy of it a sync brings.
+  const onPurpose = replaces !== undefined && !meanwhile.unasked.has(replaces);
+  if (replaces !== undefined && replaces !== id) {
+    // What was chosen about the copy that gave way is now chosen about this one.
+    const choice = meanwhile.choices.get(replaces);
+    if (choice) meanwhile.choices.set(id, choice);
+    meanwhile.choices.delete(replaces);
+    meanwhile.unasked.delete(replaces);
+  }
+  if (unasked && !onPurpose) meanwhile.unasked.add(id);
+  else meanwhile.unasked.delete(id);
+}
+
 /**
  * Write to the database, but never let a storage failure take the app down: the session carries on
  * in memory and the user is told that nothing is being saved. `removes` names the runs the write
- * deletes ('all' for everything), so that a failed deletion can be made good later.
+ * deletes ('all' for everything) and `replaced` those it takes out because a better copy of the
+ * same run is put in, so that a failed deletion can be made good later.
  */
 async function persist(
   write: () => Promise<void>,
   removes: readonly string[] | 'all' = [],
+  replaced: readonly string[] = [],
 ): Promise<void> {
-  const owe = () => {
+  const owe = (ids: readonly string[] | 'all') => {
     unsaved.any = true;
-    if (removes === 'all') {
+    if (ids === 'all') {
       unsaved.cleared = true;
       unsaved.removed.clear();
     } else {
-      for (const id of removes) unsaved.removed.add(id);
+      for (const id of ids) unsaved.removed.add(id);
     }
   };
   if (!loaded) {
     // Nothing is written before the stored library has been read: this change stays owed, and
-    // is saved with everything else once reading works (see `adoptStored`).
-    owe();
+    // is saved with everything else once reading works (see `adoptStored`). A copy that gave
+    // way to a better one is not owed as a deletion: what is stored under its name is the same
+    // run, and is merged with the copy on the page like any other.
+    owe(removes);
     await catchUp();
     return;
   }
@@ -129,7 +189,7 @@ async function persist(
     await write();
   } catch (err) {
     console.error('Storage write failed', err);
-    owe();
+    owe(removes === 'all' ? removes : [...removes, ...replaced]);
     warnStorage(
       err,
       'Your browser refused to save data (storage full or private browsing). Runs added now will be gone when this tab closes.',
@@ -211,59 +271,155 @@ function adoptWhenIdle(): void {
 
 /**
  * Storage could not be read when the app started and can be now: bring in what is stored, and
- * merge it with what was added to the page in the meantime, by the rules any import follows. A
- * stored run keeps what the user decided about it, whichever copy of its route is kept.
+ * merge it with what was added to the page in the meantime, by the rules any import follows.
+ *
+ *  - Of two copies of a run the better one is kept, whichever side it is on.
+ *  - What was decided about a stored run holds, whichever copy is kept; what the user chose by
+ *    hand on the page since is the newer word and goes on top.
+ *  - A run that was deleted stays deleted: one deleted before does not come back because a sync
+ *    fetched it while the page knew nothing (only because the user imported it again), and one
+ *    deleted on the page since goes from what is stored as well.
+ *  - In the end the runs and the notes kept about them (`decisions`) say the same.
  */
 async function adoptStored(): Promise<void> {
   const stored = await loadAll();
   const storedDecisions = (await kvGet<Record<string, Decision>>('decisions')) ?? {};
-  if (unsaved.cleared) {
-    // "Delete all runs" was used in the meantime: that goes for what is stored as well.
-    loaded = true;
-    return;
-  }
   const s = getState();
-  // What was decided in this session is the newer word.
-  decisions = { ...storedDecisions, ...decisions };
-  const kept = stored.activities.filter((a) => !unsaved.removed.has(a.id));
-  const byId = new Map(kept.map((a) => [a.id, a]));
+  const params = s.settings.loopParams;
+  const byId = new Map<string, Activity>();
   const loops = new Map<string, ActivityLoops>();
-  for (const l of stored.loops) if (byId.has(l.activityId)) loops.set(l.activityId, l);
-  const known = kept.map(toLite);
-  for (const mine of s.activities) {
-    const lite = toLite(mine);
-    const same = byId.get(mine.id);
-    let next: Activity;
-    if (same && mine.cachedAt !== undefined && same.cachedAt !== undefined) {
-      // A synced run fetched afresh: the new copy, as a sync would have refreshed it in place.
-      next = { ...withChoicesOf(mine, same), importedAt: same.importedAt };
-    } else {
-      const decision = mergeDecision(lite, known);
-      if (decision.action === 'skip') continue;
-      if (decision.action === 'replace') {
-        const old = byId.get(decision.existingId);
-        next = old ? withChoicesOf(mine, old) : mine;
-        if (old && old.id !== mine.id) {
-          byId.delete(old.id);
-          loops.delete(old.id);
-          unsaved.removed.add(old.id);
-        }
-        const at = known.findIndex((k) => k.id === decision.existingId);
-        if (at >= 0) known.splice(at, 1);
-      } else {
-        next = withDecision(mine);
-      }
-      known.push(lite);
+  let notes: Record<string, Decision>;
+
+  if (unsaved.cleared) {
+    // "Delete all runs" was used in the meantime: that goes for what is stored as well. As after
+    // any "Delete all", what was decided about synced runs holds for when a sync brings them
+    // back (see `deleteEverything`), unless something else was decided here since.
+    const returning = new Set(
+      meanwhile.syncedReturn
+        ? stored.activities.filter((a) => a.cachedAt !== undefined).map((a) => a.id)
+        : [],
+    );
+    const kept = Object.fromEntries(
+      Object.entries(storedDecisions).filter(([id, d]) => returning.has(id) && !d.removed),
+    );
+    notes = notesOver(kept);
+    for (const mine of s.activities) {
+      // A run that a sync has brought back already takes them, as it would have then.
+      const d = kept[mine.id];
+      const next = withChoice(d ? withChoices(mine, d) : mine, meanwhile.choices.get(mine.id));
+      byId.set(next.id, next);
+      const found = s.loops.get(mine.id);
+      if (found && found.key === loopCacheKey(next, params)) loops.set(next.id, found);
     }
-    byId.set(next.id, next);
-    const found = s.loops.get(mine.id);
-    // Loops are kept only while they belong to the run as it now stands (closed by hand or not).
-    if (found && found.key === loopCacheKey(next, s.settings.loopParams)) loops.set(next.id, found);
-    else loops.delete(next.id);
+  } else {
+    const before = meanwhile.forgotDeleted
+      ? Object.fromEntries(Object.entries(storedDecisions).filter(([, d]) => !d.removed))
+      : storedDecisions;
+    notes = notesOver(before);
+    const deletedBefore = Object.entries(before).flatMap(([id, d]) =>
+      d.removed ? [deletedAsRun(id, d.removed)] : [],
+    );
+    // Runs the user deleted on the page since go from what is stored as well, under whichever
+    // name they are stored there (the watch's file here, the same workout from Strava there).
+    const deletedSince = [...unsaved.removed].flatMap((id) => {
+      const note = decisions[id]?.removed;
+      return note ? [deletedAsRun(id, note)] : [];
+    });
+    for (const a of stored.activities) {
+      if (unsaved.removed.has(a.id)) continue;
+      const lite = toLite(a);
+      if (deletedSince.some((gone) => isSameRun(gone, lite))) {
+        unsaved.removed.add(a.id);
+        continue;
+      }
+      byId.set(a.id, a);
+    }
+    for (const l of stored.loops) if (byId.has(l.activityId)) loops.set(l.activityId, l);
+    const known = [...byId.values()].map(toLite);
+    for (const mine of s.activities) {
+      const lite = toLite(mine);
+      if (
+        meanwhile.unasked.has(mine.id) &&
+        deletedBefore.some((gone) => gone.id === mine.id || isSameRun(gone, lite))
+      ) {
+        // Fetched by a sync that could not know the run had been deleted: left out now, as a
+        // sync leaves it out when the page knows.
+        continue;
+      }
+      const choice = meanwhile.choices.get(mine.id);
+      const same = byId.get(mine.id);
+      let next: Activity;
+      if (same && mine.cachedAt !== undefined && same.cachedAt !== undefined) {
+        // A synced run fetched afresh: the new copy, as a sync would have refreshed it in place.
+        next = { ...withChoicesOf(mine, same), importedAt: same.importedAt };
+      } else {
+        const decision = mergeDecision(lite, known);
+        if (decision.action === 'skip') {
+          // The stored copy is as good and stays. Only what the user chose about the run on the
+          // page is taken over from here.
+          const kept = byId.get(decision.existingId);
+          if (!kept || !choice) continue;
+          next = kept;
+        } else if (decision.action === 'replace') {
+          const old = byId.get(decision.existingId);
+          next = old ? withChoicesOf(mine, old) : mine;
+          if (old && old.id !== mine.id) {
+            byId.delete(old.id);
+            loops.delete(old.id);
+            unsaved.removed.add(old.id);
+          }
+          const at = known.findIndex((k) => k.id === decision.existingId);
+          if (at >= 0) known.splice(at, 1);
+          known.push(lite);
+        } else {
+          // Not stored. What was decided about it before it was cleared away (a synced run, a
+          // week old) still holds, as it does when a sync brings such a run back.
+          const d = before[mine.id];
+          next = d && !d.removed ? withChoices(mine, d) : mine;
+          known.push(lite);
+        }
+      }
+      next = withChoice(next, choice);
+      byId.set(next.id, next);
+      // Loops are kept only while they belong to the run as it now stands (closed by hand or not).
+      const key = loopCacheKey(next, params);
+      const fit = [next.id === mine.id ? s.loops.get(mine.id) : undefined, loops.get(next.id)].find(
+        (l) => l?.key === key,
+      );
+      if (fit) loops.set(next.id, fit);
+      else loops.delete(next.id);
+    }
   }
-  const selectedId = s.selectedId !== null && byId.has(s.selectedId) ? s.selectedId : null;
-  setState({ activities: sortActivities([...byId.values()]), loops, selectedId });
+
+  decisions = agreeing(notes, byId.values());
+  setState({
+    activities: sortActivities([...byId.values()]),
+    loops,
+    selectedId: s.selectedId !== null && byId.has(s.selectedId) ? s.selectedId : null,
+    // "New ground" was said of a page that did not know the stored runs: it may not be new.
+    gain: unsaved.cleared || !stored.activities.length ? s.gain : null,
+  });
   loaded = true;
+  meanwhile.choices.clear();
+  meanwhile.unasked.clear();
+  meanwhile.forgotDeleted = false;
+  meanwhile.syncedReturn = false;
+}
+
+/**
+ * The notes of this session laid over the stored ones. What the user decided here by hand is
+ * the newer word. What merely came with a backup file gives way to what is stored, as at any
+ * restore. And a deletion noted before is not overruled by a choice: only by the run itself, put
+ * back on the page on purpose (see `agreeing`).
+ */
+function notesOver(before: Readonly<Record<string, Decision>>): Record<string, Decision> {
+  const out = { ...before };
+  for (const [id, d] of Object.entries(decisions)) {
+    const stored = before[id];
+    const byHand = d.removed ? unsaved.removed.has(id) : meanwhile.choices.has(id);
+    if (!stored || (byHand && (d.removed || !stored.removed))) out[id] = d;
+  }
+  return out;
 }
 
 /** Try once more to save everything, at the user's request. True when storage is whole again. */
@@ -402,7 +558,7 @@ function existing(s: AppState = getState(), withDeleted = false): ExistingActivi
     const here = new Set(s.activities.map((a) => a.id));
     for (const [id, decision] of Object.entries(decisions)) {
       if (!decision.removed || here.has(id)) continue;
-      list.push({ id, ...decision.removed, trackDetail: 'full', importedAt: 0, removed: true });
+      list.push({ ...deletedAsRun(id, decision.removed), removed: true });
     }
   }
   return list;
@@ -426,14 +582,39 @@ function unmarkDeleted(ids: readonly string[]): void {
  * from scratch, with everything Strava lists.
  */
 export function forgetDeletedRuns(): void {
+  // The notes in storage are not known yet: they are dropped when it is read.
+  if (!loaded) meanwhile.forgotDeleted = true;
   unmarkDeleted(Object.keys(decisions));
 }
 
-function saveDecision(activity: Activity): void {
+/** The user's choices as a run carries them, in the form in which they are kept apart from it. */
+function decisionOf(activity: Activity): Decision {
   const d: Decision = {};
   if (activity.excluded) d.excluded = true;
   if (activity.forceClose) d.forceClose = true;
   if (activity.sportEdited) d.sport = activity.sport;
+  return d;
+}
+
+/**
+ * The notes kept about runs, made to say what the runs that are here say themselves: a run that
+ * is here carries its choices, and is not a deleted one.
+ */
+function agreeing(
+  notes: Readonly<Record<string, Decision>>,
+  activities: Iterable<Activity>,
+): Record<string, Decision> {
+  const out = { ...notes };
+  for (const a of activities) {
+    const d = decisionOf(a);
+    if (Object.keys(d).length) out[a.id] = d;
+    else delete out[a.id];
+  }
+  return out;
+}
+
+function saveDecision(activity: Activity): void {
+  const d = decisionOf(activity);
   const next = { ...decisions };
   if (Object.keys(d).length) next[activity.id] = d;
   else delete next[activity.id];
@@ -819,20 +1000,41 @@ async function applyLoops(items: ActivityLoops[]): Promise<void> {
  * copy of the same run.
  */
 function withChoicesOf(activity: Activity, from: Activity): Activity {
+  return withChoices(activity, decisionOf(from));
+}
+
+/** `activity` with these choices in place of any it carried itself. */
+function withChoices(activity: Activity, d: Decision): Activity {
   const next = { ...activity };
   delete next.excluded;
   delete next.forceClose;
-  if (from.excluded) next.excluded = true;
-  if (from.forceClose) next.forceClose = true;
-  if (from.sportEdited) {
-    next.sport = from.sport;
+  if (d.excluded) next.excluded = true;
+  if (d.forceClose) next.forceClose = true;
+  if (d.sport) {
+    next.sport = d.sport;
     next.sportGuessed = false;
     next.sportEdited = true;
   }
   return next;
 }
 
-async function applyIngested(items: IngestedActivity[]): Promise<void> {
+/** `activity` with what the user chose by hand put on top of what it carries. */
+function withChoice(activity: Activity, choice: Choice | undefined): Activity {
+  if (!choice) return activity;
+  const next = { ...activity };
+  if (choice.excluded === true) next.excluded = true;
+  else if (choice.excluded === false) delete next.excluded;
+  if (choice.forceClose === true) next.forceClose = true;
+  else if (choice.forceClose === false) delete next.forceClose;
+  if (choice.sport !== undefined) {
+    next.sport = choice.sport;
+    next.sportGuessed = false;
+    next.sportEdited = true;
+  }
+  return next;
+}
+
+async function applyIngested(items: IngestedActivity[], unasked: boolean): Promise<void> {
   const s = getState();
   const params = s.settings.loopParams;
   const byId = new Map(s.activities.map((a) => [a.id, a]));
@@ -852,6 +1054,7 @@ async function applyIngested(items: IngestedActivity[]): Promise<void> {
     }
     // A run we have no copy of may still carry an earlier decision (see `Decision`).
     activity = held ? withChoicesOf(activity, held) : withDecision(activity);
+    arrivedMeanwhile(activity.id, item.replaces, unasked);
     byId.set(activity.id, activity);
     put.push(activity);
     if (item.loops) {
@@ -867,7 +1070,7 @@ async function applyIngested(items: IngestedActivity[]): Promise<void> {
   setState({ activities: sortActivities([...byId.values()]), loops });
   // A deleted run that arrives from a file again was imported on purpose: it is wanted again.
   unmarkDeleted(put.filter((a) => a.cachedAt === undefined).map((a) => a.id));
-  await persist(() => writeActivities(put, remove, putLoops), remove);
+  await persist(() => writeActivities(put, remove, putLoops), [], remove);
 }
 
 type IngestRequest = Extract<WorkerRequest, { kind: 'importFiles' | 'ingest' | 'demo' }>;
@@ -984,13 +1187,16 @@ async function runIngest(
 ): Promise<ImportSummary | null> {
   const tally = options.tally ?? beginTally();
   const epoch = ingestEpoch;
+  // A source that reads by itself (see `ingestParsed`), as against runs the user added.
+  const unasked =
+    request.kind === 'ingest' && (request.cachedAt !== undefined || options.keepDeleted === true);
   const job = engine.ingest(request, {
     onProgress: updateJob,
     onActivities: (items) => {
       // After "Delete all runs" or a Strava sign-out, what this job still delivers is not wanted.
       if (epoch !== ingestEpoch) return undefined;
       for (const item of items) tally.brought.add(item.activity.id);
-      return applyIngested(items);
+      return applyIngested(items, unasked);
     },
   });
   if (options.ownsJob) {
@@ -1142,7 +1348,12 @@ export async function removeActivities(ids: readonly string[], forget = true): P
   const gone = new Set(ids);
   const s = getState();
   const loops = new Map(s.loops);
-  for (const id of gone) loops.delete(id);
+  for (const id of gone) {
+    loops.delete(id);
+    meanwhile.unasked.delete(id);
+    // Whatever was decided about a run the user deletes goes with it.
+    if (forget) meanwhile.choices.delete(id);
+  }
   setState({
     activities: s.activities.filter((a) => !gone.has(a.id)),
     loops,
@@ -1205,6 +1416,14 @@ export async function updateActivity(
     next.sport = patch.sport;
     next.sportGuessed = false;
     next.sportEdited = true;
+  }
+  if (!loaded) {
+    // Chosen by hand while what is stored about the run is unknown: see `adoptStored`.
+    const choice: Choice = { ...meanwhile.choices.get(id) };
+    if (patch.excluded !== undefined) choice.excluded = patch.excluded;
+    if (patch.forceClose !== undefined) choice.forceClose = patch.forceClose;
+    if (next.sport !== current.sport) choice.sport = next.sport;
+    meanwhile.choices.set(id, choice);
   }
   setState({ activities: s.activities.map((a) => (a.id === id ? next : a)) });
   saveDecision(next);
@@ -1505,6 +1724,11 @@ export async function restoreBackup(file: File): Promise<void> {
       const at = known.findIndex((k) => k.id === decision.existingId);
       if (at >= 0) known.splice(at, 1);
     }
+    arrivedMeanwhile(
+      activity.id,
+      decision.action === 'replace' ? decision.existingId : undefined,
+      false,
+    );
     known.push(lite);
     put.push(activity);
   }
@@ -1519,7 +1743,7 @@ export async function restoreBackup(file: File): Promise<void> {
   setState({ activities: sortActivities([...byId.values()]), loops });
   // A deleted run that is restored was put back on purpose: it is wanted again.
   unmarkDeleted(put.map((a) => a.id));
-  await persist(() => writeActivities(put, remove), remove);
+  await persist(() => writeActivities(put, remove), [], remove);
 
   const restored = sanitizeDecisions(b.decisions);
   // The backup may remember a run as deleted that is here now (imported again since, or in the
@@ -1629,6 +1853,11 @@ export async function deleteEverything(): Promise<void> {
     s.strava.connected ? s.activities.filter((a) => a.cachedAt !== undefined).map((a) => a.id) : [],
   );
   decisions = Object.fromEntries(Object.entries(decisions).filter(([id]) => returning.has(id)));
+  // The same goes for the stored runs when they have not been read yet (see `adoptStored`).
+  meanwhile.choices.clear();
+  meanwhile.unasked.clear();
+  meanwhile.forgotDeleted = false;
+  meanwhile.syncedReturn = s.strava.connected;
   setState({
     activities: [],
     loops: new Map(),

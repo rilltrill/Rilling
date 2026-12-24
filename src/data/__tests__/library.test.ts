@@ -1,7 +1,7 @@
 import 'fake-indexeddb/auto';
 import { IDBFactory } from 'fake-indexeddb';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ParsedActivity } from '../../core/types';
+import type { Activity, ParsedActivity } from '../../core/types';
 
 /*
  * Promises the app makes about the runs it keeps, tested with the real engine, the real store and
@@ -157,6 +157,40 @@ const sync = (
     ...options,
   });
 
+/** What the database holds right now, read past the app: runs with their choices, and the notes. */
+async function stored(): Promise<{ runs: string[]; decisions: Record<string, unknown> }> {
+  const db = await new Promise<IDBDatabase>((resolve, reject) => {
+    const request = indexedDB.open('rilling');
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error ?? new Error('open failed'));
+  });
+  const tx = db.transaction(['activities', 'kv'], 'readonly');
+  const read = <T>(request: IDBRequest<T>) =>
+    new Promise<T>((resolve, reject) => {
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error ?? new Error('read failed'));
+    });
+  const activities = (await read(tx.objectStore('activities').getAll())) as Activity[];
+  const decisions = (await read(tx.objectStore('kv').get('decisions'))) as
+    Record<string, unknown> | undefined;
+  db.close();
+  return { runs: activities.map(describeRun).sort(), decisions: decisions ?? {} };
+}
+
+/** A run and what was decided about it, in a few words: "strava:1 excluded full". */
+function describeRun(a: Activity): string {
+  return [
+    a.id,
+    ...(a.excluded ? ['excluded'] : []),
+    ...(a.forceClose ? ['closed'] : []),
+    ...(a.sportEdited ? [a.sport] : []),
+    a.trackDetail,
+    ...(a.cachedAt !== undefined ? ['synced'] : []),
+  ].join(' ');
+}
+
+const runs = () => store.getState().activities.map(describeRun).sort();
+
 /** Load the app afresh over what is stored, as a reload of the page does. */
 async function openApp(): Promise<void> {
   vi.resetModules();
@@ -169,7 +203,21 @@ async function openApp(): Promise<void> {
   expect(store.getState().storageError).toBeNull();
 }
 
+/**
+ * Timers the app set during a test. An app that was started without storage looks again after
+ * 4, 15 and 45 seconds; left running, the app of one test would find the next test's database,
+ * take it for its own and save its runs into it.
+ */
+const pending = new Set<ReturnType<typeof setTimeout>>();
+
 beforeEach(async () => {
+  const realSetTimeout = globalThis.setTimeout;
+  const tracked = (...args: Parameters<typeof setTimeout>) => {
+    const timer = realSetTimeout(...args);
+    pending.add(timer);
+    return timer;
+  };
+  vi.stubGlobal('setTimeout', Object.assign(tracked, realSetTimeout));
   vi.stubGlobal('indexedDB', new IDBFactory());
   vi.stubGlobal('localStorage', new MemoryStorage());
   vi.stubGlobal('navigator', { language: 'en-GB', onLine: true, userAgent: 'test' });
@@ -178,6 +226,8 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
+  for (const timer of pending) clearTimeout(timer);
+  pending.clear();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -578,6 +628,334 @@ describe('a start at which storage could not be opened', () => {
     blocked = false;
     await openApp();
     expect(ids()).toEqual(['strava:14000000001', 'strava:14000000002', 'strava:14000000003']);
+  });
+
+  /** Storage answers again; wait until the page has taken the stored library in and saved. */
+  async function storageBack(): Promise<void> {
+    blocked = false;
+    expect(await actions.retrySaving()).toBe(true);
+    await actions.territorySettled();
+  }
+
+  describe('and a run that was deleted before', () => {
+    it('is not brought back by the sync that ran while the page knew nothing of it', async () => {
+      await fromFile([recorded('14000000001', 0), recorded('14000000002', 2000, T0 + DAY)]);
+      await actions.removeActivities(['strava:14000000001']);
+      const one = area();
+
+      await openAppBlind();
+      // The automatic sync runs against the empty page and fetches both; storage works by now.
+      blocked = false;
+      const summary = await sync([listed('14000000001', 0), listed('14000000002', 2000, T0 + DAY)]);
+      expect(summary).toMatchObject({ added: 2 });
+      await vi.waitFor(() => expect(store.getState().storageError).toBeNull(), { timeout: 5000 });
+      await actions.territorySettled();
+      expect(runs()).toEqual(['strava:14000000002 full']);
+      expect(area()).toBe(one);
+      expect((await stored()).runs).toEqual(['strava:14000000002 full']);
+
+      // And it stays away: the note that it was deleted is still there for the next sync.
+      await openApp();
+      const next = await sync([listed('14000000001', 0), listed('14000000002', 2000, T0 + DAY)]);
+      expect(next).toMatchObject({ added: 0, deleted: 1 });
+      expect(runs()).toEqual(['strava:14000000002 full']);
+      expect(area()).toBe(one);
+    });
+
+    it('is not brought back under the name Strava has for it either', async () => {
+      await fromFile([recorded('morning.gpx', 0), recorded('other.gpx', 2000, T0 + DAY)], 'file');
+      await actions.removeActivities(['file:morning.gpx']);
+      const one = area();
+
+      await openAppBlind();
+      blocked = false;
+      await sync([listed('14000000009', 0, T0 + 20_000)]);
+      await vi.waitFor(() => expect(store.getState().storageError).toBeNull(), { timeout: 5000 });
+      await actions.territorySettled();
+      expect(runs()).toEqual(['file:other.gpx full']);
+      expect(area()).toBe(one);
+      expect((await stored()).runs).toEqual(['file:other.gpx full']);
+    });
+
+    it('is back when the user imported its file again meanwhile, and no longer noted as deleted', async () => {
+      await fromFile([recorded('14000000001', 0), recorded('14000000002', 2000, T0 + DAY)]);
+      await actions.removeActivities(['strava:14000000001']);
+
+      await openAppBlind();
+      await fromFile([recorded('14000000001', 0)]);
+      await storageBack();
+      expect(runs()).toEqual(['strava:14000000001 full', 'strava:14000000002 full']);
+      const after = await stored();
+      expect(after.runs).toEqual(['strava:14000000001 full', 'strava:14000000002 full']);
+      expect(after.decisions).toEqual({});
+    });
+
+    it('is back as well when the sync fetched it first and its file was imported after', async () => {
+      await fromFile([recorded('14000000001', 0), recorded('14000000002', 2000, T0 + DAY)]);
+      await actions.removeActivities(['strava:14000000001']);
+
+      await openAppBlind();
+      await sync([listed('14000000001', 0), listed('14000000002', 2000, T0 + DAY)]);
+      // The recorded route takes the place of the preview: the run is now here on purpose.
+      await fromFile([recorded('14000000001', 0)]);
+      await storageBack();
+      expect(runs()).toEqual(['strava:14000000001 full', 'strava:14000000002 full']);
+      expect((await stored()).decisions).toEqual({});
+    });
+
+    it('stays deleted whatever was decided about the copy the sync fetched', async () => {
+      await fromFile([recorded('14000000001', 0), recorded('14000000002', 2000, T0 + DAY)]);
+      await actions.removeActivities(['strava:14000000001']);
+
+      await openAppBlind();
+      await sync([listed('14000000001', 0), listed('14000000002', 2000, T0 + DAY)]);
+      await actions.updateActivity('strava:14000000001', { excluded: true });
+      await storageBack();
+      expect(runs()).toEqual(['strava:14000000002 full']);
+      await openApp();
+      const next = await sync([listed('14000000001', 0)]);
+      expect(next).toMatchObject({ added: 0, deleted: 1 });
+      expect(runs()).toEqual(['strava:14000000002 full']);
+    });
+
+    it('is forgotten when Strava was disconnected meanwhile, as a disconnect always forgets', async () => {
+      await fromFile([recorded('14000000001', 0), recorded('14000000002', 2000, T0 + DAY)]);
+      await actions.removeActivities(['strava:14000000001']);
+
+      await openAppBlind();
+      actions.forgetDeletedRuns();
+      await storageBack();
+      expect((await stored()).decisions).toEqual({});
+      // Connecting again starts from scratch: everything Strava lists comes in.
+      await sync([listed('14000000001', 0), listed('14000000002', 2000, T0 + DAY)]);
+      expect(ids()).toEqual(['strava:14000000001', 'strava:14000000002']);
+    });
+  });
+
+  describe('and a run deleted meanwhile', () => {
+    it('goes from the stored library as well, and a later sync leaves it out', async () => {
+      await fromFile(three());
+      await openAppBlind();
+      await fromFile(three());
+      await actions.removeActivities(['strava:14000000001']);
+      await storageBack();
+      expect(ids()).toEqual(['strava:14000000002', 'strava:14000000003']);
+      await openApp();
+      expect(ids()).toEqual(['strava:14000000002', 'strava:14000000003']);
+      expect((await sync([listed('14000000001', 0)]))?.deleted).toBe(1);
+    });
+
+    it('goes also when the stored copy came from another file of the same workout', async () => {
+      // Stored: the watch's own file. Added and deleted meanwhile: the same run from the export.
+      await fromFile([recorded('morning.gpx', 0), recorded('other.gpx', 2000, T0 + DAY)], 'file');
+      await openAppBlind();
+      await fromFile([recorded('14000000009', 0, T0 + 20_000)]);
+      await actions.removeActivities(['strava:14000000009']);
+      await storageBack();
+      expect(runs()).toEqual(['file:other.gpx full']);
+      expect((await stored()).runs).toEqual(['file:other.gpx full']);
+    });
+  });
+
+  describe('and a choice made meanwhile', () => {
+    it('wins over what is stored about the run, and the run and the notes agree', async () => {
+      await fromFile(three());
+      const all = area();
+
+      await openAppBlind();
+      // The page is empty, so the user adds the files again and then decides about the runs.
+      await fromFile(three());
+      await actions.updateActivity('strava:14000000001', { forceClose: true });
+      await actions.updateActivity('strava:14000000002', { excluded: true });
+      await actions.updateActivity('strava:14000000003', { sport: 'ride' });
+      await actions.territorySettled();
+      const chosen = area();
+      expect(chosen).toBeLessThan(all);
+      await storageBack();
+
+      const expected = [
+        'strava:14000000001 closed full',
+        'strava:14000000002 excluded full',
+        'strava:14000000003 ride full',
+      ];
+      expect(runs()).toEqual(expected);
+      expect(area()).toBe(chosen);
+      const after = await stored();
+      expect(after.runs).toEqual(expected);
+      expect(after.decisions).toEqual({
+        'strava:14000000001': { forceClose: true },
+        'strava:14000000002': { excluded: true },
+        'strava:14000000003': { sport: 'ride' },
+      });
+      await openApp();
+      expect(runs()).toEqual(expected);
+      expect(area()).toBe(chosen);
+    });
+
+    it('is not undone by the very press that made storage answer', async () => {
+      await fromFile(three());
+      await openAppBlind();
+      await fromFile(three());
+      // Storage works again, and the first thing to find that out is "Don’t count this run".
+      blocked = false;
+      await actions.updateActivity('strava:14000000002', { excluded: true });
+      await vi.waitFor(() => expect(store.getState().storageError).toBeNull(), { timeout: 5000 });
+      await actions.territorySettled();
+      expect(excluded()).toEqual(['strava:14000000002']);
+      const after = await stored();
+      expect(after.runs).toContain('strava:14000000002 excluded full');
+      expect(after.decisions).toEqual({ 'strava:14000000002': { excluded: true } });
+    });
+
+    it('holds for a synced run too, whichever copy of it is kept', async () => {
+      await sync([listed('14000000001', 0), listed('14000000002', 2000, T0 + DAY)], {
+        cachedAt: T0,
+      });
+      await openAppBlind();
+      await sync([listed('14000000001', 0), listed('14000000002', 2000, T0 + DAY)], {
+        cachedAt: T0 + DAY,
+      });
+      await actions.updateActivity('strava:14000000002', { excluded: true });
+      await storageBack();
+      expect(runs()).toEqual([
+        'strava:14000000001 summary synced',
+        'strava:14000000002 excluded summary synced',
+      ]);
+      expect((await stored()).decisions).toEqual({ 'strava:14000000002': { excluded: true } });
+    });
+
+    it('to count a run again wins over a stored "Don’t count this run"', async () => {
+      await fromFile(three());
+      await actions.updateActivity('strava:14000000002', { excluded: true });
+      await actions.updateActivity('strava:14000000003', { forceClose: true });
+      const all = area();
+
+      await openAppBlind();
+      await fromFile(three());
+      // Set aside by mistake and counted again: the last word is that it counts.
+      await actions.updateActivity('strava:14000000002', { excluded: true });
+      await actions.updateActivity('strava:14000000002', { excluded: false });
+      await storageBack();
+      // What was not touched meanwhile stays as it was stored.
+      expect(runs()).toEqual([
+        'strava:14000000001 full',
+        'strava:14000000002 full',
+        'strava:14000000003 closed full',
+      ]);
+      expect(area()).toBeGreaterThan(all);
+      expect((await stored()).runs).toEqual(runs());
+    });
+  });
+
+  describe('and a copy that took a run’s place meanwhile', () => {
+    it('keeps what was decided about the stored copy: giving way is not being deleted', async () => {
+      await sync([listed('14000000001', 0), listed('14000000002', 2000, T0 + DAY)], {
+        cachedAt: T0,
+      });
+      await actions.updateActivity('strava:14000000001', { excluded: true });
+      const before = area();
+
+      await openAppBlind();
+      // The sync fetches the previews again, then the watch's file of the first run is imported.
+      await sync([listed('14000000001', 0), listed('14000000002', 2000, T0 + DAY)], {
+        cachedAt: T0 + DAY,
+      });
+      await fromFile([recorded('watch.gpx', 0, T0 + 5000)], 'file');
+      expect(runs()).toEqual(['file:watch.gpx full', 'strava:14000000002 summary synced']);
+      await storageBack();
+      expect(runs()).toEqual(['file:watch.gpx excluded full', 'strava:14000000002 summary synced']);
+      expect(area()).toBe(before);
+      expect((await stored()).runs).toEqual(runs());
+    });
+
+    it('keeps it when a backup brought the better copy under the same name', async () => {
+      await fromFile([recorded('14000000001', 0)]);
+      const [full] = store.getState().activities;
+      await actions.deleteEverything();
+      await sync([listed('14000000001', 0)], { cachedAt: T0 });
+      await actions.updateActivity('strava:14000000001', { forceClose: true });
+
+      await openAppBlind();
+      await sync([listed('14000000001', 0)], { cachedAt: T0 + DAY });
+      // Something else is decided about the run meanwhile: both choices hold in the end.
+      await actions.updateActivity('strava:14000000001', { sport: 'trail-run' });
+      await actions.restoreBackup(
+        new File(
+          [JSON.stringify({ app: 'rilling', version: 1, activities: [full] })],
+          'rilling-backup.json',
+        ),
+      );
+      expect(runs()).toEqual(['strava:14000000001 trail-run full']);
+      await storageBack();
+      expect(runs()).toEqual(['strava:14000000001 closed trail-run full']);
+      const after = await stored();
+      expect(after.runs).toEqual(['strava:14000000001 closed trail-run full']);
+      expect(after.decisions).toEqual({
+        'strava:14000000001': { forceClose: true, sport: 'trail-run' },
+      });
+    });
+  });
+
+  it('lets what is stored about a run win over what a backup restored meanwhile says', async () => {
+    // At backup time the first run was set aside and a synced run was closed by hand.
+    await fromFile([recorded('14000000001', 0)]);
+    await sync([listed('14000000002', 2000, T0 + DAY)], { cachedAt: T0 });
+    await actions.updateActivity('strava:14000000001', { excluded: true });
+    await actions.updateActivity('strava:14000000002', { forceClose: true });
+    const file = new File(
+      [
+        JSON.stringify({
+          app: 'rilling',
+          version: 1,
+          activities: store.getState().activities.filter((a) => a.cachedAt === undefined),
+          decisions: (await stored()).decisions,
+        }),
+      ],
+      'rilling-backup.json',
+    );
+    // Since then the first run was closed by hand instead, and the synced run was set aside
+    // before it was cleared for being a week old.
+    await actions.updateActivity('strava:14000000001', { excluded: false, forceClose: true });
+    await actions.updateActivity('strava:14000000002', { excluded: true, forceClose: false });
+    await actions.removeActivities(['strava:14000000002'], false);
+    const before = await stored();
+    expect(before.runs).toEqual(['strava:14000000001 closed full']);
+
+    await openAppBlind();
+    await actions.restoreBackup(file);
+    expect(runs()).toEqual(['strava:14000000001 excluded full']);
+    await storageBack();
+    expect(runs()).toEqual(before.runs);
+    expect(await stored()).toEqual(before);
+    // The synced run comes back as it was left here, not as the backup remembers it.
+    await sync([listed('14000000002', 2000, T0 + DAY)], { cachedAt: T0 + DAY });
+    expect(runs()).toContain('strava:14000000002 excluded summary synced');
+  });
+
+  it('"Delete all runs" meanwhile keeps what was decided about synced runs, as it always does', async () => {
+    const connected = () =>
+      store.setState({ strava: { ...store.getState().strava, connected: true } });
+    connected();
+    await sync([listed('14000000001', 0), listed('14000000002', 2000, T0 + DAY)], {
+      cachedAt: T0,
+    });
+    await actions.updateActivity('strava:14000000002', { excluded: true });
+
+    await openAppBlind();
+    connected();
+    await actions.deleteEverything();
+    await storageBack();
+    const after = await stored();
+    expect(after.runs).toEqual([]);
+    expect(after.decisions).toEqual({ 'strava:14000000002': { excluded: true } });
+    // The next sync brings the runs back, and the one that was set aside still is.
+    await sync([listed('14000000001', 0), listed('14000000002', 2000, T0 + DAY)], {
+      cachedAt: T0,
+    });
+    expect(runs()).toEqual([
+      'strava:14000000001 summary synced',
+      'strava:14000000002 excluded summary synced',
+    ]);
   });
 });
 
