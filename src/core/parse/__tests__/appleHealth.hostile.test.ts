@@ -2,6 +2,7 @@ import { Zip, ZipDeflate, ZipPassThrough, strToU8, zipSync } from 'fflate';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ALL_SPORTS } from '../../types';
 import type { ParsedActivity, SourceKind, Sport } from '../../types';
+import { cpuMs, growth, proportional } from '../../__tests__/cost';
 import {
   createWorkoutScanner,
   importAppleHealthExport,
@@ -12,6 +13,10 @@ import {
 import type { AppleWorkout } from '../appleHealth';
 import type { ImportProgress, ImportSink, ImportSkip, ZipArchive, ZipEntry } from '../types';
 import { openZip } from '../zip';
+
+// Exports of hundreds of thousands of workouts and hundreds of damaged archives: on a busy
+// machine a test here may take many times longer than usual. A hang still fails, only later.
+vi.setConfig({ testTimeout: 120_000 });
 
 // An adversarial second look at the Apple Health importer: archives that are cut off, damaged or
 // built to do harm, XML and route files mutated at random, every way of cutting the stream into
@@ -653,24 +658,35 @@ describe('createWorkoutScanner under attack', () => {
     ['quotes that never close', '<Workout a="b '],
     ['workouts that never end', '<Workout a="b">'],
     ['empty workouts', '<Workout a="b"/>'],
-  ])('gets through 8 MB of %s without delay', (_name, unit) => {
-    const size = 8 * 1024 * 1024;
-    const bytes = encoder.encode(unit.repeat(Math.ceil(size / unit.length)));
+  ])('gets through 8 MB of %s without delay', async (_name, unit) => {
+    const SIZE = 8 * 1024 * 1024;
+    const filled = (size: number): Uint8Array =>
+      encoder.encode(unit.repeat(Math.ceil(size / unit.length)));
     let blocks = 0;
     let characters = 0;
-    const scanner = createWorkoutScanner((xml) => {
-      blocks++;
-      characters += xml.length;
-    });
-    const started = performance.now();
-    for (let at = 0; at < bytes.length; at += 1 << 20)
-      scanner.push(bytes.subarray(at, at + (1 << 20)));
-    scanner.end();
-    const elapsedMs = performance.now() - started;
+    const scanned = (bytes: Uint8Array): void => {
+      const scanner = createWorkoutScanner((xml) => {
+        blocks++;
+        characters += xml.length;
+      });
+      for (let at = 0; at < bytes.length; at += 1 << 20)
+        scanner.push(bytes.subarray(at, at + (1 << 20)));
+      scanner.end();
+    };
+    const bytes = filled(SIZE);
+    scanned(bytes);
     // Nothing is handed out twice: the text that comes out is no more than what went in.
     expect(characters).toBeLessThanOrEqual(bytes.length + 8 * blocks);
-    // A tenth of a second on a developer machine; the point is that it is not minutes.
-    expect(elapsedMs).toBeLessThan(5000);
+    // "Without delay": 64 times as much of it costs about 64 times as much. Going back over
+    // what was read already, once per piece or per element, costs 64 x 64 times as much, which
+    // for a real export is the difference between a tenth of a second and minutes.
+    const cost = await growth(
+      [SIZE / 64, SIZE],
+      (size) => (size === SIZE ? bytes : filled(size)),
+      scanned,
+      2,
+    );
+    expect(cost.ratio).toBeLessThan(proportional(64));
   });
 
   it('keeps no more than the limit of a workout that does not end, whatever it is made of', () => {
@@ -968,13 +984,21 @@ describe('readWorkoutBlock under attack', () => {
     });
   });
 
-  it('reads megabytes of unclosed and unopened elements in a workout in linear time', () => {
-    // 2 MB each of elements that never end and of end tags that match nothing.
-    const block = `<Workout workoutActivityType="HKWorkoutActivityTypeRunning">${'<ab>'.repeat(500_000)}${'</cd>'.repeat(400_000)}<FileReference path="x.gpx"/>`;
-    const started = performance.now();
-    const workout = readWorkoutBlock(block);
-    expect(performance.now() - started).toBeLessThan(5000);
-    expect(workout?.routeFiles).toEqual(['x.gpx']);
+  it('reads megabytes of unclosed and unopened elements in a workout in linear time', async () => {
+    // 2 MB each of elements that never end and of end tags that match nothing, at full size.
+    const blockOf = (scale: number): string =>
+      `<Workout workoutActivityType="HKWorkoutActivityTypeRunning">${'<ab>'.repeat(5 * scale)}${'</cd>'.repeat(4 * scale)}<FileReference path="x.gpx"/>`;
+    const SCALE = 102_400;
+    const block = blockOf(SCALE);
+    expect(readWorkoutBlock(block)?.routeFiles).toEqual(['x.gpx']);
+    // Linear: 64 times the block, about 64 times the work, not 64 x 64 times.
+    const cost = await growth(
+      [SCALE / 64, SCALE],
+      (scale) => (scale === SCALE ? block : blockOf(scale)),
+      readWorkoutBlock,
+      2,
+    );
+    expect(cost.ratio).toBeLessThan(proportional(64));
   });
 });
 
@@ -1103,7 +1127,7 @@ describe('isAppleHealthExport under attack', () => {
     expect(isAppleHealthExport(namesOnly(names))).toBe(expected);
   });
 
-  it('decides about an index of 300,000 absurd names at once', () => {
+  it('decides about an index of 300,000 absurd names at once', async () => {
     const rand = seeded(7);
     const parts = [
       'workout-routes',
@@ -1119,17 +1143,32 @@ describe('isAppleHealthExport under attack', () => {
       'r.gpx',
       'é'.repeat(50),
     ];
-    const names: string[] = [];
-    for (let i = 0; i < 300_000; i++) {
-      let name = '';
-      for (let n = 1 + below(rand, 6); n > 0; n--)
-        name += `${pick(parts, rand)}${rand() < 0.9 ? '/' : ''}`;
-      names.push(name);
-    }
-    names.push(`${'a/'.repeat(30_000)}x.xml`, 'x'.repeat(65_535));
-    const started = performance.now();
-    expect(typeof isAppleHealthExport(namesOnly(names))).toBe('boolean');
-    expect(performance.now() - started).toBeLessThan(5000);
+    const index = (count: number): string[] => {
+      const names: string[] = [];
+      for (let i = 0; i < count; i++) {
+        let name = '';
+        for (let n = 1 + below(rand, 6); n > 0; n--)
+          name += `${pick(parts, rand)}${rand() < 0.9 ? '/' : ''}`;
+        names.push(name);
+      }
+      return names;
+    };
+    const COUNT = 307_200;
+    const names = index(COUNT);
+    expect(
+      typeof isAppleHealthExport(
+        namesOnly([...names, `${'a/'.repeat(30_000)}x.xml`, 'x'.repeat(65_535)]),
+      ),
+    ).toBe('boolean');
+    // "At once": every name is looked at a fixed number of times, however many there are. 64
+    // times the names then cost about 64 times as much; comparing names with each other would
+    // cost 64 x 64 times as much.
+    const cost = await growth(
+      [COUNT / 64, COUNT],
+      (count) => namesOnly(count === COUNT ? names : index(count)),
+      isAppleHealthExport,
+    );
+    expect(cost.ratio).toBeLessThan(proportional(64));
   });
 });
 
@@ -1409,7 +1448,10 @@ describe('importAppleHealthExport: damaged content', () => {
   it('imports every route whatever hundreds of mutations make of the XML', async () => {
     const good = exportXml(smallWorkouts(), 5);
     const rand = seeded(10);
-    const started = performance.now();
+    // The yardstick for what a variant may cost: the same export undamaged, read right after it.
+    const intact = await archive(smallFiles(strToU8(good)), 1);
+    let damagedMs = 0;
+    let intactMs = 0;
     for (let variant = 0; variant < 400; variant++) {
       // Mostly the head is spared, so that the file is still recognised and its workouts matter.
       const text = mutated(good, rand, rand() < 0.85 ? XML_HEAD.length : 0);
@@ -1424,7 +1466,13 @@ describe('importAppleHealthExport: damaged content', () => {
           );
         }
       }
-      const rec = await run(await archive(smallFiles(xml), 1));
+      const damaged = await archive(smallFiles(xml), 1);
+      const before = cpuMs();
+      const rec = await run(damaged);
+      const between = cpuMs();
+      await run(intact);
+      intactMs += cpuMs() - between;
+      damagedMs += between - before;
       expect(problems(rec), `variant ${variant}`).toEqual([]);
       // Whatever became of the workouts, no route of the archive is lost.
       const seen = latitudes(rec.activities);
@@ -1434,7 +1482,9 @@ describe('importAppleHealthExport: damaged content', () => {
       // The XML was unpacked without trouble, so there is nothing to tell the user.
       expect(rec.skips, `variant ${variant}`).toEqual([]);
     }
-    expect(performance.now() - started).toBeLessThan(60_000);
+    // No damage makes the XML expensive to read: the damaged exports together cost no more
+    // than ten times the undamaged one, read as often.
+    expect(damagedMs).toBeLessThan(intactMs * 10);
   }, 120_000);
 
   it('imports the other routes whatever hundreds of mutations make of one route file', async () => {
@@ -1888,7 +1938,16 @@ describe('importAppleHealthExport: enormous inputs', () => {
     ]);
     const rec = await run(zip);
     expect(problems(rec)).toEqual([]);
-    expect(rec.skips).toEqual([]);
+    // The report says that names were passed over, how many, and what became of those routes.
+    expect(rec.skips).toEqual([
+      {
+        name: 'Apple Health export',
+        reason:
+          'Only so many names of route files can be kept: 97,207 more, in 1,519 workouts, were ' +
+          'passed over (those routes are still imported, each on its own, matched to a workout ' +
+          'by time where possible)',
+      },
+    ]);
     // Every route is imported, the early one with everything its workout says about it. The late
     // one's workout no longer had its file names remembered; it is recognised by its time instead.
     const withRoutes = rec.activities.filter((a) => pointCount(a) > 0);
@@ -1902,67 +1961,83 @@ describe('importAppleHealthExport: enormous inputs', () => {
     // Twenty years of workouts that name no route, and five thousand route files nobody names:
     // an archive in which every file reference is broken, say.
     const WORKOUTS = 200_000;
-    const ROUTES = 5000;
     const base = utc(2005, 1, 1);
-    function* pieces(): Iterable<string> {
-      yield head();
-      for (let w = 0; w < WORKOUTS; w++) {
-        const start = base + w * 3000;
-        yield ` <Workout workoutActivityType="HKWorkoutActivityType${w % 2 ? 'Running' : 'Walking'}" startDate="${appleDate(start)}" endDate="${appleDate(start + 1800)}"/>\n`;
+    /** An export of `workouts` workouts and, if wanted, a route file for every fortieth. */
+    const exportOf = (workouts: number, routes: boolean): ZipArchive => {
+      function* pieces(): Iterable<string> {
+        yield head();
+        for (let w = 0; w < workouts; w++) {
+          const start = base + w * 3000;
+          yield ` <Workout workoutActivityType="HKWorkoutActivityType${w % 2 ? 'Running' : 'Walking'}" startDate="${appleDate(start)}" endDate="${appleDate(start + 1800)}"/>\n`;
+        }
+        yield XML_TAIL;
       }
-      yield XML_TAIL;
-    }
-    const members: FakeMember[] = [
-      { name: 'apple_health_export/export.xml', chunks: () => inChunks(pieces()) },
-    ];
-    for (let r = 0; r < ROUTES; r++) {
-      // Route r begins five minutes into workout 40 r + 1 (a run); every tenth begins in a gap.
-      const workout = 40 * r + 1;
-      const first = base + workout * 3000 + (r % 10 === 9 ? 2400 : 300);
-      const bytes = encoder.encode(routeGpx({ start: first, points: 2, lat: 30 }));
-      members.push({
-        name: `apple_health_export/workout-routes/route_${String(r).padStart(5, '0')}.gpx`,
-        bytes: () => bytes,
-      });
-    }
-    const started = performance.now();
-    const rec = await run(fakeArchive(members));
-    const elapsedMs = performance.now() - started;
+      const members: FakeMember[] = [
+        { name: 'apple_health_export/export.xml', chunks: () => inChunks(pieces()) },
+      ];
+      for (let r = 0; routes && r < workouts / 40; r++) {
+        // Route r begins five minutes into workout 40 r + 1 (a run); every tenth begins in a gap.
+        const workout = 40 * r + 1;
+        const first = base + workout * 3000 + (r % 10 === 9 ? 2400 : 300);
+        const bytes = encoder.encode(routeGpx({ start: first, points: 2, lat: 30 }));
+        members.push({
+          name: `apple_health_export/workout-routes/route_${String(r).padStart(5, '0')}.gpx`,
+          bytes: () => bytes,
+        });
+      }
+      return fakeArchive(members);
+    };
+    const ROUTES = WORKOUTS / 40;
+    const withRoutes = exportOf(WORKOUTS, true);
+    const withoutRoutes = exportOf(WORKOUTS, false);
+    let rec = await run(withoutRoutes);
+    expect(rec.activities).toEqual([]);
+    const before = cpuMs();
+    rec = await run(withRoutes);
+    const between = cpuMs();
+    await run(withoutRoutes);
+    const readingAlone = cpuMs() - between;
     expect(rec.skips).toEqual([]);
     expect(rec.activities).toHaveLength(ROUTES);
     expect(rec.activities.every((a, r) => a.sport === (r % 10 === 9 ? undefined : 'run'))).toBe(
       true,
     );
-    // About a second and a half, nearly all of it reading the 200,000 workouts. Looking at every
-    // workout for every route took nine seconds.
-    expect(elapsedMs).toBeLessThan(6000);
+    // "Without delay": nearly all the work is reading the 200,000 workouts, which the same
+    // export without its route files shows, read right afterwards. Reading and matching the
+    // routes adds about a tenth to that. Looking at every workout for every route, as an
+    // earlier version did, made it six times as much.
+    expect(between - before).toBeLessThan(readingAlone * 3);
   }, 120_000);
 
   it('drops hundreds of thousands of workouts that cannot have a route as it reads them', async () => {
-    const WORKOUTS = 300_000;
-    function* pieces(): Iterable<string> {
-      yield head();
-      for (let w = 0; w < WORKOUTS; w++) {
-        yield ` <Workout workoutActivityType="HKWorkoutActivityTypeYoga" startDate="2024-05-01 07:35:10 +0200" endDate="2024-05-01 08:35:10 +0200"><MetadataEntry key="HKIndoorWorkout" value="1"/></Workout>\n`;
+    const WORKOUTS = 307_200;
+    const exportOf = (workouts: number): ZipArchive => {
+      function* pieces(): Iterable<string> {
+        yield head();
+        for (let w = 0; w < workouts; w++) {
+          yield ` <Workout workoutActivityType="HKWorkoutActivityTypeYoga" startDate="2024-05-01 07:35:10 +0200" endDate="2024-05-01 08:35:10 +0200"><MetadataEntry key="HKIndoorWorkout" value="1"/></Workout>\n`;
+        }
+        yield workoutXml({ ...RUN, routes: ['route.gpx'] });
+        yield XML_TAIL;
       }
-      yield workoutXml({ ...RUN, routes: ['route.gpx'] });
-      yield XML_TAIL;
-    }
-    const started = performance.now();
-    const rec = await run(
-      fakeArchive([
+      return fakeArchive([
         { name: 'apple_health_export/export.xml', chunks: () => inChunks(pieces()) },
         {
           name: 'apple_health_export/workout-routes/route.gpx',
           bytes: () => encoder.encode(routeGpx({ start: RUN.start, lat: RUN_LAT })),
         },
-      ]),
-    );
-    expect(performance.now() - started).toBeLessThan(15_000);
+      ]);
+    };
+    const rec = await run(exportOf(WORKOUTS));
+    // More than the importer keeps at most, and no word about a limit: none of these counted.
     expect(rec.skips).toEqual([]);
     expect(rec.activities.map((a) => [a.sourceId, a.sport, pointCount(a)])).toEqual([
       [workoutId(RUN), 'run', 12],
     ]);
+    // Dropped as they are read, they cost what reading them costs: 64 times as many, about 64
+    // times the work. Keeping them and sorting them out afterwards would cost more than that.
+    const cost = await growth([WORKOUTS / 64, WORKOUTS], exportOf, (zip) => run(zip), 1);
+    expect(cost.ratio).toBeLessThan(proportional(64));
   }, 120_000);
 
   it('imports a day-long route written into the XML point by point', async () => {
@@ -1970,26 +2045,29 @@ describe('importAppleHealthExport: enormous inputs', () => {
     // before 2019 have them for a 24-hour race.
     const POINTS = 100_000;
     const start = utc(2018, 6, 1, 4);
-    function* pieces(): Iterable<string> {
-      yield head();
-      yield ` <Workout workoutActivityType="HKWorkoutActivityTypeRunning" duration="1666.6" durationUnit="min" startDate="${appleDate(start)}" endDate="${appleDate(start + POINTS)}">\n  <WorkoutRoute sourceName="Watch">\n`;
-      for (let i = 0; i < POINTS; i++) {
-        yield `   <Location date="${appleDate(start + i)}" latitude="${(46 + i * 1e-6).toFixed(6)}" longitude="7.500000" altitude="512.3" horizontalAccuracy="${i % 1000 === 0 ? 165 : 4.7}" verticalAccuracy="3.2" course="12.5" speed="2.9"/>\n`;
+    const exportOf = (points: number): ZipArchive => {
+      function* pieces(): Iterable<string> {
+        yield head();
+        yield ` <Workout workoutActivityType="HKWorkoutActivityTypeRunning" duration="1666.6" durationUnit="min" startDate="${appleDate(start)}" endDate="${appleDate(start + points)}">\n  <WorkoutRoute sourceName="Watch">\n`;
+        for (let i = 0; i < points; i++) {
+          yield `   <Location date="${appleDate(start + i)}" latitude="${(46 + i * 1e-6).toFixed(6)}" longitude="7.500000" altitude="512.3" horizontalAccuracy="${i % 1000 === 0 ? 165 : 4.7}" verticalAccuracy="3.2" course="12.5" speed="2.9"/>\n`;
+        }
+        yield '  </WorkoutRoute>\n </Workout>\n';
+        yield XML_TAIL;
       }
-      yield '  </WorkoutRoute>\n </Workout>\n';
-      yield XML_TAIL;
-    }
-    const started = performance.now();
-    const rec = await run(
-      fakeArchive([
+      return fakeArchive([
         { name: 'apple_health_export/export.xml', chunks: () => inChunks(pieces()) },
         {
           name: 'apple_health_export/export_cda.xml',
           bytes: () => encoder.encode('<ClinicalDocument/>'),
         },
-      ]),
-    );
-    expect(performance.now() - started).toBeLessThan(20_000);
+      ]);
+    };
+    const rec = await run(exportOf(POINTS));
+    // One element of 19 MB costs what its length costs: 50 times the points, about 50 times
+    // the work, not 50 x 50 times (as collecting it piece by piece into ever longer text would).
+    const cost = await growth([POINTS / 50, POINTS], exportOf, (zip) => run(zip), 1);
+    expect(cost.ratio).toBeLessThan(proportional(50));
     expect(problems(rec)).toEqual([]);
     expect(rec.skips).toEqual([]);
     expect(rec.activities).toHaveLength(1);

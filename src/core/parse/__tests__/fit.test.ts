@@ -1,7 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ParsedActivity } from '../../types';
+import { growth, proportional } from '../../__tests__/cost';
 import { parseFit } from '../fit';
 import { sportFromFit } from '../sport';
+
+// On a busy machine a test here can take many times longer than usual, so the limit on how long
+// a test may run is a generous one. A test that hangs still fails, only later.
+vi.setConfig({ testTimeout: 120_000 });
 
 // sport.ts belongs to another module with its own tests. Here a tiny stand-in keeps these tests
 // about the decoder: FIT sport 1 = running (sub-sport 14 = trail), 2 = cycling, the rest "other".
@@ -593,6 +598,39 @@ describe('parseFit', () => {
       expect(activity.startApprox).toBe(true);
     });
 
+    it('is not fooled by a record without a time among records that carry the same time', () => {
+      /** Records at the given FIT timestamps; null is a record that has no timestamp field. */
+      const mixed = (times: readonly (number | null)[]): Uint8Array => {
+        const w = new FitWriter().define(0, MSG_RECORD, RECORD_FIELDS).define(1, MSG_RECORD, [
+          [0, 's32'],
+          [1, 's32'],
+        ]);
+        times.forEach((t, i) => {
+          if (t === null) w.data(1, recordValues(i).slice(1));
+          else w.data(0, [t, ...recordValues(i).slice(1)]);
+        });
+        return w.file();
+      };
+      const t = fitTime(T0);
+      // The record without a time costs the track its times; the others still stand still.
+      for (const times of [
+        [t, null, t],
+        [t, t, null],
+        [t, null, null],
+      ]) {
+        const activity = only(parseFit(mixed(times)));
+        expect(activity.segments[0]!.lat, String(times)).toHaveLength(3);
+        expect(activity.segments[0], String(times)).not.toHaveProperty('time');
+        expect(activity.startTime, String(times)).toBe(Date.parse(T0));
+        expect(activity.startApprox, String(times)).toBe(true);
+      }
+      // A recording with one such record keeps its exact start.
+      const recording = only(parseFit(mixed([t, null, t + 2, t + 3])));
+      expect(recording.segments[0]).not.toHaveProperty('time');
+      expect(recording.startTime).toBe(Date.parse(T0));
+      expect(recording).not.toHaveProperty('startApprox');
+    });
+
     it('strips the times of a recording with one damaged timestamp, and still dates it', () => {
       const t = fitTime(T0);
       // The third record claims the year 2110.
@@ -855,16 +893,24 @@ describe('parseFit', () => {
     expect(seg.time?.[2]).toBe(unix(T0) + 2);
   });
 
-  it('decodes a long recording quickly', () => {
-    const w = new FitWriter().define(0, MSG_RECORD, RECORD_FIELDS);
-    const n = 20_000;
-    for (let i = 0; i < n; i++) w.data(0, recordValues(i));
-    const bytes = w.file();
-    const started = performance.now();
+  it('decodes a long recording, at a cost in proportion to its length', async () => {
+    const recording = (records: number): Uint8Array => {
+      const w = new FitWriter().define(0, MSG_RECORD, RECORD_FIELDS);
+      for (let i = 0; i < records; i++) w.data(0, recordValues(i));
+      return w.file();
+    };
+    const n = 25_600;
+    const bytes = recording(n);
     const seg = only(parseFit(bytes)).segments[0]!;
     expect(seg.lat).toHaveLength(n);
     expect(seg.time?.[n - 1]).toBe(unix(T0) + n - 1);
-    // Generous: this takes a few milliseconds; the bound only catches accidental quadratic work.
-    expect(performance.now() - started).toBeLessThan(1000);
+    // This takes a few milliseconds; the comparison only catches accidental quadratic work,
+    // which would cost 64 x 64 times more for 64 times the records.
+    const cost = await growth(
+      [n / 64, n],
+      (records) => (records === n ? bytes : recording(records)),
+      parseFit,
+    );
+    expect(cost.ratio).toBeLessThan(proportional(64));
   });
 });

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { computeLoops, ingestActivity } from '../../core/engine';
 import {
   bboxOfPoints,
@@ -10,6 +10,10 @@ import { encodePolyline } from '../../core/geo/polyline';
 import { DEFAULT_LOOP_PARAMS } from '../../core/types';
 import type { Activity, ActivityLoops, LngLat, Polygon } from '../../core/types';
 import { pointInPolygon, runsAt } from '../pick';
+
+// On a busy machine a test here can take many times longer than usual, so the limit on how long
+// a test may run is a generous one. A test that hangs still fails, only later.
+vi.setConfig({ testTimeout: 120_000 });
 
 /**
  * Which run does a tap mean? These tests check the answer against independent geometry (great

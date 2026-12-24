@@ -1,7 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
 import { ingestActivity } from '../../engine';
 import type { ParsedActivity } from '../../types';
+import { growth, proportional } from '../../__tests__/cost';
 import { nameFromFileName, parseGpx } from '../gpx';
+
+// The largest documents here are 20 MB: on a busy machine a test may take many times longer than
+// usual. A hang still fails, only later.
+vi.setConfig({ testTimeout: 120_000 });
 
 const utcS = (...args: Parameters<typeof Date.UTC>) => Date.UTC(...args) / 1000;
 
@@ -686,6 +691,57 @@ describe('parseGpx: times that are not those of a recording', () => {
     expect(a.startApprox).toBe(true);
   });
 
+  it('is not fooled by a point without a time among points that carry the same moment', () => {
+    // The point without a time costs the segment its times (all or nothing). What is left of
+    // them still shows a planner's stamp, not a recording.
+    const stamp = '2024-03-09T17:45:12Z';
+    for (const times of [
+      [stamp, null, stamp],
+      [null, stamp, stamp],
+      [stamp, stamp, null],
+      // A single time among points without one shows no time passing either.
+      [stamp, null, null],
+    ]) {
+      const a = only(parseGpx(points(times)));
+      expect(a.segments, String(times)).toEqual(UNTIMED);
+      expect(a.startTime, String(times)).toBe(Date.UTC(2024, 2, 9, 17, 45, 12));
+      expect(a.startApprox, String(times)).toBe(true);
+    }
+    // The same for a line written back to front, and for a route (<rte>) instead of a track.
+    const reversed = only(
+      parseGpx(
+        points(['2023-05-01T14:00:20Z', null, '2023-05-01T14:00:10Z', '2023-05-01T14:00:00Z']),
+      ),
+    );
+    expect(reversed.segments[0]).not.toHaveProperty('time');
+    expect(reversed.startTime).toBe(Date.UTC(2023, 4, 1, 14, 0, 20));
+    expect(reversed.startApprox).toBe(true);
+    const route = only(
+      parseGpx(
+        `<gpx><rte><rtept lat="50" lon="8"><time>${stamp}</time></rtept><rtept lat="50.001" lon="8"/><rtept lat="50.002" lon="8"><time>${stamp}</time></rtept></rte></gpx>`,
+      ),
+    );
+    expect(route.segments).toEqual(UNTIMED);
+    expect(route.startTime).toBe(Date.UTC(2024, 2, 9, 17, 45, 12));
+    expect(route.startApprox).toBe(true);
+    // 1970 on all points but one is still no date at all.
+    const zero = '1970-01-01T00:00:00Z';
+    const undated = only(parseGpx(points([zero, null, zero])));
+    expect(undated).not.toHaveProperty('startTime');
+    expect(undated).not.toHaveProperty('startApprox');
+  });
+
+  it('still dates a recording exactly when one of its points has no time', () => {
+    const a = only(
+      parseGpx(
+        points(['2023-05-01T14:00:00Z', null, '2023-05-01T14:00:10Z', '2023-05-01T14:00:20Z']),
+      ),
+    );
+    expect(a.segments[0]).not.toHaveProperty('time');
+    expect(a.startTime).toBe(Date.UTC(2023, 4, 1, 14, 0, 0));
+    expect(a).not.toHaveProperty('startApprox');
+  });
+
   it('prefers nothing over 1970, and the date of the file over nothing', () => {
     const zero = '1970-01-01T00:00:00Z';
     const dated = points(
@@ -1024,15 +1080,17 @@ describe('parseGpx: damaged input', () => {
 });
 
 describe('parseGpx: speed', () => {
-  it('parses a 20 MB recording in well under three seconds', { timeout: 60_000 }, () => {
+  const t0 = Date.UTC(2023, 4, 1, 4, 0, 0);
+
+  /** A recording of at least `targetBytes`, one point a second, as a watch writes it. */
+  function recording(targetBytes: number): { xml: string; points: number } {
     const parts = [
       '<?xml version="1.0" encoding="UTF-8"?>\n<gpx creator="Garmin Connect" version="1.1">\n' +
         ' <trk>\n  <name>All day</name>\n  <type>hiking</type>\n  <trkseg>\n',
     ];
     let bytes = 0;
     let points = 0;
-    const t0 = Date.UTC(2023, 4, 1, 4, 0, 0);
-    while (bytes < 20 * 1024 * 1024) {
+    while (bytes < targetBytes) {
       const point =
         `   <trkpt lat="${(46.5 + points * 1e-6).toFixed(7)}" lon="${(8.1 + Math.cos(points / 300) * 0.02).toFixed(7)}">\n` +
         `    <ele>${(1800 + (points % 700) / 3).toFixed(1)}</ele>\n` +
@@ -1047,13 +1105,14 @@ describe('parseGpx: speed', () => {
       if (points % 5000 === 0) parts.push('  </trkseg>\n  <trkseg>\n');
     }
     parts.push('  </trkseg>\n </trk>\n</gpx>\n');
-    const xml = parts.join('');
+    return { xml: parts.join(''), points };
+  }
 
-    const started = performance.now();
-    const activities = parseGpx(xml, 'big.gpx');
-    const elapsedMs = performance.now() - started;
+  it('parses a 20 MB recording, at a cost in proportion to its length', async () => {
+    const SIZE = 20 * 1024 * 1024;
+    const { xml, points } = recording(SIZE);
 
-    const a = only(activities);
+    const a = only(parseGpx(xml, 'big.gpx'));
     let count = 0;
     for (const seg of a.segments) {
       count += seg.lat.length;
@@ -1063,6 +1122,15 @@ describe('parseGpx: speed', () => {
     expect(a.segments.length).toBe(Math.ceil(points / 5000));
     expect(a.sport).toBe('hike');
     expect(a.startTime).toBe(t0);
-    expect(elapsedMs).toBeLessThan(3000);
+
+    // 64 times the recording takes about 64 times the work. Going back over the points already
+    // read, once per point, would take 64 x 64 times.
+    const cost = await growth(
+      [SIZE / 64, SIZE],
+      (size) => (size === SIZE ? xml : recording(size).xml),
+      (document) => parseGpx(document, 'big.gpx'),
+      2,
+    );
+    expect(cost.ratio).toBeLessThan(proportional(64));
   });
 });

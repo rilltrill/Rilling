@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { findLoops } from '../../core/geo/loops';
 import { buildTerritory } from '../../core/geo/territory';
 import { NYC, densify, jitter, place, rect, rng } from '../../core/geo/__tests__/helpers';
@@ -9,6 +9,10 @@ import {
   type TerritoryInputRef,
 } from '../protocol';
 import { TerritorySession } from '../territorySession';
+
+// On a busy machine a test here can take many times longer than usual, so the limit on how long
+// a test may run is a generous one. A test that hangs still fails, only later.
+vi.setConfig({ testTimeout: 120_000 });
 
 const GAP = 25;
 const P = { gapM: GAP, finishSnapM: 0, minAreaM2: 500 };
@@ -85,7 +89,7 @@ describe('TerritorySession', () => {
       expectSame(await session.build(other, GAP), other);
       expect(session.lastMerged).toBeLessThanOrEqual(8);
     }
-  }, 60_000);
+  }, 120_000);
 
   it('stays quick to change at the end after many runs were added one by one', async () => {
     const all = runs(120, 8);
@@ -102,7 +106,7 @@ describe('TerritorySession', () => {
       expect(session.lastMerged, `${back} back`).toBeLessThanOrEqual(4 * back);
       await session.build(all, GAP);
     }
-  }, 60_000);
+  }, 120_000);
 
   it('handles a run whose loops changed, a back-dated run and a different order of arrival', async () => {
     const all = runs(50, 11);

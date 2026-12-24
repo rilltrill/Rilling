@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { ALL_SPORTS } from '../../core/types';
 import type { Units } from '../../data/settings';
 import {
@@ -18,6 +18,10 @@ import {
   shortLengthText,
   type Quantity,
 } from '../format';
+
+// On a busy machine a test here can take many times longer than usual, so the limit on how long
+// a test may run is a generous one. A test that hangs still fails, only later.
+vi.setConfig({ testTimeout: 120_000 });
 
 /**
  * Numbers on screen. The tests read every formatted value back into SI units and compare it with

@@ -32,30 +32,37 @@ function cutName(name: string): string {
 
 /**
  * Collects the samples of one segment. `time` is all-or-nothing by contract (see RawSegment): the
- * arrays must stay parallel, so the first sample without a valid time makes the whole segment
- * untimed. Also used by the TCX parser.
+ * arrays must stay parallel, so one sample without a valid time makes the whole segment untimed.
+ * Also used by the TCX parser.
  */
 export class SegmentBuilder {
   private lat: number[] = [];
   private lng: number[] = [];
-  private time: number[] | undefined = [];
+  /** The times of the samples that have one. */
+  private time: number[] = [];
 
   /** `timeS` is epoch seconds, or NaN when the sample has no (valid) time. */
   add(lat: number, lng: number, timeS: number): void {
     this.lat.push(lat);
     this.lng.push(lng);
-    if (this.time) {
-      if (Number.isFinite(timeS)) this.time.push(timeS);
-      else this.time = undefined;
-    }
+    if (Number.isFinite(timeS)) this.time.push(timeS);
   }
 
   /** The finished segment, or undefined when no sample was added. */
   build(): RawSegment | undefined {
     if (this.lat.length === 0) return undefined;
-    return this.time
+    return this.time.length === this.lat.length
       ? { lat: this.lat, lng: this.lng, time: this.time }
       : { lat: this.lat, lng: this.lng };
+  }
+
+  /**
+   * The times that the segment could not keep because another of its samples had none, in order;
+   * undefined when it kept its times or never had any. They no longer belong to points, but they
+   * still show whether the file's times are those of a recording (see `keepRecordedTimes`).
+   */
+  looseTimes(): number[] | undefined {
+    return this.time.length > 0 && this.time.length < this.lat.length ? this.time : undefined;
   }
 }
 
@@ -131,6 +138,9 @@ export function parseGpx(text: string, fileName?: string): ParsedActivity[] {
 
   const trackSegments: RawSegment[] = [];
   const routeSegments: RawSegment[] = [];
+  /** Times of segments that could not keep them: see `SegmentBuilder.looseTimes`. */
+  const trackLoose: number[][] = [];
+  const routeLoose: number[][] = [];
   let track: SegmentBuilder | undefined;
   let route: SegmentBuilder | undefined;
   /** Time of the first kept point that has one (epoch seconds). */
@@ -160,11 +170,15 @@ export function parseGpx(text: string, fileName?: string): ParsedActivity[] {
   const finishTrackSegment = (): void => {
     const segment = track?.build();
     if (segment) trackSegments.push(segment);
+    const loose = track?.looseTimes();
+    if (loose) trackLoose.push(loose);
     track = undefined;
   };
   const finishRoute = (): void => {
     const segment = route?.build();
     if (segment) routeSegments.push(segment);
+    const loose = route?.looseTimes();
+    if (loose) routeLoose.push(loose);
     route = undefined;
   };
 
@@ -347,7 +361,11 @@ export function parseGpx(text: string, fileName?: string): ParsedActivity[] {
   // file was written: good enough to put the route in order among the others (`startApprox`), not
   // to say when it was run or to recognise it by.
   const pointStartS = useRoute ? routeStartS : trackStartS;
-  settleTimes(activity, { stated: [pointStartS * 1000], written: metadataTimeS * 1000 });
+  settleTimes(activity, {
+    stated: [pointStartS * 1000],
+    written: metadataTimeS * 1000,
+    loose: useRoute ? routeLoose : trackLoose,
+  });
 
   return [activity];
 }

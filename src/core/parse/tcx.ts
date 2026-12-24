@@ -33,6 +33,8 @@ interface Draft {
   firstLapStartS: number;
   firstPointTimeS: number;
   segments: RawSegment[];
+  /** Times of segments that could not keep them: see `SegmentBuilder.looseTimes`. */
+  looseTimes: number[][];
   pointCount: number;
   lapDistanceM: number;
   lapSeconds: number;
@@ -80,6 +82,8 @@ export function parseTcx(text: string, fileName?: string): ParsedActivity[] {
   const finishSegment = (): void => {
     const built = segment?.build();
     if (built && draft) draft.segments.push(built);
+    const loose = segment?.looseTimes();
+    if (loose && draft) draft.looseTimes.push(loose);
     segment = undefined;
   };
 
@@ -160,6 +164,7 @@ export function parseTcx(text: string, fileName?: string): ParsedActivity[] {
             firstLapStartS: NaN,
             firstPointTimeS: NaN,
             segments: [],
+            looseTimes: [],
             pointCount: 0,
             lapDistanceM: 0,
             lapSeconds: 0,
@@ -280,6 +285,7 @@ function toActivity(draft: Draft): ParsedActivity {
     // damaged <Id> gives way to the lap, and that to the first trackpoint.
     settleTimes(activity, {
       stated: [draft.idTimeS * 1000, draft.firstLapStartS * 1000, draft.firstPointTimeS * 1000],
+      loose: draft.looseTimes,
     });
   }
 

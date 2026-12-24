@@ -1,6 +1,7 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { LngLat, LoopParams } from '../../types';
 import { DEFAULT_LOOP_PARAMS } from '../../types';
+import { growth, proportional } from '../../__tests__/cost';
 import { findLoops } from '../loops';
 import { haversineM, signedRingAreaM2 } from '../measure';
 import {
@@ -16,6 +17,10 @@ import {
   rng,
   type XY,
 } from './helpers';
+
+// On a busy machine a test here can take many times longer than usual, so the limit on how long
+// a test may run is a generous one. A test that hangs still fails, only later.
+vi.setConfig({ testTimeout: 120_000 });
 
 const P: LoopParams = { gapM: 30, finishSnapM: 0, minAreaM2: 500 };
 
@@ -902,17 +907,23 @@ describe('findLoops: degenerate input', () => {
     const segs = [jitter(densify(rect(400, 250)), 5, 99)];
     expect(total(segs).res).toEqual(total(segs).res);
   });
-  it('stays fast on a long, noisy track (marathon-length, 1 Hz)', () => {
-    const r = rng(3);
-    const corners: XY[] = [[0, 0]];
-    for (let i = 0; i < 80; i++) {
-      const [x, y] = corners[corners.length - 1]!;
-      corners.push(i % 2 ? [x, y + (r() - 0.4) * 900] : [x + (r() - 0.4) * 900, y]);
-    }
-    const pts = jitter(densify(corners, 2), 4, 8);
-    expect(pts.length).toBeGreaterThan(8000);
-    const t0 = performance.now();
-    total([pts]);
-    expect(performance.now() - t0).toBeLessThan(3000);
-  });
+  it('stays fast on a long, noisy track (marathon-length, 1 Hz)', async () => {
+    /** A noisy track with `turns` corners: 80 of them come to marathon length. */
+    const track = (turns: number): XY[] => {
+      const r = rng(3);
+      const corners: XY[] = [[0, 0]];
+      for (let i = 0; i < turns; i++) {
+        const [x, y] = corners[corners.length - 1]!;
+        corners.push(i % 2 ? [x, y + (r() - 0.4) * 900] : [x + (r() - 0.4) * 900, y]);
+      }
+      return jitter(densify(corners, 2), 4, 8);
+    };
+    expect(track(80).length).toBeGreaterThan(8000);
+    // "Fast" on a long track means that it costs what its length costs: the marathon takes
+    // about 16 times what a sixteenth of it takes. Comparing every stretch with every other
+    // would take 16 x 16 times as much. (Measured as processor time, the two back to back, so
+    // that a busy machine does not decide the outcome.)
+    const cost = await growth([5, 80], track, (pts) => total([pts]));
+    expect(cost.ratio).toBeLessThan(proportional(16));
+  }, 120_000);
 });

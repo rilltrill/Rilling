@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { ParsedActivity, RawSegment } from '../../types';
 import {
   EARLIEST_RECORDING_MS,
@@ -7,6 +7,10 @@ import {
   keepRecordedTimes,
   settleTimes,
 } from '../times';
+
+// On a busy machine a test here can take many times longer than usual, so the limit on how long
+// a test may run is a generous one. A test that hangs still fails, only later.
+vi.setConfig({ testTimeout: 120_000 });
 
 /** The moment these tests are "run at": passed in, so that nothing depends on the real clock. */
 const NOW = Date.UTC(2026, 11, 5, 9, 0, 0);
@@ -140,6 +144,38 @@ describe('keepRecordedTimes', () => {
     });
   });
 
+  it('judges a segment that could not keep its times by the times it had', () => {
+    // One point of four came without a time, so the segment has no `time`; the times of the
+    // other three are handed over on their own.
+    const standing = keepRecordedTimes([segment(undefined, 4)], NOW, [[RUN_S, RUN_S, RUN_S]]);
+    expect(standing).toEqual({
+      hadTimes: true,
+      advancing: false,
+      startMs: undefined,
+      firstStatedMs: RUN_S * 1000,
+    });
+    const moving = keepRecordedTimes([segment(undefined, 4)], NOW, [[RUN_S, RUN_S + 5, RUN_S + 9]]);
+    expect(moving).toEqual({
+      hadTimes: true,
+      advancing: true,
+      startMs: undefined,
+      firstStatedMs: RUN_S * 1000,
+    });
+    // They count together with the segments that kept theirs: the majority decides.
+    const kept = segment([RUN_S + 60, RUN_S + 61, RUN_S + 62]);
+    const mostlyBack = [RUN_S + 50, RUN_S + 40, RUN_S + 30, RUN_S + 20];
+    expect(keepRecordedTimes([kept], NOW, [mostlyBack]).advancing).toBe(false);
+    expect(kept).not.toHaveProperty('time');
+    // A time that cannot be real among them costs their say, as it would cost a segment its times.
+    const damaged = keepRecordedTimes([segment(undefined, 4)], NOW, [[0, RUN_S, RUN_S + 5]]);
+    expect(damaged).toEqual({
+      hadTimes: true,
+      advancing: false,
+      startMs: undefined,
+      firstStatedMs: RUN_S * 1000,
+    });
+  });
+
   it('accepts a time up to two days ahead of the clock, for clocks and time zones that are off', () => {
     const ahead = (NOW + FUTURE_SLACK_MS) / 1000;
     const seg = segment([ahead - 2, ahead - 1, ahead]);
@@ -222,6 +258,34 @@ describe('settleTimes', () => {
     expect(a.startTime).toBe(RUN_S * 1000);
     expect(a.startApprox).toBe(true);
     expect(a.segments[0]).not.toHaveProperty('time');
+  });
+
+  it('calls the start approximate when all points but one carry the same moment', () => {
+    // The segment lost its times to the one point without any, which must not make the moment
+    // of export the start of a recording.
+    const a = activity(segment(undefined, 4));
+    settleTimes(a, { stated: [RUN_S * 1000], loose: [[RUN_S, RUN_S, RUN_S]] }, NOW);
+    expect(a.startTime).toBe(RUN_S * 1000);
+    expect(a.startApprox).toBe(true);
+    // Nor a track written back to front, nor a single time among points without one.
+    for (const loose of [[RUN_S, RUN_S - 5, RUN_S - 9], [RUN_S]]) {
+      const b = activity(segment(undefined, 4));
+      settleTimes(b, { stated: [RUN_S * 1000], loose: [loose] }, NOW);
+      expect(b.startTime, String(loose)).toBe(RUN_S * 1000);
+      expect(b.startApprox, String(loose)).toBe(true);
+    }
+    // Times of 1970 among them say no more than they do on a segment that kept them.
+    const c = activity(segment(undefined, 4));
+    settleTimes(c, { stated: [0], loose: [[0, 30, 60]] }, NOW);
+    expect(c).not.toHaveProperty('startTime');
+    expect(c).not.toHaveProperty('startApprox');
+  });
+
+  it('starts a recording exactly even when one of its points came without a time', () => {
+    const a = activity(segment(undefined, 4));
+    settleTimes(a, { stated: [RUN_S * 1000], loose: [[RUN_S, RUN_S + 5, RUN_S + 9]] }, NOW);
+    expect(a.startTime).toBe(RUN_S * 1000);
+    expect(a).not.toHaveProperty('startApprox');
   });
 
   it('falls back from 1970 point times to the date of the file, as an approximate start', () => {

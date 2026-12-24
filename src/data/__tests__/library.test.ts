@@ -3,6 +3,10 @@ import { IDBFactory } from 'fake-indexeddb';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ParsedActivity } from '../../core/types';
 
+// On a busy machine a test here can take many times longer than usual, so the limit on how long
+// a test may run is a generous one. A test that hangs still fails, only later.
+vi.setConfig({ testTimeout: 120_000 });
+
 /*
  * Promises the app makes about the runs it keeps, tested with the real engine, the real store and
  * a real (in-memory) database:
@@ -555,7 +559,7 @@ describe('a start at which storage could not be opened', () => {
       cachedAt: later,
     });
     // Nobody presses anything: the merge follows by itself once the sync is done.
-    await vi.waitFor(() => expect(store.getState().storageError).toBeNull(), { timeout: 5000 });
+    await vi.waitFor(() => expect(store.getState().storageError).toBeNull(), { timeout: 60_000 });
     await actions.territorySettled();
     expect(ids()).toHaveLength(2);
     expect(excluded()).toEqual(['strava:14000000002']);

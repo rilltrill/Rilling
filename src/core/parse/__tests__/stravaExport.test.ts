@@ -1,10 +1,15 @@
 import { gzipSync, strToU8, zipSync } from 'fflate';
 import type { Zippable } from 'fflate';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { ParsedActivity, SourceKind } from '../../types';
+import { growth, proportional } from '../../__tests__/cost';
 import { importStravaExport, isStravaExport } from '../stravaExport';
 import type { ImportProgress, ImportSink, ImportSkip, ZipArchive, ZipEntry } from '../types';
 import { ZipError, openZip } from '../zip';
+
+// Whole exports are built, packed and imported here: on a busy machine a test may take many
+// times longer than usual. A hang still fails, only later.
+vi.setConfig({ testTimeout: 120_000 });
 
 // Nothing is mocked here: archives are built in memory, opened with the real ZIP reader and their
 // members go through the real GPX, TCX and FIT parsers, because the point of this importer is how
@@ -1190,6 +1195,221 @@ describe('importStravaExport: other account languages', () => {
   });
 });
 
+describe('importStravaExport: dates the table writes in other ways', () => {
+  // The "Activity Date" column is written for people, in the language of the account. Whatever
+  // it says, and whether or not it can be read, every activity is imported, and its start is
+  // the one its recording gives.
+
+  /** The same columns as an account set to French gets them. */
+  const FRENCH_HEADER = [
+    "ID de l'activité",
+    "Date de l'activité",
+    "Nom de l'activité",
+    "Type d'activité",
+    "Description de l'activité",
+    'Temps écoulé',
+    'Distance',
+    'Fréquence cardiaque max.',
+    'Effort relatif',
+    'Trajet domicile-travail',
+    "Note privée de l'activité",
+    "Matériel de l'activité",
+    'Nom du fichier',
+    "Poids de l'athlète",
+    'Poids du vélo',
+    'Temps écoulé',
+    'Durée de déplacement',
+    'Distance',
+    'Vitesse max.',
+  ] as const;
+
+  const FRENCH = '5 déc. 2026 à 08:12:33';
+  const GERMAN = '05.12.2026, 08:12:33';
+  const AMERICAN = 'Dec 5, 2026, 8:12:33 AM';
+  /** As newer date formatters write it: a narrow no-break space in front of "AM". */
+  const AMERICAN_NARROW = 'Dec 5, 2026, 8:12:33\u202fAM';
+  /** When the three say the activity began. */
+  const TABLE_START = '2026-12-05T08:12:33.000Z';
+
+  /** A GPX file without a time on any point, whose header says when the file was written. */
+  const writtenGpx = (written: string): string =>
+    '<?xml version="1.0" encoding="UTF-8"?>\n<gpx version="1.1" creator="test">' +
+    `<metadata><time>${written}</time></metadata><trk><trkseg>` +
+    '<trkpt lat="48.1000" lon="11.5000"></trkpt><trkpt lat="48.1001" lon="11.5001"></trkpt>' +
+    '<trkpt lat="48.1002" lon="11.5002"></trkpt></trkseg></trk></gpx>\n';
+
+  /** Id, start, whether the start is only approximate, and how many points arrived. */
+  const starts = (rec: Recorder) =>
+    rec.activities.map((a) => [
+      a.sourceId,
+      a.startTime === undefined ? undefined : new Date(a.startTime).toISOString(),
+      a.startApprox,
+      pointCount(a),
+    ]);
+
+  it.each([
+    ['French', FRENCH],
+    ['German', GERMAN],
+    ['American', AMERICAN],
+    ['American, with a narrow no-break space', AMERICAN_NARROW],
+    ['nothing', ''],
+    ['nonsense', 'whenever'],
+  ])('dates each run by its recording when the table says it in %s', async (_, date) => {
+    // The watch's clock and the table differ by a few seconds here, which shows whose time it is.
+    const rec = await run({
+      'activities.csv': englishCsv(
+        { id: '1', date, name: 'GPX', type: 'Run', file: 'activities/1.gpx' },
+        { id: '2', date, name: 'TCX', type: 'Run', file: 'activities/2.tcx.gz' },
+        { id: '3', date, name: 'FIT', type: 'Run', file: 'activities/3.fit.gz' },
+      ),
+      'activities/1.gpx': gpx({ start: '2026-12-05T08:12:41Z' }),
+      'activities/2.tcx.gz': gzipSync(strToU8(tcx({ start: '2026-12-05T08:12:42Z' }))),
+      'activities/3.fit.gz': gzipSync(fit({ start: '2026-12-05T08:12:43Z' })),
+    });
+    expect(rec.skips).toEqual([]);
+    expect(starts(rec)).toEqual([
+      ['1', '2026-12-05T08:12:41.000Z', undefined, 4],
+      ['2', '2026-12-05T08:12:42.000Z', undefined, 4],
+      ['3', '2026-12-05T08:12:43.000Z', undefined, 4],
+    ]);
+    expect(rec.activities.map((a) => a.sport)).toEqual(['run', 'run', 'run']);
+  });
+
+  it('imports a whole French table, every run with the time of its recording', async () => {
+    const rec = await run({
+      'activities.csv': csvText([
+        FRENCH_HEADER,
+        cells({
+          id: '701',
+          date: FRENCH,
+          name: 'Course à pied matinale',
+          type: 'Course à pied',
+          file: 'activities/701.fit.gz',
+        }),
+        cells({
+          id: '702',
+          date: '6 déc. 2026 à 17:45:10',
+          name: 'Sortie du soir',
+          type: 'Course à pied',
+          file: 'activities/702.gpx',
+        }),
+        cells({
+          id: '703',
+          date: '1 août 2026 à 06:00:00',
+          name: 'Sans horloge',
+          type: 'Randonnée',
+          file: 'activities/703.gpx',
+        }),
+        cells({ id: '704', date: '7 févr. 2026 à 19:00:00', name: 'En salle', type: 'Yoga' }),
+      ]),
+      'activities/701.fit.gz': gzipSync(fit({ start: '2026-12-05T08:12:35Z' })),
+      'activities/702.gpx': gpx({ start: '2026-12-06T17:45:12Z' }),
+      'activities/703.gpx': gpx({}),
+    });
+    expect(rec.skips).toEqual([]);
+    // Four rows, four activities. The third has no clock anywhere: it arrives without a start
+    // (and is then filed as undated) instead of being left out or given a made-up one.
+    expect(starts(rec)).toEqual([
+      ['701', '2026-12-05T08:12:35.000Z', undefined, 4],
+      ['702', '2026-12-06T17:45:12.000Z', undefined, 4],
+      ['703', undefined, undefined, 4],
+      ['704', undefined, undefined, 0],
+    ]);
+    expect(rec.activities.map((a) => a.name)).toEqual([
+      'Course à pied matinale',
+      'Sortie du soir',
+      'Sans horloge',
+      'En salle',
+    ]);
+  });
+
+  it('falls back on the table only where it can be read, and never on a made-up time', async () => {
+    const row = (id: string, date: string, file: string): Row => ({ id, date, name: id, file });
+    const rec = await run({
+      'activities.csv': englishCsv(
+        // No clock in the recording: the table decides where it can be read...
+        row('1', AMERICAN, 'activities/plain.gpx'),
+        row('2', AMERICAN_NARROW, 'activities/plain.gpx'),
+        // ...and where it cannot, the activity has no start at all...
+        row('3', FRENCH, 'activities/plain.gpx'),
+        row('4', GERMAN, 'activities/plain.gpx'),
+        // ...or the day its file was written, marked as approximate.
+        row('5', FRENCH, 'activities/written.gpx'),
+        row('6', GERMAN, 'activities/written.gpx'),
+        row('7', AMERICAN, 'activities/written.gpx'),
+        // No recording either.
+        row('8', FRENCH, ''),
+        row('9', GERMAN, ''),
+        row('10', AMERICAN, ''),
+      ),
+      'activities/plain.gpx': gpx({}),
+      'activities/written.gpx': writtenGpx('2026-12-07T10:00:00Z'),
+    });
+    expect(rec.skips).toEqual([]);
+    expect(starts(rec)).toEqual([
+      ['1', TABLE_START, undefined, 4],
+      ['2', TABLE_START, undefined, 4],
+      ['3', undefined, undefined, 4],
+      ['4', undefined, undefined, 4],
+      ['5', '2026-12-07T10:00:00.000Z', true, 3],
+      ['6', '2026-12-07T10:00:00.000Z', true, 3],
+      ['7', TABLE_START, undefined, 3],
+      ['8', undefined, undefined, 0],
+      ['9', undefined, undefined, 0],
+      ['10', TABLE_START, undefined, 0],
+    ]);
+    // Nothing was dated 1970, or anywhere near.
+    for (const activity of rec.activities) {
+      if (activity.startTime !== undefined) {
+        expect(activity.startTime).toBeGreaterThan(Date.UTC(2026, 0, 1));
+      }
+    }
+  });
+
+  it.each([
+    ['the zero of a computer clock', 'Jan 1, 1970, 12:00:00 AM'],
+    ['the same in numbers', '1970-01-01 00:00:00'],
+    ['a second after it', 'Jan 1, 1970, 12:00:01 AM'],
+    ['a year before anyone carried a GPS receiver', 'Dec 31, 1989, 11:59:59 PM'],
+    ['a year far ahead', 'Dec 5, 2126, 8:12:33 AM'],
+    ['the last year four digits can say', '9999-12-31 23:59:59'],
+  ])('does not believe a table date that is %s', async (_, date) => {
+    const rec = await run({
+      'activities.csv': englishCsv(
+        { id: '1', date, name: 'Clock', file: 'activities/1.gpx' },
+        { id: '2', date, name: 'No clock', file: 'activities/2.gpx' },
+        { id: '3', date, name: 'Written', file: 'activities/3.gpx' },
+        { id: '4', date, name: 'By hand', file: '' },
+      ),
+      'activities/1.gpx': gpx({ start: '2026-12-05T08:12:41Z' }),
+      'activities/2.gpx': gpx({}),
+      'activities/3.gpx': writtenGpx('2026-12-07T10:00:00Z'),
+    });
+    expect(rec.skips).toEqual([]);
+    expect(starts(rec)).toEqual([
+      ['1', '2026-12-05T08:12:41.000Z', undefined, 4],
+      ['2', undefined, undefined, 4],
+      ['3', '2026-12-07T10:00:00.000Z', true, 3],
+      ['4', undefined, undefined, 0],
+    ]);
+  });
+
+  it('believes a table date from the first years of GPS watches, and one of today', async () => {
+    const today = new Date(Math.floor(Date.now() / 1000) * 1000).toISOString();
+    const rec = await run({
+      'activities.csv': englishCsv(
+        { id: '1', date: 'Jan 1, 1990, 12:00:00 AM', name: 'Early', file: 'activities/1.gpx' },
+        { id: '2', date: today.slice(0, 19).replace('T', ' '), name: 'Now', file: '' },
+      ),
+      'activities/1.gpx': gpx({}),
+    });
+    expect(starts(rec)).toEqual([
+      ['1', '1990-01-01T00:00:00.000Z', undefined, 4],
+      ['2', today, undefined, 0],
+    ]);
+  });
+});
+
 describe('importStravaExport: the archive around the table', () => {
   it('reads an export that was unpacked and zipped again on a Mac', async () => {
     const real = await archive({
@@ -1465,27 +1685,30 @@ describe('importStravaExport: progress, order and cancelling', () => {
     expect(opened).toEqual([]);
   });
 
-  it('gets through a long table of rows quickly', async () => {
-    const rows = Array.from({ length: 20_000 }, (_, i): Row => ({
-      id: String(10_000_000_000 + i),
-      date: 'Jan 5, 2025, 6:30:00 PM',
-      name: `Run number ${i}`,
-      type: 'Run',
-      description: 'A description, with "quotes" and\na second line. '.repeat(3),
-      moving: '1500.0',
-      distance: '5012.3',
-    }));
-    const zip = await archive({ 'activities.csv': englishCsv(...rows), 'activities/x.gpx': gpx() });
+  it('gets through a long table of rows, at a cost in proportion to its length', async () => {
+    /** An export whose table lists `count` activities without a file, and one loose recording. */
+    const exportOf = (count: number): Promise<ZipArchive> => {
+      const rows = Array.from({ length: count }, (_, i): Row => ({
+        id: String(10_000_000_000 + i),
+        date: 'Jan 5, 2025, 6:30:00 PM',
+        name: `Run number ${i}`,
+        type: 'Run',
+        description: 'A description, with "quotes" and\na second line. '.repeat(3),
+        moving: '1500.0',
+        distance: '5012.3',
+      }));
+      return archive({ 'activities.csv': englishCsv(...rows), 'activities/x.gpx': gpx() });
+    };
+    const ROWS = 19_200;
+    const zip = await exportOf(ROWS);
     const rec = recorder();
-    const started = performance.now();
     await importStravaExport(zip, rec.sink);
-    const elapsedMs = performance.now() - started;
 
-    expect(rec.activities).toHaveLength(20_000 + 1); // and the one loose recording
+    expect(rec.activities).toHaveLength(ROWS + 1); // and the one loose recording
     expect(rec.activities.at(-2)).toEqual({
-      sourceId: '10000019999',
-      externalUrl: 'https://www.strava.com/activities/10000019999',
-      name: 'Run number 19999',
+      sourceId: '10000019199',
+      externalUrl: 'https://www.strava.com/activities/10000019199',
+      name: 'Run number 19199',
       sport: 'run',
       startTime: Date.parse('2025-01-05T18:30:00Z'),
       distanceM: 5012.3,
@@ -1493,9 +1716,15 @@ describe('importStravaExport: progress, order and cancelling', () => {
       segments: [],
       detail: 'full',
     });
-    expect(rec.progress).toHaveLength(2 + 20_000 / 50 + 1);
-    // Generous: it takes a fraction of a second; a mistake that makes the work grow with the
-    // square of the table would take minutes.
-    expect(elapsedMs).toBeLessThan(5000);
+    expect(rec.progress).toHaveLength(2 + ROWS / 50 + 1);
+    // It takes a fraction of a second, and 64 times the rows take about 64 times as long: a
+    // mistake that makes the work grow with the square of the table would take 64 x 64 times.
+    const cost = await growth(
+      [ROWS / 64, ROWS],
+      (rows) => (rows === ROWS ? zip : exportOf(rows)),
+      (table) => importStravaExport(table, recorder().sink),
+      2,
+    );
+    expect(cost.ratio).toBeLessThan(proportional(64));
   });
 });

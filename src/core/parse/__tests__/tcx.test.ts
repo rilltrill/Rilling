@@ -1,7 +1,12 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { ingestActivity } from '../../engine';
 import type { ParsedActivity } from '../../types';
+import { growth, proportional } from '../../__tests__/cost';
 import { parseTcx } from '../tcx';
+
+// The largest document here is 9 MB: on a busy machine a test may take many times longer than
+// usual. A hang still fails, only later.
+vi.setConfig({ testTimeout: 120_000 });
 
 const utcS = (...args: Parameters<typeof Date.UTC>) => Date.UTC(...args) / 1000;
 const iso = (epochS: number) => new Date(epochS * 1000).toISOString();
@@ -400,6 +405,71 @@ describe('parseTcx: sport, name and start time', () => {
     expect(a.segments).toEqual([{ lat: [10.001, 10.002], lng: [20.001, 20.002] }]);
     expect(a.startTime).toBe(Date.UTC(2022, 2, 4, 5, 6, 7));
     expect(a.startApprox).toBe(true);
+  });
+
+  it('does not believe times in the future, until their day has come', () => {
+    // A damaged year, or a device with its date set wrong: 2090 in every place.
+    const future = POINTS.replace(/2022-03-04/g, '2090-03-04');
+    const xml = doc(
+      'Sport="Running"',
+      `<Id>2090-03-04T05:05:55Z</Id><Lap StartTime="2090-03-04T05:06:00Z">${future}</Lap>`,
+    );
+    const a = only(parseTcx(xml));
+    expect(a.segments).toEqual([{ lat: [10.001, 10.002], lng: [20.001, 20.002] }]);
+    expect(a).not.toHaveProperty('startTime');
+    expect(a).not.toHaveProperty('startApprox');
+    expect(a.sport).toBe('run');
+
+    // Points of today under a start of 2090: the start gives way, the recording is kept.
+    const b = only(
+      parseTcx(doc('Sport="Running"', `<Id>2090-03-04T05:05:55Z</Id><Lap>${POINTS}</Lap>`)),
+    );
+    expect(b.segments[0]?.time).toHaveLength(2);
+    expect(b.startTime).toBe(Date.UTC(2022, 2, 4, 5, 6, 7));
+    expect(b).not.toHaveProperty('startApprox');
+
+    // Going by the clock at import: the day after, the same file is a recording.
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.UTC(2090, 2, 5) });
+    try {
+      const later = only(parseTcx(xml));
+      expect(later.segments[0]?.time).toHaveLength(2);
+      expect(later.startTime).toBe(Date.UTC(2090, 2, 4, 5, 5, 55));
+      expect(later).not.toHaveProperty('startApprox');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('is not fooled by a point without a time among points that carry the same time', () => {
+    const point = (i: number, time: string | null) =>
+      `<Trackpoint>${time === null ? '' : `<Time>${time}</Time>`}<Position><LatitudeDegrees>${10 + i / 1000}</LatitudeDegrees><LongitudeDegrees>20</LongitudeDegrees></Position></Trackpoint>`;
+    const parsed = (times: (string | null)[]) =>
+      only(
+        parseTcx(
+          doc(
+            'Sport="Running"',
+            `<Id>2022-03-04T05:06:07Z</Id><Lap><Track>${times.map((t, i) => point(i, t)).join('')}</Track></Lap>`,
+          ),
+        ),
+      );
+    // The point without a time costs the segment its times; the others still show a converter's
+    // stamp, not a recording, so <Id> is no more than an approximate date.
+    const stamp = '2022-03-04T05:06:07Z';
+    for (const times of [
+      [stamp, null, stamp],
+      [null, stamp, stamp],
+      [stamp, null, null],
+    ]) {
+      const a = parsed(times);
+      expect(a.segments[0], String(times)).not.toHaveProperty('time');
+      expect(a.startTime, String(times)).toBe(Date.UTC(2022, 2, 4, 5, 6, 7));
+      expect(a.startApprox, String(times)).toBe(true);
+    }
+    // A recording that lost the time of one point keeps its exact start.
+    const recording = parsed([stamp, null, '2022-03-04T05:06:17Z', '2022-03-04T05:06:27Z']);
+    expect(recording.segments[0]).not.toHaveProperty('time');
+    expect(recording.startTime).toBe(Date.UTC(2022, 2, 4, 5, 6, 7));
+    expect(recording).not.toHaveProperty('startApprox');
   });
 
   it('believes <Id> when the points carry no times at all', () => {
@@ -837,23 +907,34 @@ describe('parseTcx: damaged input', () => {
     }
   });
 
-  it('parses a long recording quickly', { timeout: 60_000 }, () => {
-    // Six hours at one sample per second: a realistic upper end for a TCX file (~9 MB).
-    const points: Point[] = [];
-    for (let t = 0; t < 6 * 3600; t++) {
-      points.push({ t, pos: [46.5 + t * 1e-6, 8.1 + Math.sin(t / 300) * 0.02] });
-    }
-    const xml = `${TCX_HEAD}<Activities>${activity('Running', START, [
-      lap(START, 0, 6 * 3600, 60000, [points]),
-    ])}</Activities></TrainingCenterDatabase>`;
+  it('parses a long recording, at a cost in proportion to its length', async () => {
+    /** A recording of `seconds` at one sample per second. */
+    const recording = (seconds: number): string => {
+      const points: Point[] = [];
+      for (let t = 0; t < seconds; t++) {
+        points.push({ t, pos: [46.5 + t * 1e-6, 8.1 + Math.sin(t / 300) * 0.02] });
+      }
+      return `${TCX_HEAD}<Activities>${activity('Running', START, [
+        lap(START, 0, seconds, 60000, [points]),
+      ])}</Activities></TrainingCenterDatabase>`;
+    };
+    // Six hours: a realistic upper end for a TCX file (~9 MB).
+    const SECONDS = 6 * 3600;
+    const xml = recording(SECONDS);
     expect(xml.length).toBeGreaterThan(8 * 1024 * 1024);
 
-    const started = performance.now();
     const a = only(parseTcx(xml));
-    const elapsedMs = performance.now() - started;
     expect(a.segments).toHaveLength(1);
-    expect(a.segments[0]!.lat).toHaveLength(points.length);
-    expect(a.segments[0]!.time).toHaveLength(points.length);
-    expect(elapsedMs).toBeLessThan(2000);
+    expect(a.segments[0]!.lat).toHaveLength(SECONDS);
+    expect(a.segments[0]!.time).toHaveLength(SECONDS);
+
+    // Six hours take about 60 times the work of six minutes, not 60 x 60 times.
+    const cost = await growth(
+      [SECONDS / 60, SECONDS],
+      (seconds) => (seconds === SECONDS ? xml : recording(seconds)),
+      parseTcx,
+      2,
+    );
+    expect(cost.ratio).toBeLessThan(proportional(60));
   });
 });

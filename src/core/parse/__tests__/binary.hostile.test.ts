@@ -1,5 +1,6 @@
-import { deflateSync, gzipSync, inflateSync, strToU8, zipSync } from 'fflate';
+import { deflateSync, Gunzip, gzipSync, inflateSync, strToU8, zipSync } from 'fflate';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { cpuMs, growth, proportional } from '../../__tests__/cost';
 import type { ParsedActivity, SourceKind } from '../../types';
 import { parseFit } from '../fit';
 import { importFiles } from '../import';
@@ -53,10 +54,11 @@ vi.mock('../stravaExport', () => ({
   importStravaExport: vi.fn(async () => undefined),
 }));
 
-// Several tests here chew through hundreds of megabytes or thousands of variants. The time bounds
-// that matter are asserted inside them (they are there to catch quadratic work, which would take
-// minutes); the runner's own five-second default would only make them flaky on a busy machine.
-vi.setConfig({ testTimeout: 60_000 });
+// Several tests here chew through hundreds of megabytes or thousands of variants. What matters
+// about their cost is asserted inside them, as a comparison of two measurements taken back to
+// back (they are there to catch quadratic work); the runner's own five-second default would only
+// make them flaky on a busy machine. A hang still fails, only later.
+vi.setConfig({ testTimeout: 120_000 });
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -330,16 +332,24 @@ describe('parseFit under attack', () => {
     const original = richFit();
     expect(parseFit(original)[0]?.segments[0]?.lat).toHaveLength(24);
     const random = prng(0xf17);
-    const started = performance.now();
+    let mutatedMs = 0;
+    let originalMs = 0;
     for (let round = 0; round < 1500; round++) {
       const bytes = mutate(original, random);
       let activities: ParsedActivity[] = [];
+      const before = cpuMs();
       expect(() => {
         activities = parseFit(bytes);
       }, `round ${round}`).not.toThrow();
+      const between = cpuMs();
+      parseFit(original);
+      originalMs += cpuMs() - between;
+      mutatedMs += between - before;
       expectSaneActivities(activities);
     }
-    expect(performance.now() - started).toBeLessThan(5000);
+    // "Quickly": the damaged files together cost no more than ten times the file they were made
+    // from, decoded right after each of them (they cost about as much).
+    expect(mutatedMs).toBeLessThan(originalMs * 10);
   });
 
   it('survives mutations of chained files and of files that are pure noise behind a header', () => {
@@ -484,50 +494,64 @@ describe('parseFit under attack', () => {
     expect(parseFit(fit.file().subarray(0, cutAt))).toEqual([]);
   });
 
-  it('is not slowed down by a million empty messages or by a thousand chained files', () => {
+  it('is not slowed down by a million empty messages or by a thousand chained files', async () => {
     // A record definition without fields: every following byte is a complete (empty) message.
-    const empty = new Fit().def(0, RECORD, []);
-    const flood = concat(empty.file(14, 6 + 1_000_000), new Uint8Array(1_000_000));
-    let started = performance.now();
-    expect(parseFit(flood)).toEqual([]);
-    expect(performance.now() - started).toBeLessThan(2000);
+    const flood = (messages: number): Uint8Array =>
+      concat(new Fit().def(0, RECORD, []).file(14, 6 + messages), new Uint8Array(messages));
+    expect(parseFit(flood(1_024_000))).toEqual([]);
+    // "Not slowed down" means that the cost grows as the file does: 64 times the messages,
+    // about 64 times the work, where work that grows with the square would be 64 x 64 times.
+    const flooded = await growth([16_000, 1_024_000], flood, parseFit);
+    expect(flooded.ratio).toBeLessThan(proportional(64));
 
-    const files: Uint8Array[] = [];
-    for (let i = 0; i < 1000; i++) {
-      files.push(
-        new Fit()
-          .def(0, RECORD, TLL)
-          .msg(0, sample(i))
-          .file(i % 2 ? 12 : 14),
-      );
-    }
-    started = performance.now();
-    const seg = parseFit(concat(...files))[0]!.segments[0]!;
+    const chain = (count: number): Uint8Array => {
+      const files: Uint8Array[] = [];
+      for (let i = 0; i < count; i++) {
+        files.push(
+          new Fit()
+            .def(0, RECORD, TLL)
+            .msg(0, sample(i))
+            .file(i % 2 ? 12 : 14),
+        );
+      }
+      return concat(...files);
+    };
+    const seg = parseFit(chain(1000))[0]!.segments[0]!;
     expect(seg.lat).toHaveLength(1000);
     expect(seg.time?.[999]).toBe(fitTime('2026-12-05T07:00:00Z') + 999 + FIT_EPOCH_S);
-    expect(performance.now() - started).toBeLessThan(2000);
+    const chained = await growth([16, 1024], chain, parseFit);
+    expect(chained.ratio).toBeLessThan(proportional(64));
   });
 
-  it('decodes a 300 000-point recording (a multi-day ride at 1 Hz) in well under a second or two', () => {
-    const fit = new Fit().def(0, RECORD, TLL);
-    const row = new Uint8Array(13);
-    const view = new DataView(row.buffer);
+  it('decodes a 300 000-point recording (a multi-day ride at 1 Hz) at a cost in proportion to its length', async () => {
     const t0 = fitTime('2026-12-05T07:00:00Z');
-    const n = 300_000;
-    const body = new Uint8Array(fit.body.length + n * 13);
-    body.set(fit.body);
-    for (let i = 0; i < n; i++) {
-      view.setUint32(1, t0 + i, true);
-      view.setInt32(5, semicircles(48 + i * 1e-6), true);
-      view.setInt32(9, semicircles(16 + i * 1e-6), true);
-      body.set(row, fit.body.length + i * 13);
-    }
-    const header = new Fit().file(14, body.length).subarray(0, 14);
-    const started = performance.now();
-    const activity = parseFit(concat(header, body, Uint8Array.of(0, 0)))[0]!;
-    expect(performance.now() - started).toBeLessThan(2000);
+    const recording = (points: number): Uint8Array => {
+      const fit = new Fit().def(0, RECORD, TLL);
+      const row = new Uint8Array(13);
+      const view = new DataView(row.buffer);
+      const body = new Uint8Array(fit.body.length + points * 13);
+      body.set(fit.body);
+      for (let i = 0; i < points; i++) {
+        view.setUint32(1, t0 + i, true);
+        view.setInt32(5, semicircles(48 + i * 1e-6), true);
+        view.setInt32(9, semicircles(16 + i * 1e-6), true);
+        body.set(row, fit.body.length + i * 13);
+      }
+      const header = new Fit().file(14, body.length).subarray(0, 14);
+      return concat(header, body, Uint8Array.of(0, 0));
+    };
+    const n = 320_000;
+    const bytes = recording(n);
+    const activity = parseFit(bytes)[0]!;
     expect(activity.segments[0]!.lat).toHaveLength(n);
     expect(activity.segments[0]!.time?.[n - 1]).toBe(t0 + n - 1 + FIT_EPOCH_S);
+    // 64 times the points, about 64 times the work: not 64 x 64 times.
+    const grown = await growth(
+      [n / 64, n],
+      (points) => (points === n ? bytes : recording(points)),
+      parseFit,
+    );
+    expect(grown.ratio).toBeLessThan(proportional(64));
   });
 
   it('copes with header sizes from 12 to 255 and with headers larger than the file', () => {
@@ -860,7 +884,8 @@ describe('openZip under attack', () => {
       sound.length - 22 - 9 - new DataView(sound.buffer).getUint32(sound.length - 19, true);
     expect(new DataView(sound.buffer).getUint32(directoryStart, true)).toBe(0x02014b50);
     const random = prng(0x21b);
-    const started = performance.now();
+    let mutatedMs = 0;
+    let soundMs = 0;
     let stillReadable = 0;
     for (let round = 0; round < 1200; round++) {
       let bytes: Uint8Array;
@@ -876,10 +901,17 @@ describe('openZip under attack', () => {
           bytes[at] = value;
         }
       }
+      const before = cpuMs();
       stillReadable += await exerciseZip(blobOf(bytes), `round ${round}`);
+      const between = cpuMs();
+      await exerciseZip(blobOf(sound), 'sound');
+      soundMs += cpuMs() - between;
+      mutatedMs += between - before;
     }
     expect(stillReadable).toBeGreaterThan(1000); // the fuzzing is not just producing rejects
-    expect(performance.now() - started).toBeLessThan(20_000);
+    // No damage makes an archive expensive to go through: the damaged ones together cost no
+    // more than ten times the sound one, gone through right after each of them.
+    expect(mutatedMs).toBeLessThan(soundMs * 10);
   });
 
   it('survives ZIP64 records filled with edge values', async () => {
@@ -1238,31 +1270,41 @@ describe('openZip under attack', () => {
     }
   });
 
-  it('opens an archive of 100 000 members in reasonable time', async () => {
-    const count = 100_000;
-    const locals = new Bytes();
-    const centrals = new Bytes();
-    for (let i = 0; i < count; i++) {
-      const name = strToU8(`activities/${i}.gpx`);
-      const offset = locals.length;
-      locals.u32(0x04034b50).u16(20).u16(0).u16(0).u32(0).u32(0).u32(1).u32(1);
-      locals
-        .u16(name.length)
-        .u16(0)
-        .put(name)
-        .put([i & 0xff]);
-      centrals.u32(0x02014b50).u16(20).u16(20).u16(0).u16(0).u32(0).u32(0).u32(1).u32(1);
-      centrals.u16(name.length).u16(0).u16(0).u16(0).u16(0).u32(0).u32(offset).put(name);
-    }
-    const archive = concat(
-      locals.done(),
-      centrals.done(),
-      // The 16-bit count cannot hold 100 000; writers either wrap it or pin it at 0xFFFF.
-      endRecord(0xffff, centrals.length, locals.length),
+  it('opens an archive of 100 000 members at a cost in proportion to their number', async () => {
+    const archiveOf = (members: number): Blob => {
+      const locals = new Bytes();
+      const centrals = new Bytes();
+      for (let i = 0; i < members; i++) {
+        const name = strToU8(`activities/${i}.gpx`);
+        const offset = locals.length;
+        locals.u32(0x04034b50).u16(20).u16(0).u16(0).u32(0).u32(0).u32(1).u32(1);
+        locals
+          .u16(name.length)
+          .u16(0)
+          .put(name)
+          .put([i & 0xff]);
+        centrals.u32(0x02014b50).u16(20).u16(20).u16(0).u16(0).u32(0).u32(0).u32(1).u32(1);
+        centrals.u16(name.length).u16(0).u16(0).u16(0).u16(0).u32(0).u32(offset).put(name);
+      }
+      return blobOf(
+        locals.done(),
+        centrals.done(),
+        // The 16-bit count cannot hold 100 000; writers either wrap it or pin it at 0xFFFF.
+        endRecord(0xffff, centrals.length, locals.length),
+      );
+    };
+    const count = 102_400;
+    const archive = archiveOf(count);
+    // 64 times the members, about 64 times the work of reading the index: checking each name
+    // against all the others would make it 64 x 64 times.
+    const grown = await growth(
+      [count / 64, count],
+      (members) => (members === count ? archive : archiveOf(members)),
+      openZip,
+      2,
     );
-    const started = performance.now();
-    const zip = await openZip(blobOf(archive));
-    expect(performance.now() - started).toBeLessThan(15_000);
+    expect(grown.ratio).toBeLessThan(proportional(64));
+    const zip = await openZip(archive);
     expect(zip.entries).toHaveLength(count);
     expect(zip.entries[count - 1]!.name).toBe(`activities/${count - 1}.gpx`);
     expect(await zip.read(zip.entries[77_777]!)).toEqual(Uint8Array.of(77_777 & 0xff));
@@ -1295,24 +1337,30 @@ describe('sniffing and unpacking under attack', () => {
       Uint8Array.of(0xef, 0xbb, 0xbf, ...strToU8(gpxDoc('e'))),
     ];
     const random = prng(0x5a1ff);
-    const started = performance.now();
+    const probe = (bytes: Uint8Array): void => {
+      const format = sniffFormat(bytes);
+      expect(['zip', 'gzip', 'fit', 'gpx', 'tcx', 'unknown']).toContain(format);
+      expect(describeUnsupported(bytes).length).toBeGreaterThan(5);
+      expect(typeof decodeText(bytes)).toBe('string');
+      const parsed = parseActivityBytes(bytes, 'fuzz.bin.gz');
+      // Exactly one of the two: activities, or the reason there are none.
+      expect(parsed.activities.length > 0).toBe(parsed.reason === undefined);
+      if (parsed.reason !== undefined) expect(parsed.reason.length).toBeGreaterThan(5);
+    };
+    let mutatedMs = 0;
+    let seedMs = 0;
     for (let round = 0; round < 1600; round++) {
-      const bytes =
-        round % 8 === 7
-          ? noise(int(random, 300), round)
-          : mutate(seeds[round % seeds.length]!, random);
-      expect(() => {
-        const format = sniffFormat(bytes);
-        expect(['zip', 'gzip', 'fit', 'gpx', 'tcx', 'unknown']).toContain(format);
-        expect(describeUnsupported(bytes).length).toBeGreaterThan(5);
-        expect(typeof decodeText(bytes)).toBe('string');
-        const parsed = parseActivityBytes(bytes, 'fuzz.bin.gz');
-        // Exactly one of the two: activities, or the reason there are none.
-        expect(parsed.activities.length > 0).toBe(parsed.reason === undefined);
-        if (parsed.reason !== undefined) expect(parsed.reason.length).toBeGreaterThan(5);
-      }, `round ${round}`).not.toThrow();
+      const seed = seeds[round % seeds.length]!;
+      const bytes = round % 8 === 7 ? noise(int(random, 300), round) : mutate(seed, random);
+      const before = cpuMs();
+      expect(() => probe(bytes), `round ${round}`).not.toThrow();
+      const between = cpuMs();
+      probe(seed);
+      seedMs += cpuMs() - between;
+      mutatedMs += between - before;
     }
-    expect(performance.now() - started).toBeLessThan(10_000);
+    // Looking at a damaged file costs about what looking at the file it was made from costs.
+    expect(mutatedMs).toBeLessThan(seedMs * 10);
   });
 
   it('unpacks or refuses a gzip file cut at any byte, without throwing', () => {
@@ -1350,19 +1398,29 @@ describe('sniffing and unpacking under attack', () => {
     }
   });
 
-  it('unpacks a file made of thousands of gzip members (appended logs) completely', () => {
+  it('unpacks a file made of thousands of gzip members (appended logs) completely', async () => {
     const line = (i: number) => `<trkpt lat="48.${i}" lon="16.${i}"/>\n`;
-    const members: Uint8Array[] = [];
-    let expected = '';
-    for (let i = 0; i < 6000; i++) {
-      members.push(gzipSync(strToU8(line(i))));
-      expected += line(i);
-    }
-    const started = performance.now();
-    const result = gunzip(concat(...members));
-    expect(performance.now() - started).toBeLessThan(5000);
+    const appended = (count: number): { packed: Uint8Array; expected: string } => {
+      const members: Uint8Array[] = [];
+      let expected = '';
+      for (let i = 0; i < count; i++) {
+        members.push(gzipSync(strToU8(line(i))));
+        expected += line(i);
+      }
+      return { packed: concat(...members), expected };
+    };
+    const whole = appended(6400);
+    const result = gunzip(whole.packed);
     expect(result.ok).toBe(true);
-    if (result.ok) expect(text(result.bytes)).toBe(expected);
+    if (result.ok) expect(text(result.bytes)).toBe(whole.expected);
+    // Each member costs its own size, however many came before it: 64 times the members take
+    // about 64 times the work, not 64 x 64 times.
+    const grown = await growth(
+      [100, 6400],
+      (count) => (count === 6400 ? whole.packed : appended(count).packed),
+      (packed) => gunzip(packed),
+    );
+    expect(grown.ratio).toBeLessThan(proportional(64));
   });
 
   it('builds its decompression bombs correctly (a check of the test helper)', () => {
@@ -1381,31 +1439,51 @@ describe('sniffing and unpacking under attack', () => {
       new Uint8Array(8),
     );
     expect(bomb.length).toBeLessThan(2 * 1024 * 1024);
-    const started = performance.now();
-    const result = gunzip(bomb, 1024 * 1024);
-    expect(performance.now() - started).toBeLessThan(3000);
-    expect(result).toEqual({ ok: false, reason: 'Too large to import (over 1 MB once unpacked)' });
+    // What was unpacked shows in how much of the file the unpacker was handed. It gets the file
+    // in pieces of 64 KiB, of which this one has more than twenty, each good for ten megabytes
+    // of zeros: the first is over the limit already, and no second one may follow.
+    expect(bomb.length / (64 * 1024)).toBeGreaterThan(20);
+    const handedOver = vi.spyOn(Gunzip.prototype, 'push');
+    try {
+      const result = gunzip(bomb, 1024 * 1024);
+      expect(handedOver).toHaveBeenCalledTimes(1);
+      expect(result).toEqual({
+        ok: false,
+        reason: 'Too large to import (over 1 MB once unpacked)',
+        tooLarge: true,
+      });
+    } finally {
+      handedOver.mockRestore();
+    }
   });
 
-  it('gives up quickly on a gzip header whose file name or comment never ends', () => {
+  it('gives up quickly on a gzip header whose file name or comment never ends', async () => {
     // A gzip header may carry a file name (flag 8) and a comment (flag 16), each ended by a zero
     // byte. Without that zero the unpacker used to keep everything it was given and search all of
     // it again for every 64 KB piece: 16 MB took nine seconds, and four times as long for twice
     // the size. One flipped bit in the flags byte of a large download is enough to get there.
     const DAMAGED = 'Could not be unpacked (the .gz file is damaged or empty)';
-    const endless = (flags: number) => {
-      const bytes = new Uint8Array(16 * 1024 * 1024).fill(0x41);
+    const SIZE = 16 * 1024 * 1024;
+    const endless = (flags: number, size = SIZE) => {
+      const bytes = new Uint8Array(size).fill(0x41);
       bytes.set([0x1f, 0x8b, 8, flags, 0, 0, 0, 0, 0, 3]);
       return bytes;
     };
     const healthy = strToU8(gpxDoc('before the damage'));
     for (const flags of [8, 16, 24]) {
-      const started = performance.now();
       expect(gunzip(endless(flags)), `flags ${flags}`).toEqual({ ok: false, reason: DAMAGED });
       // Behind a healthy stream the same damage costs only itself: what came before is kept.
       const salvaged = gunzip(concat(gzipSync(healthy), endless(flags)));
       expect(salvaged.ok && text(salvaged.bytes), `flags ${flags}`).toBe(text(healthy));
-      expect(performance.now() - started, `flags ${flags}`).toBeLessThan(2000);
+      // "Quickly" is the opposite of what is described above: 64 times the size must cost about
+      // 64 times as much, not 64 x 64 times.
+      const grown = await growth(
+        [SIZE / 64, SIZE],
+        (size) => endless(flags, size),
+        (bytes) => gunzip(bytes),
+        2,
+      );
+      expect(grown.ratio, `flags ${flags}`).toBeLessThan(proportional(64));
     }
     expect(parseActivityBytes(endless(8), 'endless.gpx.gz')).toEqual({
       activities: [],
@@ -1442,26 +1520,38 @@ describe('sniffing and unpacking under attack', () => {
     }
   });
 
-  it('is not fooled or slowed down by text built to trip the root-element search', () => {
-    const tricky = [
-      '<' + 'a'.repeat(16_000),
-      '<a:'.repeat(5000),
-      '<' + 'gpx'.repeat(5000),
-      '<!doctype' + ' '.repeat(16_000),
-      ('<' + 'x-'.repeat(40) + ':').repeat(180),
-      '<?xml' + ' encoding'.repeat(1500),
-      '<?xml version="1.0" encoding="' + 'x'.repeat(300) + '"?>',
-      '<gpx'.repeat(4000),
-      '\ufeff'.repeat(5000) + '<gpx>',
+  it('is not fooled or slowed down by text built to trip the root-element search', async () => {
+    // Each text at `n` 64ths of its full length.
+    const tricky: ((n: number) => string)[] = [
+      (n) => '<' + 'a'.repeat(250 * n),
+      (n) => '<a:'.repeat(80 * n),
+      (n) => '<' + 'gpx'.repeat(80 * n),
+      (n) => '<!doctype' + ' '.repeat(250 * n),
+      (n) => ('<' + 'x-'.repeat(40) + ':').repeat(3 * n),
+      (n) => '<?xml' + ' encoding'.repeat(24 * n),
+      (n) => '<?xml version="1.0" encoding="' + 'x'.repeat(5 * n) + '"?>',
+      (n) => '<gpx'.repeat(63 * n),
+      (n) => '\ufeff'.repeat(80 * n) + '<gpx>',
     ];
-    const started = performance.now();
-    for (const t of tricky) {
+    for (const build of tricky) {
+      const t = build(64);
       const bytes = strToU8(t);
       expect(() => sniffFormat(bytes)).not.toThrow();
       expect(() => describeUnsupported(bytes)).not.toThrow();
       expect(decodeText(Uint8Array.of(...bytes, 0xff))).toContain(t.slice(1, 50));
+      // A search that backs up over what it has read costs 64 x 64 times more for 64 times
+      // the text; looking at it once costs 64 times more at most.
+      const grown = await growth(
+        [1, 64],
+        (n) => strToU8(build(n)),
+        (text) => {
+          sniffFormat(text);
+          describeUnsupported(text);
+          decodeText(text);
+        },
+      );
+      expect(grown.ratio, t.slice(0, 20)).toBeLessThan(proportional(64));
     }
-    expect(performance.now() - started).toBeLessThan(500);
     expect(sniffFormat(strToU8('<gpxx><gpx-data><ns:gpxfile>'))).toBe('unknown');
     expect(sniffFormat(strToU8('<' + 'a'.repeat(100) + ':gpx>'))).toBe('gpx');
   });
@@ -1559,11 +1649,18 @@ describe('importFiles under attack', () => {
       ['bundle.zip', archive],
     ];
     const random = prng(0x1a907);
-    const started = performance.now();
+    const sound = seeds.map(([name, bytes]) => file(name, bytes));
+    let mutatedMs = 0;
+    let soundMs = 0;
     for (let round = 0; round < 600; round++) {
       const files = seeds.map(([name, bytes]) => file(name, mutate(bytes, random)));
       const rec = recorder();
+      const before = cpuMs();
       await expect(importFiles(files, rec.sink), `round ${round}`).resolves.toBeUndefined();
+      const between = cpuMs();
+      await importFiles(sound, recorder().sink);
+      soundMs += cpuMs() - between;
+      mutatedMs += between - before;
       expectFriendlySkips(rec.skips);
       for (const [name] of seeds) {
         const mentioned =
@@ -1590,41 +1687,66 @@ describe('importFiles under attack', () => {
         0, 1, 2, 3, 4, 5, 6,
       ]);
     }
-    expect(performance.now() - started).toBeLessThan(30_000);
+    // Importing the damaged files costs about what importing the files they were made from
+    // costs, done right after each batch.
+    expect(mutatedMs).toBeLessThan(soundMs * 10);
   });
 
   it('gets through thousands of small files without slowing down', async () => {
-    const files: ImportFile[] = [];
-    for (let i = 0; i < 3000; i++) {
-      files.push(
-        i % 3 === 0
-          ? file(`${i}.gpx`, gpxDoc(`run ${i}`))
-          : i % 3 === 1
-            ? file(`${i}.fit`, richFit(3))
-            : file(`${i}.txt`, `note ${i}`),
-      );
-    }
+    const batch = (count: number): ImportFile[] => {
+      const files: ImportFile[] = [];
+      for (let i = 0; i < count; i++) {
+        files.push(
+          i % 3 === 0
+            ? file(`${i}.gpx`, gpxDoc(`run ${i}`))
+            : i % 3 === 1
+              ? file(`${i}.fit`, richFit(3))
+              : file(`${i}.txt`, `note ${i}`),
+        );
+      }
+      return files;
+    };
+    const COUNT = 3072;
+    const files = batch(COUNT);
     const rec = recorder();
-    const started = performance.now();
     await importFiles(files, rec.sink);
-    expect(performance.now() - started).toBeLessThan(10_000);
-    expect(rec.activities).toHaveLength(2000);
-    expect(rec.skips).toHaveLength(1000);
-    expect(rec.progress.map((p) => p.done)).toEqual(Array.from({ length: 3001 }, (_, i) => i));
+    expect(rec.activities).toHaveLength((COUNT * 2) / 3);
+    expect(rec.skips).toHaveLength(COUNT / 3);
+    expect(rec.progress.map((p) => p.done)).toEqual(Array.from({ length: COUNT + 1 }, (_, i) => i));
+    // "Without slowing down": the last file costs what the first did. 64 times the files then
+    // cost about 64 times as much; if each cost more than the one before, 64 x 64 times.
+    const grown = await growth(
+      [COUNT / 64, COUNT],
+      (count) => (count === COUNT ? files : batch(count)),
+      (list) => importFiles(list, recorder().sink),
+      2,
+    );
+    expect(grown.ratio).toBeLessThan(proportional(64));
   });
 
   it('imports a ZIP of thousands of members and reports each unusable one by its path', async () => {
-    const members: Record<string, Uint8Array> = {};
-    for (let i = 0; i < 2500; i++) {
-      members[`export/activities/${i}.${i % 5 === 0 ? 'json' : 'gpx'}`] =
-        i % 5 === 0 ? strToU8(`{"id":${i}}`) : strToU8(gpxDoc(`m${i}`));
-    }
+    const archiveOf = (count: number): ImportFile[] => {
+      const members: Record<string, Uint8Array> = {};
+      for (let i = 0; i < count; i++) {
+        members[`export/activities/${i}.${i % 5 === 0 ? 'json' : 'gpx'}`] =
+          i % 5 === 0 ? strToU8(`{"id":${i}}`) : strToU8(gpxDoc(`m${i}`));
+      }
+      return [file('garmin.zip', zipSync(members, { level: 1 }))];
+    };
+    const COUNT = 2560;
+    const archive = archiveOf(COUNT);
     const rec = recorder();
-    const started = performance.now();
-    await importFiles([file('garmin.zip', zipSync(members, { level: 1 }))], rec.sink);
-    expect(performance.now() - started).toBeLessThan(10_000);
-    expect(rec.activities).toHaveLength(2000);
-    expect(rec.skips).toHaveLength(500);
+    await importFiles(archive, rec.sink);
+    // The work grows with the number of members, not with its square.
+    const grown = await growth(
+      [COUNT / 64, COUNT],
+      (count) => (count === COUNT ? archive : archiveOf(count)),
+      (list) => importFiles(list, recorder().sink),
+      2,
+    );
+    expect(grown.ratio).toBeLessThan(proportional(64));
+    expect(rec.activities).toHaveLength((COUNT * 4) / 5);
+    expect(rec.skips).toHaveLength(COUNT / 5);
     expect(rec.skips[1]).toEqual({
       name: 'garmin.zip/export/activities/5.json',
       reason: 'Not a GPX, TCX or FIT file',

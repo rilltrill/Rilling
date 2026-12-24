@@ -62,6 +62,33 @@ function isSystemClutter(path: string): boolean {
   return /^(thumbs\.db|desktop\.ini)$/i.test(parts[parts.length - 1] ?? '');
 }
 
+/**
+ * The folder in which a Strava account export keeps the routes its owner PLANNED in the route
+ * builder. Nobody ran those, and a planned loop imported as a run would claim ground that was
+ * never covered. The Strava importer never opens that folder; an export that is not recognised as
+ * one (its activities.csv was taken out, say) must not get them in through the back door.
+ */
+const PLANNED_ROUTES_FOLDER = 'routes';
+
+/** True when `path` lies in a folder called "routes", at any depth and in any letter case. */
+function isInRoutesFolder(path: string): boolean {
+  const parts = path.split('/');
+  // The last part is the file itself: a file called "routes" is not a folder of them.
+  for (let i = 0; i < parts.length - 1; i++) {
+    if ((parts[i] as string).toLowerCase() === PLANNED_ROUTES_FOLDER) return true;
+  }
+  return false;
+}
+
+/** What the report says about the routes folder of a plain ZIP that was passed over. */
+function plannedRoutesReason(count: number): string {
+  const files = count === 1 ? '1 file' : `${count.toLocaleString('en')} files`;
+  return (
+    `${files} in the folder "routes" left out: in a Strava export that folder holds routes ` +
+    'that were planned, not runs. To import them anyway, choose those files on their own'
+  );
+}
+
 /** Hands the outcome of parsing one file to the sink: its activities, or the reason it has none. */
 async function deliver(result: ParsedFile, name: string, sink: ImportSink): Promise<void> {
   if (result.activities.length === 0) {
@@ -108,13 +135,21 @@ async function importZipMember(
   await deliver(parseActivityBytes(await zip.read(entry), entry.name), name, sink);
 }
 
-/** A ZIP that is neither of the known exports: import whatever activity files are in it. */
+/**
+ * A ZIP that is neither of the known exports: import whatever activity files are in it.
+ *
+ * Files in a folder called "routes" are passed over, and the report says how many (see
+ * PLANNED_ROUTES_FOLDER), unless the archive holds nothing else: someone who zips a folder of
+ * that name on its own means the files in it.
+ */
 async function importPlainZip(zipName: string, zip: ZipArchive, sink: ImportSink): Promise<void> {
-  const members = zip.entries.filter((entry) => !entry.isDirectory && !isSystemClutter(entry.name));
-  if (members.length === 0) {
+  const files = zip.entries.filter((entry) => !entry.isDirectory && !isSystemClutter(entry.name));
+  if (files.length === 0) {
     sink.skip({ name: zipName, reason: 'This ZIP archive contains no files' });
     return;
   }
+  const others = files.filter((entry) => !isInRoutesFolder(entry.name));
+  const members = others.length > 0 ? others : files;
   for (const [index, entry] of members.entries()) {
     if (isCancelled(sink)) return;
     const name = `${zipName}/${entry.name}`;
@@ -125,6 +160,10 @@ async function importPlainZip(zipName: string, zip: ZipArchive, sink: ImportSink
       // One unreadable member (encrypted, exotic compression, damaged) must not cost the others.
       sink.skip({ name, reason: failureReason(err) });
     }
+  }
+  const planned = files.length - members.length;
+  if (planned > 0 && !isCancelled(sink)) {
+    sink.skip({ name: zipName, reason: plannedRoutesReason(planned) });
   }
 }
 

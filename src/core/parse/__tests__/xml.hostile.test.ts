@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { ALL_SPORTS } from '../../types';
 import type { ParsedActivity, Sport } from '../../types';
+import { cpuMs, growth, proportional } from '../../__tests__/cost';
 import { nameFromFileName, parseGpx } from '../gpx';
 import { sportFromFit, sportFromLabel } from '../sport';
 import { parseTcx } from '../tcx';
@@ -318,6 +319,10 @@ function scanInPieces(xml: string, cuts: readonly number[]): { seen: string[]; c
 const randomCuts = (r: Rng, length: number): number[] =>
   Array.from({ length: 1 + r.int(5) }, () => r.int(length + 1)).sort((a, b) => a - b);
 
+// Megabytes of markup and thousands of generated files: on a busy machine a test here may take
+// many times longer than usual. A hang still fails, only later.
+vi.setConfig({ testTimeout: 120_000 });
+
 describe('scanXml: generated well-formed documents', () => {
   it('reports exactly the elements, attributes and text that were written', () => {
     for (let seed = 1; seed <= 3000; seed++) {
@@ -517,23 +522,32 @@ describe('hostile input: damaged documents', () => {
   ] as const;
 
   it('never throws on 1600 mutated files, and returns only well-formed activities', () => {
-    const started = performance.now();
     let withResult = 0;
+    let damagedMs = 0;
+    let intactMs = 0;
     for (let seed = 1; seed <= 1600; seed++) {
-      const text = mutate(seed % 2 ? GPX_BASE : TCX_BASE, rng(seed));
+      const intact = seed % 2 ? GPX_BASE : TCX_BASE;
+      const text = mutate(intact, rng(seed));
       // Each damaged file goes through BOTH parsers: content sniffing can be fooled.
       for (const [name, parse] of parsers) {
         let result: ParsedActivity[] = [];
+        const before = cpuMs();
         expect(() => {
           result = parse(text, 'activities/damaged.gpx');
         }, `${name}, seed ${seed}`).not.toThrow();
+        const between = cpuMs();
+        parse(intact, 'activities/intact.gpx');
+        damagedMs += between - before;
+        intactMs += cpuMs() - between;
         expect(violation(result), `${name}, seed ${seed}: ${JSON.stringify(text)}`).toBeUndefined();
         if (result.length > 0) withResult++;
       }
     }
     // The damage is light: most files must still yield their track, or this test tests nothing.
     expect(withResult).toBeGreaterThan(800);
-    expect(performance.now() - started).toBeLessThan(10_000);
+    // Damage must not make a file expensive to read. Each damaged file is weighed against the
+    // file it was made from, read right after it: a machine that is busy slows both alike.
+    expect(damagedMs).toBeLessThan(intactMs * 10);
   });
 
   it('never throws on files damaged at the byte level, whatever they are decoded as', () => {
@@ -665,85 +679,93 @@ describe('hostile input: files cut off at every possible position', () => {
 
 describe('hostile input: shapes meant to make a parser slow', () => {
   // Each shape is ~2 MB. Anything quadratic in there would need minutes, not milliseconds
-  // (the whole list takes well under a second on a laptop), so the limit can be generous.
+  // (the whole list takes well under a second on a laptop).
   const SIZE = 2 * 1024 * 1024;
   const twoPoints = '<trkseg><trkpt lat="1" lon="2"/><trkpt lat="1.1" lon="2.1"/></trkseg>';
   const tcxPoint =
     '<Trackpoint><Time>2023-05-01T10:00:00Z</Time><Position><LatitudeDegrees>52</LatitudeDegrees>' +
     '<LongitudeDegrees>13</LongitudeDegrees></Position>';
-  const fill = (unit: string): string => unit.repeat(Math.floor(SIZE / unit.length));
+  /** Every shape is built twice: at SIZE, and at a 64th of it to see how its cost grows. */
+  const SMALLER = SIZE / 64;
+  const filler =
+    (size: number) =>
+    (unit: string): string =>
+      unit.repeat(Math.floor(size / unit.length));
 
   it(
     'parseGpx copes with megabytes of unclosed, mismatched and oversized markup',
     {
       timeout: 120_000,
     },
-    () => {
-      const shapes: [label: string, xml: string, points?: number][] = [
-        ['points never closed', `<gpx><trk><trkseg>${fill('<trkpt lat="1" lon="2">')}`],
-        [
-          '... closed by the segment',
-          `<gpx><trk><trkseg>${fill('<trkpt lat="1" lon="2">')}</trkseg>`,
-        ],
-        ['segments never closed', `<gpx><trk>${fill('<trkseg>')}`, 0],
-        ['tracks never closed', `<gpx>${fill('<trk><name>x</name>')}`, 0],
-        [
-          'a name in a million pieces',
-          `<gpx><trk><name>${fill('<![CDATA[x]]>')}</name>${twoPoints}`,
-          2,
-        ],
-        ['a name of megabytes', `<gpx><trk><name>${fill('x ')}</name>${twoPoints}`, 2],
-        ['a type of megabytes', `<gpx><trk><type>${fill('run ')}</type>${twoPoints}`, 2],
-        [
-          'megabytes of blanks in a time',
-          `<gpx><trk><trkseg><trkpt lat="1" lon="2"><time>${fill(' ')}2023-05-01T00:00:00Z</time></trkpt><trkpt lat="1" lon="2"/>`,
-          2,
-        ],
-        [
-          'a time made of entities',
-          `<gpx><trk><trkseg><trkpt lat="1" lon="2"><time>${fill('&amp;')}</time></trkpt><trkpt lat="1" lon="2"/>`,
-          2,
-        ],
-        [
-          'a flood of route shape points',
-          `<gpx><rte><rtept lat="1" lon="2"><extensions>${fill('<gpxx:rpt lat="1" lon="2"/>')}</extensions></rtept></rte>`,
-        ],
-        [
-          'route points never closed',
-          `<gpx><rte>${fill('<rtept lat="1" lon="2"><gpxx:rpt lat="1" lon="2">')}`,
-        ],
-        [
-          'deep nesting, then stray end tags',
-          `<gpx>${fill('<a>').slice(0, SIZE / 2)}${fill('</b>').slice(0, SIZE / 2)}`,
-          0,
-        ],
-        [
-          'deep nesting, then good points',
-          `<gpx>${fill('<a>').slice(0, SIZE / 2)}${fill('<trkpt lat="1" lon="2"><time>2023-05-01T00:00:00Z</time></trkpt>').slice(0, SIZE / 2)}`,
-        ],
-        [
-          'every point closed by the wrong tag',
-          `<gpx><trk><trkseg>${fill('<trkpt lat="1" lon="2"><x></trkpt>')}`,
-        ],
-        ['a coordinate of megabytes', `<gpx><trk><trkseg><trkpt lat="${fill('1')}" lon="2"/>`, 0],
-        [
-          'one attribute a million times',
-          `<gpx><trk><trkseg><trkpt ${fill('lat="1" lon="2" ')}/><trkpt lat="1" lon="2"/>`,
-          2,
-        ],
-        ['only "<"', `<gpx><trk><name>${fill('<')}`, 0],
-        ['only tag openers', `<gpx><trk><name>${fill('<a')}`, 0],
-        ['only end tags', `<gpx><trk><name>${fill('</a>')}`, 0],
-        ['a DOCTYPE that never ends', `<!DOCTYPE x [${fill('<')}`, 0],
-        ['a DOCTYPE of quotes', `<!DOCTYPE x [${fill('"\'')}`, 0],
-        ['only "<!"', fill('<!'), 0],
-        ['only "<?"', fill('<?'), 0],
-        ['only empty comments', fill('<!---->'), 0],
-        ['only NUL bytes', fill('\u0000'), 0],
-        ['megabytes of blanks, then a track', `${fill(' ')}<gpx><trk>${twoPoints}`, 2],
-      ];
-      const started = performance.now();
-      for (const [label, xml, points] of shapes) {
+    async () => {
+      const shapesOf = (size: number): [label: string, xml: string, points?: number][] => {
+        const fill = filler(size);
+        return [
+          ['points never closed', `<gpx><trk><trkseg>${fill('<trkpt lat="1" lon="2">')}`],
+          [
+            '... closed by the segment',
+            `<gpx><trk><trkseg>${fill('<trkpt lat="1" lon="2">')}</trkseg>`,
+          ],
+          ['segments never closed', `<gpx><trk>${fill('<trkseg>')}`, 0],
+          ['tracks never closed', `<gpx>${fill('<trk><name>x</name>')}`, 0],
+          [
+            'a name in a million pieces',
+            `<gpx><trk><name>${fill('<![CDATA[x]]>')}</name>${twoPoints}`,
+            2,
+          ],
+          ['a name of megabytes', `<gpx><trk><name>${fill('x ')}</name>${twoPoints}`, 2],
+          ['a type of megabytes', `<gpx><trk><type>${fill('run ')}</type>${twoPoints}`, 2],
+          [
+            'megabytes of blanks in a time',
+            `<gpx><trk><trkseg><trkpt lat="1" lon="2"><time>${fill(' ')}2023-05-01T00:00:00Z</time></trkpt><trkpt lat="1" lon="2"/>`,
+            2,
+          ],
+          [
+            'a time made of entities',
+            `<gpx><trk><trkseg><trkpt lat="1" lon="2"><time>${fill('&amp;')}</time></trkpt><trkpt lat="1" lon="2"/>`,
+            2,
+          ],
+          [
+            'a flood of route shape points',
+            `<gpx><rte><rtept lat="1" lon="2"><extensions>${fill('<gpxx:rpt lat="1" lon="2"/>')}</extensions></rtept></rte>`,
+          ],
+          [
+            'route points never closed',
+            `<gpx><rte>${fill('<rtept lat="1" lon="2"><gpxx:rpt lat="1" lon="2">')}`,
+          ],
+          [
+            'deep nesting, then stray end tags',
+            `<gpx>${fill('<a>').slice(0, size / 2)}${fill('</b>').slice(0, size / 2)}`,
+            0,
+          ],
+          [
+            'deep nesting, then good points',
+            `<gpx>${fill('<a>').slice(0, size / 2)}${fill('<trkpt lat="1" lon="2"><time>2023-05-01T00:00:00Z</time></trkpt>').slice(0, size / 2)}`,
+          ],
+          [
+            'every point closed by the wrong tag',
+            `<gpx><trk><trkseg>${fill('<trkpt lat="1" lon="2"><x></trkpt>')}`,
+          ],
+          ['a coordinate of megabytes', `<gpx><trk><trkseg><trkpt lat="${fill('1')}" lon="2"/>`, 0],
+          [
+            'one attribute a million times',
+            `<gpx><trk><trkseg><trkpt ${fill('lat="1" lon="2" ')}/><trkpt lat="1" lon="2"/>`,
+            2,
+          ],
+          ['only "<"', `<gpx><trk><name>${fill('<')}`, 0],
+          ['only tag openers', `<gpx><trk><name>${fill('<a')}`, 0],
+          ['only end tags', `<gpx><trk><name>${fill('</a>')}`, 0],
+          ['a DOCTYPE that never ends', `<!DOCTYPE x [${fill('<')}`, 0],
+          ['a DOCTYPE of quotes', `<!DOCTYPE x [${fill('"\'')}`, 0],
+          ['only "<!"', fill('<!'), 0],
+          ['only "<?"', fill('<?'), 0],
+          ['only empty comments', fill('<!---->'), 0],
+          ['only NUL bytes', fill('\u0000'), 0],
+          ['megabytes of blanks, then a track', `${fill(' ')}<gpx><trk>${twoPoints}`, 2],
+        ];
+      };
+      const smaller = shapesOf(SMALLER);
+      for (const [index, [label, xml, points]] of shapesOf(SIZE).entries()) {
         let result: ParsedActivity[] = [];
         expect(() => {
           result = parseGpx(xml);
@@ -751,43 +773,62 @@ describe('hostile input: shapes meant to make a parser slow', () => {
         expect(violation(result), label).toBeUndefined();
         if (points !== undefined) expect(pointCount(result), label).toBe(points);
         else expect(pointCount(result), label).toBeGreaterThan(10_000);
+        // 64 times the shape may cost about 64 times as much. Anything that goes over what it
+        // has already seen once per item costs 64 x 64 times as much.
+        const small = smaller[index]?.[1] ?? '';
+        const cost = await growth(
+          [SMALLER, SIZE],
+          (size) => (size === SIZE ? xml : small),
+          parseGpx,
+          2,
+        );
+        expect(cost.ratio, label).toBeLessThan(proportional(64));
       }
-      expect(performance.now() - started).toBeLessThan(20_000);
     },
   );
 
-  it('parseTcx copes with the same kind of thing', { timeout: 120_000 }, () => {
+  it('parseTcx copes with the same kind of thing', { timeout: 120_000 }, async () => {
     const head = '<TrainingCenterDatabase><Activities>';
-    const shapes: [label: string, xml: string, activities: number][] = [
-      [
-        'trackpoints never closed',
-        `${head}<Activity Sport="Running"><Lap><Track>${fill(tcxPoint)}`,
-        1,
-      ],
-      ['activities never closed', `${head}${fill('<Activity Sport="Running">')}`, 0],
-      ['tracks never closed', `${head}<Activity>${fill('<Track>')}`, 0],
-      [
-        'a flood of laps',
-        `${head}<Activity>${fill('<Lap StartTime="x"><TotalTimeSeconds>1</TotalTimeSeconds><DistanceMeters>1</DistanceMeters></Lap>')}${tcxPoint}</Trackpoint>${tcxPoint}</Trackpoint>`,
-        1,
-      ],
-      [
-        'notes in a million pieces',
-        `${head}<Activity><Notes>${fill('<![CDATA[x]]>')}</Notes>${tcxPoint}</Trackpoint>${tcxPoint}</Trackpoint>`,
-        1,
-      ],
-      ['only end tags', `${head}<Activity>${fill('</Trackpoint>')}`, 0],
-    ];
-    const started = performance.now();
-    for (const [label, xml, activities] of shapes) {
+    const shapesOf = (size: number): [label: string, xml: string, activities: number][] => {
+      const fill = filler(size);
+      return [
+        [
+          'trackpoints never closed',
+          `${head}<Activity Sport="Running"><Lap><Track>${fill(tcxPoint)}`,
+          1,
+        ],
+        ['activities never closed', `${head}${fill('<Activity Sport="Running">')}`, 0],
+        ['tracks never closed', `${head}<Activity>${fill('<Track>')}`, 0],
+        [
+          'a flood of laps',
+          `${head}<Activity>${fill('<Lap StartTime="x"><TotalTimeSeconds>1</TotalTimeSeconds><DistanceMeters>1</DistanceMeters></Lap>')}${tcxPoint}</Trackpoint>${tcxPoint}</Trackpoint>`,
+          1,
+        ],
+        [
+          'notes in a million pieces',
+          `${head}<Activity><Notes>${fill('<![CDATA[x]]>')}</Notes>${tcxPoint}</Trackpoint>${tcxPoint}</Trackpoint>`,
+          1,
+        ],
+        ['only end tags', `${head}<Activity>${fill('</Trackpoint>')}`, 0],
+      ];
+    };
+    const smaller = shapesOf(SMALLER);
+    for (const [index, [label, xml, activities]] of shapesOf(SIZE).entries()) {
       let result: ParsedActivity[] = [];
       expect(() => {
         result = parseTcx(xml);
       }, label).not.toThrow();
       expect(violation(result), label).toBeUndefined();
       expect(result.length, label).toBe(activities);
+      const small = smaller[index]?.[1] ?? '';
+      const cost = await growth(
+        [SMALLER, SIZE],
+        (size) => (size === SIZE ? xml : small),
+        parseTcx,
+        2,
+      );
+      expect(cost.ratio, label).toBeLessThan(proportional(64));
     }
-    expect(performance.now() - started).toBeLessThan(20_000);
   });
 });
 
@@ -796,7 +837,11 @@ describe('hostile input: shapes meant to make a parser slow', () => {
 // ---------------------------------------------------------------------------------------------
 
 interface ExpectedActivity {
-  segments: { lat: number[]; lng: number[]; time?: number[] }[];
+  /**
+   * `loose` is not part of what a parser hands on: the times of a segment that cannot keep them
+   * because one of its points has none. They count when the times of the file are judged.
+   */
+  segments: { lat: number[]; lng: number[]; time?: number[]; loose?: number[] }[];
   name?: string;
   sport?: Sport;
   startTime?: number;
@@ -826,7 +871,9 @@ function expectedSegments(lists: readonly ModelPoint[][]): ExpectedActivity['seg
       lng: kept.map((p) => p.lng),
     };
     // All or nothing: one kept point without a time costs the segment its time array.
-    if (kept.every((p) => !Number.isNaN(p.time))) segment.time = kept.map((p) => p.time);
+    const times = kept.map((p) => p.time).filter((t) => !Number.isNaN(t));
+    if (times.length === kept.length) segment.time = times;
+    else if (times.length > 0) segment.loose = times;
     segments.push(segment);
   }
   return segments;
@@ -957,9 +1004,13 @@ function settleExpected(
   let firstRealPointS: number | undefined;
   let forward = 0;
   let backward = 0;
-  for (const segment of expected.segments) {
-    const time = segment.time;
-    if (!time) continue;
+  // The segments that keep their times first, then the times of those that cannot.
+  const lists = [
+    ...expected.segments.filter((segment) => segment.time),
+    ...expected.segments.filter((segment) => segment.loose),
+  ];
+  for (const segment of lists) {
+    const time = (segment.time ?? segment.loose) as number[];
     hadTimes = true;
     firstRealPointS ??= time.find(real);
     // One time that cannot be real costs the segment all of its times.

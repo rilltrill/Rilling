@@ -80,7 +80,7 @@ afterEach(() => {
 });
 
 describe('importAppleHealthExport on a large export', () => {
-  it('scans 150 MB of records in a few seconds without turning them into text', async () => {
+  it('scans 150 MB of records without turning them into text', async () => {
     const { blob, xmlBytes } = buildExport();
     expect(xmlBytes).toBeGreaterThan(XML_MEGABYTES * MEGABYTE);
     expect(blob.size).toBeLessThan(4 * MEGABYTE);
@@ -139,10 +139,12 @@ describe('importAppleHealthExport on a large export', () => {
       expect(p.total).toBe(total);
       if (i > 0) expect(p.done).toBeGreaterThanOrEqual((scan[i - 1] as ImportProgress).done);
     }
+    // (The longer it took, the more reports there may be: on a busy machine both grow.)
     expect(scan.length).toBeLessThanOrEqual(2 + Math.ceil(elapsedMs / 250));
 
-    // About one second on a developer machine, nearly all of it spent unpacking. The bound is
-    // loose because test machines are slow and run other tests at the same time.
-    expect(elapsedMs).toBeLessThan(8000);
-  }, 60_000);
+    // How long it took is not asserted: about one second on a developer machine, nearly all of
+    // it spent unpacking, and many times that on a busy one. What makes it quick is counted
+    // above (no megabyte of it was turned into text), and that the cost of the scan grows no
+    // faster than the file does is shown in appleHealth.scanner.test.ts.
+  }, 120_000);
 });

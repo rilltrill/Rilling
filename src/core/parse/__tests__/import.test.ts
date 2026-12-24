@@ -9,6 +9,10 @@ import { importStravaExport, isStravaExport } from '../stravaExport';
 import { parseTcx } from '../tcx';
 import type { ImportFile, ImportProgress, ImportSink, ImportSkip, ZipArchive } from '../types';
 
+// On a busy machine a test here can take many times longer than usual, so the limit on how long
+// a test may run is a generous one. A test that hangs still fails, only later.
+vi.setConfig({ testTimeout: 120_000 });
+
 // The XML parsers, the two export importers and the sport mapping belong to other modules with
 // their own tests. Stand-ins keep these tests about the orchestration: what is recognised as
 // what, in which order things reach the sink, and what is said about the files that are skipped.
@@ -508,6 +512,138 @@ describe('importFiles', () => {
       ]);
     });
 
+    describe('a folder of planned routes in a plain ZIP', () => {
+      const PLANNED = (count: string): string =>
+        `${count} in the folder "routes" left out: in a Strava export that folder holds routes ` +
+        'that were planned, not runs. To import them anyway, choose those files on their own';
+
+      it('leaves the routes folder out when the archive holds anything else, and says so', async () => {
+        // A Strava export whose activities.csv was taken out: no longer recognised as one.
+        const rec = recorder();
+        await importFiles(
+          [
+            file(
+              'export_1.zip',
+              zipSync({
+                'activities/1.gpx': strToU8(gpx('ran this')),
+                'routes/': new Uint8Array(0),
+                'routes/Planned_loop.gpx': strToU8(gpx('only planned')),
+                'routes/Another.gpx.gz': gzipSync(strToU8(gpx('planned too'))),
+                'routes/.DS_Store': strToU8('finder data'),
+                'media/photo.jpg': noise(2000),
+              }),
+            ),
+          ],
+          rec.sink,
+        );
+        expect(rec.names()).toEqual(['ran this']);
+        expect(rec.skips).toEqual([
+          { name: 'export_1.zip/media/photo.jpg', reason: 'Not a GPX, TCX or FIT file' },
+          { name: 'export_1.zip', reason: PLANNED('2 files') },
+        ]);
+        // The planned routes were not so much as opened, and progress does not count them.
+        expect(vi.mocked(parseGpx).mock.calls.map((c) => c[1])).toEqual(['activities/1.gpx']);
+        expect(rec.progress.filter((p) => p.total === 2).map((p) => p.label)).toEqual([
+          'Reading activities/1.gpx',
+          'Reading media/photo.jpg',
+        ]);
+      });
+
+      it('goes by the folder at any depth and in any letter case, and by nothing else', async () => {
+        const rec = recorder();
+        await importFiles(
+          [
+            file(
+              'mixed.zip',
+              zipSync({
+                'export_1/Routes/one.gpx': strToU8(gpx('planned one')),
+                'export_1/ROUTES/deeper/two.gpx': strToU8(gpx('planned two')),
+                'a/b/routes/three.gpx': strToU8(gpx('planned three')),
+                // None of these is a folder called "routes".
+                routes: strToU8(gpx('a file called routes')),
+                'routes.gpx': strToU8(gpx('routes.gpx')),
+                'my-routes/four.gpx': strToU8(gpx('my-routes')),
+                'routes2/five.gpx': strToU8(gpx('routes2')),
+                'workout-routes/six.gpx': strToU8(gpx('workout-routes')),
+              }),
+            ),
+          ],
+          rec.sink,
+        );
+        expect(rec.names()).toEqual([
+          'a file called routes',
+          'routes.gpx',
+          'my-routes',
+          'routes2',
+          'workout-routes',
+        ]);
+        expect(rec.skips).toEqual([{ name: 'mixed.zip', reason: PLANNED('3 files') }]);
+      });
+
+      it('counts a single file as one', async () => {
+        const rec = recorder();
+        await importFiles(
+          [
+            file(
+              'two.zip',
+              zipSync({ 'run.gpx': strToU8(gpx('run')), 'routes/plan.gpx': strToU8(gpx('plan')) }),
+            ),
+          ],
+          rec.sink,
+        );
+        expect(rec.names()).toEqual(['run']);
+        expect(rec.skips).toEqual([{ name: 'two.zip', reason: PLANNED('1 file') }]);
+      });
+
+      it('imports the routes folder when the archive holds nothing else', async () => {
+        // Someone who zips that folder on its own means the files in it.
+        const rec = recorder();
+        await importFiles(
+          [
+            file(
+              'routes.zip',
+              zipSync({
+                'routes/': new Uint8Array(0),
+                'routes/one.gpx': strToU8(gpx('one')),
+                'routes/two.gpx': strToU8(gpx('two')),
+                'routes/.DS_Store': strToU8('finder data'),
+                '__MACOSX/routes/._one.gpx': strToU8('resource fork'),
+              }),
+            ),
+            file('wrapped.zip', zipSync({ 'export/routes/three.gpx': strToU8(gpx('three')) })),
+          ],
+          rec.sink,
+        );
+        expect(rec.names()).toEqual(['one', 'two', 'three']);
+        expect(rec.skips).toEqual([]);
+      });
+
+      it('says nothing about them when the import was stopped', async () => {
+        let cancelled = false;
+        const rec = recorder({
+          activity() {
+            cancelled = true;
+          },
+          cancelled: () => cancelled,
+        });
+        await importFiles(
+          [
+            file(
+              'stopped.zip',
+              zipSync({
+                'a.gpx': strToU8(gpx('a')),
+                'b.gpx': strToU8(gpx('b')),
+                'routes/plan.gpx': strToU8(gpx('plan')),
+              }),
+            ),
+          ],
+          rec.sink,
+        );
+        expect(rec.skips).toEqual([]);
+        expect(vi.mocked(parseGpx).mock.calls.map((c) => c[1])).toEqual(['a.gpx']);
+      });
+    });
+
     it("reports a damaged ZIP with the reader's own explanation and carries on", async () => {
       const archive = zipSync({ 'a.gpx': strToU8(gpx('a')), 'b.gpx': strToU8(gpx('b')) });
       const rec = recorder();
@@ -866,6 +1002,7 @@ describe('gunzip', () => {
     expect(gunzip(bomb, 1024 * 1024)).toEqual({
       ok: false,
       reason: 'Too large to import (over 1 MB once unpacked)',
+      tooLarge: true,
     });
     expect(unpack(bomb, 5_000_000)).toHaveLength(5_000_000);
   });

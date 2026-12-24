@@ -359,8 +359,11 @@ export function parseFit(bytes: Uint8Array, fileName?: string): ParsedActivity[]
 
   const segment: RawSegment = { lat: fit.lat, lng: fit.lng };
   // All or nothing: the track cleaner judges speed between neighbours, so times are only handed
-  // over when every point has one.
+  // over when every point has one. Otherwise the times there are still say whether this is a
+  // recording (see `keepRecordedTimes`).
+  const loose: number[][] = [];
   if (fit.untimedPoints === 0) segment.time = fit.time;
+  else if (fit.untimedPoints < fit.time.length) loose.push(fit.time.filter(Number.isFinite));
 
   const activity: ParsedActivity = { segments: [segment], detail: 'full' };
 
@@ -389,6 +392,7 @@ export function parseFit(bytes: Uint8Array, fileName?: string): ParsedActivity[]
       fit.firstRecordTime === undefined ? undefined : fit.firstRecordTime * 1000,
       sessionStart === undefined ? undefined : (sessionStart + FIT_EPOCH_S) * 1000,
     ],
+    loose,
   });
   // Zero means "the device did not fill this in" as often as it means zero, and the engine can
   // work both out from the track.

@@ -69,10 +69,16 @@ export interface TrackTimes {
  * - If the times that remain do not move forward (every point stamped with the same moment, or a
  *   track written back to front), all segments lose their times. "Forward" is judged by majority,
  *   from one point to the next: real recordings contain the odd repeated or out-of-order second.
+ *
+ * `loose` holds the times of segments that could not keep them because some point had none (one
+ * list per such segment, the times of its other points in order). There is nothing to remove from
+ * them, but they are judged like the others: a track whose every point but one carries the moment
+ * of export is no more a recording than one where every point does.
  */
 export function keepRecordedTimes(
   segments: readonly RawSegment[],
   nowMs: number = Date.now(),
+  loose: readonly (readonly number[])[] = [],
 ): TrackTimes {
   const earliestS = EARLIEST_RECORDING_MS / 1000;
   const latestS = (nowMs + FUTURE_SLACK_MS) / 1000;
@@ -81,9 +87,8 @@ export function keepRecordedTimes(
   let forward = 0;
   let backward = 0;
 
-  for (const segment of segments) {
-    const time = segment.time;
-    if (!time) continue;
+  /** Takes the times of one segment into account; false when one of them is not believable. */
+  const judge = (time: readonly number[]): boolean => {
     if (time.length > 0) hadTimes = true;
     let believable = true;
     let ahead = 0;
@@ -105,10 +110,14 @@ export function keepRecordedTimes(
     if (believable) {
       forward += ahead;
       backward += back;
-    } else {
-      delete segment.time;
     }
+    return believable;
+  };
+
+  for (const segment of segments) {
+    if (segment.time && !judge(segment.time)) delete segment.time;
   }
+  for (const time of loose) judge(time);
 
   const advancing = forward > 0 && forward > backward;
   let startS: number | undefined;
@@ -133,6 +142,11 @@ export interface StartCandidates {
   stated?: readonly (number | undefined)[];
   /** When the FILE was written, if it says so (epoch ms). Only ever a stand-in for the start. */
   written?: number | undefined;
+  /**
+   * The point times (epoch seconds) of segments that could not keep them, one list per segment:
+   * see `keepRecordedTimes`.
+   */
+  loose?: readonly (readonly number[])[];
 }
 
 /**
@@ -143,7 +157,8 @@ export interface StartCandidates {
  * - A track whose times move forward is a recording. It starts at the first stated start that is
  *   believable and agrees with the track to within a day, else at its own first time.
  * - A track without any times says nothing against what the file states, so a believable stated
- *   start is taken as it is (a TCX activity's `<Id>` is its start by definition).
+ *   start is taken as it is (a TCX activity's `<Id>` is its start by definition). A track of
+ *   which only some points have a time is judged by those: it has times.
  * - A track whose times were there but are not believable gets no exact start at all. The first
  *   believable time found (stated, the file's own date, a point's) is handed on as approximate:
  *   good for a place in the history, never for recognising the run. Failing that, no start: the
@@ -155,7 +170,7 @@ export function settleTimes(
   nowMs: number = Date.now(),
 ): void {
   const real = (ms: number | undefined): ms is number => isRecordingTimeMs(ms, nowMs);
-  const track = keepRecordedTimes(activity.segments, nowMs);
+  const track = keepRecordedTimes(activity.segments, nowMs, candidates.loose);
   const stated = (candidates.stated ?? []).filter(real);
   delete activity.startTime;
   delete activity.startApprox;

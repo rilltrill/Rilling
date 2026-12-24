@@ -12,6 +12,10 @@ import {
   type Settings,
 } from '../settings';
 
+// On a busy machine a test here can take many times longer than usual, so the limit on how long
+// a test may run is a generous one. A test that hangs still fails, only later.
+vi.setConfig({ testTimeout: 120_000 });
+
 /**
  * Settings come back from places the app does not control: browser storage that an older or
  * newer version wrote, and backup files people open in a text editor. Whatever is in there, the
