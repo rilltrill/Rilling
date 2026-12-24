@@ -1,0 +1,16 @@
+{
+  "name": "rilling-health",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Reads workouts and their routes from Apple Health for the Rilling iPhone app.",
+  "license": "UNLICENSED",
+  "files": [
+    "ios/Sources",
+    "Package.swift"
+  ],
+  "capacitor": {
+    "ios": {
+      "src": "ios"
+    }
+  }
+}

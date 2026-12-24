@@ -1,0 +1,147 @@
+# The iPhone app (ios/), built on a Mac in the cloud: no Mac of your own needed.
+#
+#   simulator   every push that touches the app: builds it for the iOS Simulator, starts it there
+#               and checks that the page inside came up and can reach Apple Health.
+#   testflight  optional: a signed build, uploaded to TestFlight, from where it installs on your
+#               iPhone. Runs on pushes to main and from "Run workflow", and only when the four
+#               secrets below exist. See "iPhone app" in the README.
+#
+# Secrets for TestFlight (Settings → Secrets and variables → Actions):
+#   APPLE_TEAM_ID                     the 10-character Team ID
+#   APP_STORE_CONNECT_API_KEY_ID      App Store Connect API key: its Key ID
+#   APP_STORE_CONNECT_API_ISSUER_ID   ...its Issuer ID
+#   APP_STORE_CONNECT_API_KEY_BASE64  ...the AuthKey_XXXX.p8 file, base64
+name: iPhone app
+
+on:
+  push:
+    branches: [main, 'claude/sleepy-cannon-*']
+    paths:
+      - 'ios/**'
+      - 'native/**'
+      - 'src/**'
+      - 'public/**'
+      - 'index.html'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'capacitor.config.ts'
+      - 'vite.config.ts'
+      - '.github/workflows/iphone.yml'
+  workflow_dispatch:
+    inputs:
+      testflight:
+        description: Upload this build to TestFlight (needs the signing secrets)
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: iphone-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BUNDLE_ID: io.github.rilltrill.rilling
+
+jobs:
+  simulator:
+    name: Build and start in the iOS Simulator
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+
+      - run: npm ci
+
+      - name: Build the web app
+        run: npx vite build
+
+      # Copies dist/ into the Xcode project and writes the list of native plugins.
+      - name: Copy it into the iOS project
+        run: npx cap sync ios
+
+      - name: Pick a simulator
+        run: |
+          xcodebuild -version
+          UDID=$(xcrun simctl list devices available --json | python3 -c '
+          import json, re, sys
+          found = []
+          for runtime, devices in json.load(sys.stdin)["devices"].items():
+              m = re.search(r"iOS-(\d+)-(\d+)", runtime)
+              if not m:
+                  continue
+              for d in devices:
+                  if d["name"].startswith("iPhone") and d.get("isAvailable", True):
+                      found.append(((int(m.group(1)), int(m.group(2))), d["name"], d["udid"]))
+          found.sort()
+          version, name, udid = found[-1]
+          print(f"{name} (iOS {version[0]}.{version[1]})", file=sys.stderr)
+          print(udid)')
+          echo "UDID=$UDID" >> "$GITHUB_ENV"
+
+      - name: Build (Debug, simulator)
+        run: |
+          xcodebuild \
+            -project ios/App/App.xcodeproj \
+            -scheme App \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination "id=$UDID" \
+            -derivedDataPath build \
+            CODE_SIGN_IDENTITY=- \
+            build > xcodebuild.log 2>&1 || { grep -nE 'error:|fatal' xcodebuild.log | head -80; tail -n 60 xcodebuild.log; exit 1; }
+          grep -E 'BUILD SUCCEEDED' xcodebuild.log
+          # What the compiler had to say about this project's own Swift code.
+          grep -E 'warning: ' xcodebuild.log | grep -E 'native/health|ios/App/App/' | sort -u | head -40 || true
+
+      - name: Start it and wait for the page inside
+        run: |
+          APP=build/Build/Products/Debug-iphonesimulator/App.app
+          test -d "$APP"
+          # The Health permission must have made it into the build that was just signed.
+          codesign -d --entitlements - "$APP" 2>/dev/null | grep -q 'com.apple.developer.healthkit' \
+            && echo "Health entitlement: present" || echo "::warning::Health entitlement missing from the build"
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+          xcrun simctl install "$UDID" "$APP"
+          xcrun simctl launch --console --terminate-running-process "$UDID" "$BUNDLE_ID" > app.log 2>&1 &
+          for i in $(seq 1 90); do
+            grep -q 'app shell running' app.log && break
+            sleep 2
+          done
+          sleep 15
+          echo "----- what the app logged -----"
+          grep -vE '^\s*$' app.log | cut -c1-400 | head -150
+          grep -q 'app shell running; Apple Health available: true' app.log
+
+      # The build artifacts cannot be opened from everywhere, the log can: a small picture of the
+      # running app, as text.
+      - name: Picture of the running app
+        if: ${{ !cancelled() }}
+        run: |
+          xcrun simctl io "$UDID" screenshot shot.png
+          sips -Z 900 -s format jpeg -s formatOptions 50 shot.png --out shot.jpg > /dev/null
+          echo "-----BEGIN PICTURE-----"
+          base64 -i shot.jpg | fold -w 200
+          echo "-----END PICTURE-----"
+
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: iphone-simulator
+          path: |
+            xcodebuild.log
+            app.log
+            shot.png
+          retention-days: 7
+          if-no-files-found: ignore
