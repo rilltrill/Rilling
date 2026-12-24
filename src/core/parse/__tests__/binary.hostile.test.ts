@@ -1384,7 +1384,11 @@ describe('sniffing and unpacking under attack', () => {
     const started = performance.now();
     const result = gunzip(bomb, 1024 * 1024);
     expect(performance.now() - started).toBeLessThan(3000);
-    expect(result).toEqual({ ok: false, reason: 'Too large to import (over 1 MB once unpacked)' });
+    expect(result).toEqual({
+      ok: false,
+      reason: 'Too large to import (over 1 MB once unpacked)',
+      tooLarge: true,
+    });
   });
 
   it('gives up quickly on a gzip header whose file name or comment never ends', () => {

@@ -998,6 +998,7 @@ describe('gunzip', () => {
     expect(gunzip(bomb, 1024 * 1024)).toEqual({
       ok: false,
       reason: 'Too large to import (over 1 MB once unpacked)',
+      tooLarge: true,
     });
     expect(unpack(bomb, 5_000_000)).toHaveLength(5_000_000);
   });

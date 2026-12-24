@@ -135,7 +135,10 @@ export function tooLargeReason(sizeBytes: number, limitBytes: number): string {
   return `Too large to import (${megabytes(sizeBytes)}; the limit is ${megabytes(limitBytes)})`;
 }
 
-export type GunzipResult = { ok: true; bytes: Uint8Array } | { ok: false; reason: string };
+export type GunzipResult =
+  | { ok: true; bytes: Uint8Array }
+  /** `tooLarge`: nothing is wrong with the data, there is only more of it than `maxBytes`. */
+  | { ok: false; reason: string; tooLarge?: true };
 
 /**
  * Unpacks gzip data, salvaging what it can: a download that was cut short, or a file with junk
@@ -173,7 +176,11 @@ export function gunzip(bytes: Uint8Array, maxBytes: number = MAX_UNPACKED_BYTES)
   }
   if (total > maxBytes) {
     // How large it would have become is unknown: unpacking stopped at the limit.
-    return { ok: false, reason: `Too large to import (over ${megabytes(maxBytes)} once unpacked)` };
+    return {
+      ok: false,
+      reason: `Too large to import (over ${megabytes(maxBytes)} once unpacked)`,
+      tooLarge: true,
+    };
   }
   if (total === 0)
     return { ok: false, reason: 'Could not be unpacked (the .gz file is damaged or empty)' };
@@ -192,20 +199,36 @@ export interface ParsedFile {
   activities: ParsedActivity[];
   /** Why there are no activities, worded for the user. Set exactly when `activities` is empty. */
   reason?: string;
+  /**
+   * Set when the file was not read at all because it unpacks to more than the limit. Whatever
+   * the file is, the reason must then reach the user: by its first bytes such a file can look
+   * like a recording, and a recording without activities is otherwise taken for an indoor one,
+   * which nobody is told about.
+   */
+  tooLarge?: true;
 }
 
 /**
  * Turns the bytes of one file into activities, whatever supported format they are in: GPX, TCX or
  * FIT, each optionally gzipped (one level). `fileName` is only passed on to the parsers. Never
- * throws for bad content; an unusable file comes back with a `reason`.
+ * throws for bad content; an unusable file comes back with a `reason`. A gzipped file is unpacked
+ * up to `maxUnpackedBytes` (the tests pass a small limit; everything else uses the default).
  */
-export function parseActivityBytes(bytes: Uint8Array, fileName?: string): ParsedFile {
+export function parseActivityBytes(
+  bytes: Uint8Array,
+  fileName?: string,
+  maxUnpackedBytes: number = MAX_UNPACKED_BYTES,
+): ParsedFile {
   let data = bytes;
   let name = fileName;
   let format = sniffFormat(data.subarray(0, SNIFF_BYTES));
   if (format === 'gzip') {
-    const unpacked = gunzip(data);
-    if (!unpacked.ok) return { activities: [], reason: unpacked.reason };
+    const unpacked = gunzip(data, maxUnpackedBytes);
+    if (!unpacked.ok) {
+      return unpacked.tooLarge
+        ? { activities: [], reason: unpacked.reason, tooLarge: true }
+        : { activities: [], reason: unpacked.reason };
+    }
     data = unpacked.bytes;
     name = fileName?.replace(/\.gz$/i, '');
     format = sniffFormat(data.subarray(0, SNIFF_BYTES));

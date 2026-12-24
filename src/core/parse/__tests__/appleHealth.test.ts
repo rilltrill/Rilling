@@ -2,11 +2,13 @@ import { Zip, ZipDeflate, strToU8, zipSync } from 'fflate';
 import { beforeAll, describe, expect, it } from 'vitest';
 import type { ParsedActivity, SourceKind } from '../../types';
 import {
+  APPLE_HEALTH_LIMITS,
   importAppleHealthExport,
   isAppleHealthExport,
   parseAppleDate,
   readWorkoutBlock,
 } from '../appleHealth';
+import type { AppleHealthLimits } from '../appleHealth';
 import type { ImportProgress, ImportSink, ImportSkip, ZipArchive, ZipEntry } from '../types';
 import { ZipError, openZip } from '../zip';
 
@@ -1588,6 +1590,224 @@ describe('importAppleHealthExport: times that are not those of a recording', () 
     expect(rec.activities[0]?.segments[0]).not.toHaveProperty('time');
     expect(rec.activities[0]).not.toHaveProperty('startTime');
     expect(rec.activities[0]?.sourceId).toBe('route-route_2024-05-01_8.06am');
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+
+describe('importAppleHealthExport: limits that were reached', () => {
+  // The real limits take hundreds of thousands of workouts to reach, so small ones are passed in.
+  const EXPORT = 'Apple Health export';
+  const DAY = 86_400;
+  const first = { start: utc(2024, 5, 1, 5, 35, 10), end: utc(2024, 5, 1, 6, 6, 40) };
+  const day = (i: number) => ({ start: first.start + i * DAY, end: first.end + i * DAY });
+  const routeName = (i: number): string => `route_2024-05-0${i + 1}_8.06am.gpx`;
+  const limited = (limits: Partial<AppleHealthLimits>): AppleHealthLimits => ({
+    ...APPLE_HEALTH_LIMITS,
+    ...limits,
+  });
+
+  async function importLimited(
+    files: Files,
+    limits: Partial<AppleHealthLimits>,
+    overrides: Partial<ImportSink> = {},
+  ): Promise<Recorder> {
+    const rec = recorder(overrides);
+    await importAppleHealthExport(await archive(files), rec.sink, limited(limits));
+    return rec;
+  }
+
+  /** Five runs on five days, each with a route file of its own, at latitudes 50 to 54. */
+  function fiveRuns(): Files {
+    const files: Files = {
+      'apple_health_export/export.xml': exportXml(
+        [0, 1, 2, 3, 4].map((i) => workoutXml({ ...day(i), routes: [routeName(i)] })),
+        50,
+      ),
+      'apple_health_export/export_cda.xml': CDA,
+    };
+    for (let i = 0; i < 5; i++) {
+      files[`apple_health_export/workout-routes/${routeName(i)}`] = routeGpx({
+        start: day(i).start + 2,
+        lat: 50 + i,
+      });
+    }
+    return files;
+  }
+
+  it('allows what the comments in the importer say it allows', () => {
+    expect(APPLE_HEALTH_LIMITS).toEqual({
+      workouts: 200_000,
+      inlinePoints: 4_000_000,
+      routeNameCharacters: 16 * 1024 * 1024,
+    });
+  });
+
+  it('says nothing when no limit is reached', async () => {
+    const rec = await importLimited(fiveRuns(), {});
+    expect(rec.skips).toEqual([]);
+    expect(rec.activities.map((a) => a.sport)).toEqual(['run', 'run', 'run', 'run', 'run']);
+    // Exactly at the limit is not beyond it.
+    const atTheLimit = await importLimited(fiveRuns(), { workouts: 5 });
+    expect(atTheLimit.skips).toEqual([]);
+  });
+
+  it('says how many workouts were passed over, and still imports their route files', async () => {
+    const rec = await importLimited(fiveRuns(), { workouts: 3 });
+    expect(rec.skips).toEqual([
+      {
+        name: EXPORT,
+        reason:
+          'The limit of 3 workouts was reached: 2 more were passed over (a route file of one of ' +
+          'those is still imported, with the kind of workout guessed from pace)',
+      },
+    ]);
+    // No route is lost. The first three are the workouts, with everything known about them; the
+    // other two come from their files alone, with no type to go by.
+    expect(rec.activities.map((a) => [a.sourceId, a.sport, a.segments[0]?.lat[0]])).toEqual([
+      [workoutId(day(0).start, day(0).end), 'run', 50],
+      [workoutId(day(1).start, day(1).end), 'run', 51],
+      [workoutId(day(2).start, day(2).end), 'run', 52],
+      ['route-route_2024-05-04_8.06am', undefined, 53],
+      ['route-route_2024-05-05_8.06am', undefined, 54],
+    ]);
+  });
+
+  it('counts towards the limit only the workouts it keeps', async () => {
+    // Indoor workouts that name no route are dropped as they are read: fifty of them in front
+    // do not use up a limit of five.
+    const yoga = workoutXml({ ...day(9), type: 'Yoga', indoor: true });
+    const files = fiveRuns();
+    files['apple_health_export/export.xml'] = exportXml(
+      [
+        ...Array.from({ length: 50 }, () => yoga),
+        ...[0, 1, 2, 3, 4].map((i) => workoutXml({ ...day(i), routes: [routeName(i)] })),
+      ],
+      50,
+    );
+    const rec = await importLimited(files, { workouts: 5 });
+    expect(rec.skips).toEqual([]);
+    expect(rec.activities).toHaveLength(5);
+  });
+
+  it('writes large numbers the way people read them', async () => {
+    const files = fiveRuns();
+    files['apple_health_export/export.xml'] = exportXml(
+      [
+        workoutXml({ ...day(0), routes: [routeName(0)] }),
+        ...Array.from({ length: 1234 }, (_, i) => workoutXml({ ...day(10 + i) })),
+      ],
+      0,
+    );
+    const rec = await importLimited(files, { workouts: 1 });
+    expect(rec.skips[0]?.reason).toMatch(
+      /^The limit of 1 workout was reached: 1,234 more were passed over /,
+    );
+    const one = await importLimited(fiveRuns(), { workouts: 4 });
+    expect(one.skips[0]?.reason).toMatch(
+      /^The limit of 4 workouts was reached: 1 more was passed over /,
+    );
+  });
+
+  /** A workout of exports made before 2019: every point of the route listed in the XML itself. */
+  function inlineWorkout(i: number, points: number): string {
+    const { start, end } = day(i);
+    let xml = '  <WorkoutRoute sourceName="Watch" sourceVersion="4.3">\n';
+    for (let p = 0; p < points; p++) {
+      xml += `   <Location date="${appleDate(start + p)}" latitude="${50 + i}" longitude="${(13.4 + p * 0.00004).toFixed(6)}" altitude="35.1" horizontalAccuracy="5" verticalAccuracy="3" course="90" speed="2.7"/>\n`;
+    }
+    return workoutXml({ start, end, children: `${xml}  </WorkoutRoute>\n` });
+  }
+
+  it('says how many points of routes written into the XML were left out', async () => {
+    // Room for 50: the first route costs 16 for being a route and keeps 34 of its 40 points, the
+    // second route gets nothing, and neither does the third.
+    const rec = await importLimited(
+      {
+        'apple_health_export/export.xml': exportXml(
+          [inlineWorkout(0, 40), inlineWorkout(1, 40), inlineWorkout(2, 25)],
+          50,
+        ),
+        'apple_health_export/export_cda.xml': CDA,
+      },
+      { inlinePoints: 50 },
+    );
+    expect(rec.skips).toEqual([
+      {
+        name: EXPORT,
+        reason:
+          'Routes written into the export itself (exports made before 2019) are read up to 50 ' +
+          'points: about 71 more, in 3 workouts, were left out, so those routes are cut short ' +
+          'or missing',
+      },
+    ]);
+    expect(rec.activities.map((a) => [a.sourceId, points(a)])).toEqual([
+      [workoutId(day(0).start, day(0).end), 34],
+    ]);
+  });
+
+  it('says how many names of route files were passed over, and still imports those routes', async () => {
+    // Each name costs its 27 characters and 16 more: room for the names of two workouts.
+    const rec = await importLimited(fiveRuns(), { routeNameCharacters: 2 * (27 + 16) + 10 });
+    expect(rec.skips).toEqual([
+      {
+        name: EXPORT,
+        reason:
+          'Only so many names of route files can be kept: 3 more, in 3 workouts, were passed ' +
+          'over (those routes are still imported, each on its own, matched to a workout by time ' +
+          'where possible)',
+      },
+    ]);
+    // The routes of the last three are found by the time they began, which gives them the type
+    // of their workout but an identity of their own.
+    expect(rec.activities.map((a) => [a.sourceId, a.sport, a.segments[0]?.lat[0]])).toEqual([
+      [workoutId(day(0).start, day(0).end), 'run', 50],
+      [workoutId(day(1).start, day(1).end), 'run', 51],
+      ['route-route_2024-05-03_8.06am', 'run', 52],
+      ['route-route_2024-05-04_8.06am', 'run', 53],
+      ['route-route_2024-05-05_8.06am', 'run', 54],
+    ]);
+  });
+
+  it('counts a single name and a single workout as one', async () => {
+    const rec = await importLimited(fiveRuns(), { routeNameCharacters: 4 * (27 + 16) + 10 });
+    expect(rec.skips.map((s) => s.reason)).toEqual([
+      'Only so many names of route files can be kept: 1 more, in 1 workout, was passed over ' +
+        '(those routes are still imported, each on its own, matched to a workout by time where ' +
+        'possible)',
+    ]);
+  });
+
+  it('puts what it has to say about limits in front of everything else in the report', async () => {
+    // The list shown to the user is cut after a hundred lines; a limit must not be what is cut.
+    const files = fiveRuns();
+    const bytes = zipBytes(files);
+    const rec = recorder();
+    await importAppleHealthExport(
+      await openZip(
+        new Blob([
+          madeUnreadable(bytes, `apple_health_export/workout-routes/${routeName(0)}`).slice(),
+        ]),
+      ),
+      rec.sink,
+      limited({ workouts: 3, routeNameCharacters: 27 + 16 }),
+    );
+    expect(rec.skips.map((s) => s.name)).toEqual([
+      EXPORT,
+      EXPORT,
+      `apple_health_export/workout-routes/${routeName(0)}`,
+    ]);
+    expect(rec.skips[0]?.reason).toMatch(/^The limit of 3 workouts was reached: 2 more /);
+    expect(rec.skips[1]?.reason).toMatch(/^Only so many names of route files can be kept: 2 more/);
+  });
+
+  it('says nothing about limits when the import was stopped during the scan', async () => {
+    // Asked once before the scan and then with every piece of the XML: the second answer stops it.
+    let asked = 0;
+    const rec = await importLimited(fiveRuns(), { workouts: 1 }, { cancelled: () => ++asked > 1 });
+    expect(asked).toBe(2);
+    expect(rec.skips).toEqual([]);
+    expect(rec.activities).toEqual([]);
   });
 });
 

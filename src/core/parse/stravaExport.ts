@@ -704,7 +704,10 @@ async function readRecording(
     //   is counted the same way.
     // - Something that is no recording at all (a damaged .gz, a web page saved under the wrong
     //   name): that is worth a line in the report, with the parser's own explanation.
-    if (isActivityFile(bytes)) return null;
+    // A file that was not read because it unpacks to more than the limit is reported too, even
+    // though it begins like a recording: what is in it is not known, least of all that it was
+    // recorded indoors.
+    if (!parsed.tooLarge && isActivityFile(bytes)) return null;
     const reason = parsed.reason ?? 'Not a GPX, TCX or FIT file';
     sink.skip({ name: label, reason: `${shownPath}: ${reason}` });
     return undefined;
@@ -944,8 +947,9 @@ async function importUnlisted(
       const bytes = await zip.read(entry);
       const parsed = parseActivityBytes(bytes, entry.name);
       if (parsed.activities.length === 0) {
-        // As for a row's file: a recording without positions is nothing to report.
-        if (!isActivityFile(bytes)) {
+        // As for a row's file: a recording without positions is nothing to report, a file too
+        // large to be unpacked is.
+        if (parsed.tooLarge || !isActivityFile(bytes)) {
           sink.skip({ name: label, reason: parsed.reason ?? 'Not a GPX, TCX or FIT file' });
         }
         continue;

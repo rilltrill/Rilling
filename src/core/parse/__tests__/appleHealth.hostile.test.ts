@@ -1888,7 +1888,16 @@ describe('importAppleHealthExport: enormous inputs', () => {
     ]);
     const rec = await run(zip);
     expect(problems(rec)).toEqual([]);
-    expect(rec.skips).toEqual([]);
+    // The report says that names were passed over, how many, and what became of those routes.
+    expect(rec.skips).toEqual([
+      {
+        name: 'Apple Health export',
+        reason:
+          'Only so many names of route files can be kept: 97,207 more, in 1,519 workouts, were ' +
+          'passed over (those routes are still imported, each on its own, matched to a workout ' +
+          'by time where possible)',
+      },
+    ]);
     // Every route is imported, the early one with everything its workout says about it. The late
     // one's workout no longer had its file names remembered; it is recognised by its time instead.
     const withRoutes = rec.activities.filter((a) => pointCount(a) > 0);

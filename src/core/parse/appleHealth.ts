@@ -74,6 +74,27 @@ const MAX_FILE_NAME_LENGTH = 255;
  */
 const MAX_ROUTE_NAME_CHARACTERS = 16 * MEGABYTE;
 const ROUTE_NAME_SURCHARGE = 16;
+
+/**
+ * The three limits above that an export can run into while everything about it is in order (it is
+ * merely enormous). Reading does not stop there without a word: what was passed over is counted
+ * and the report says so (see `limitNotes`). They can be passed to `importAppleHealthExport`,
+ * which is how the tests reach them without building archives of that size.
+ */
+export interface AppleHealthLimits {
+  /** How many workouts are kept (see MAX_WORKOUTS). */
+  workouts: number;
+  /** How many route points listed inside the XML are kept (see MAX_INLINE_POINTS). */
+  inlinePoints: number;
+  /** How many characters of route file names are kept (see MAX_ROUTE_NAME_CHARACTERS). */
+  routeNameCharacters: number;
+}
+
+export const APPLE_HEALTH_LIMITS: Readonly<AppleHealthLimits> = Object.freeze({
+  workouts: MAX_WORKOUTS,
+  inlinePoints: MAX_INLINE_POINTS,
+  routeNameCharacters: MAX_ROUTE_NAME_CHARACTERS,
+});
 /** The longest real activity type is "HKWorkoutActivityTypeHighIntensityIntervalTraining". */
 const MAX_TYPE_LENGTH = 100;
 
@@ -124,6 +145,15 @@ const TYPES_UNREADABLE = 'Workout types could not be read, so they were guessed 
 const TYPES_PARTLY_READ =
   'Only some workout types could be read; the others were guessed from pace';
 const UNREADABLE = 'Could not be read';
+
+/** A count as it is shown: "1,234,567". */
+function shown(count: number): string {
+  return count.toLocaleString('en');
+}
+
+function workoutsShown(count: number): string {
+  return count === 1 ? '1 workout' : `${shown(count)} workouts`;
+}
 
 function isCancelled(sink: ImportSink): boolean {
   return sink.cancelled?.() === true;
@@ -575,13 +605,28 @@ interface WorkoutReadState {
   inlinePointsLeft: number;
   /** How many more characters of route file names may be kept (see MAX_ROUTE_NAME_CHARACTERS). */
   routeNameCharactersLeft: number;
+  /** What was passed over once one of the two was spent. */
+  leftOut: BudgetsSpent;
 }
 
-function newReadState(): WorkoutReadState {
+/** What the two budgets shared by all workouts made the reader pass over. */
+interface BudgetsSpent {
+  /** Route points listed inside the XML, counted as they stand (usable or not)... */
+  inlinePoints: number;
+  /** ...and how many workouts they belong to. */
+  inlineWorkouts: number;
+  /** References to route files... */
+  routeNames: number;
+  /** ...and how many workouts they belong to. */
+  namedWorkouts: number;
+}
+
+function newReadState(limits: AppleHealthLimits = APPLE_HEALTH_LIMITS): WorkoutReadState {
   return {
     types: new Map(),
-    inlinePointsLeft: MAX_INLINE_POINTS,
-    routeNameCharactersLeft: MAX_ROUTE_NAME_CHARACTERS,
+    inlinePointsLeft: limits.inlinePoints,
+    routeNameCharactersLeft: limits.routeNameCharacters,
+    leftOut: { inlinePoints: 0, inlineWorkouts: 0, routeNames: 0, namedWorkouts: 0 },
   };
 }
 
@@ -630,6 +675,9 @@ function readWorkout(xml: string, state: WorkoutReadState): AppleWorkout | undef
   let routeFiles: string[] | undefined;
   let inlineRoutes: RawSegment[] | undefined;
   let inlineRoute: SegmentBuilder | undefined;
+  /** What of this workout was passed over because a budget shared by all workouts was spent. */
+  let namesLeftOut = 0;
+  let pointsLeftOut = 0;
 
   const finishInlineRoute = (): void => {
     const segment = inlineRoute?.build();
@@ -677,7 +725,10 @@ function readWorkout(xml: string, state: WorkoutReadState): AppleWorkout | undef
             .toLowerCase();
           if (file !== '' && file.length <= MAX_FILE_NAME_LENGTH && !routeFiles?.includes(file)) {
             const cost = file.length + ROUTE_NAME_SURCHARGE;
-            if (cost > state.routeNameCharactersLeft) break;
+            if (cost > state.routeNameCharactersLeft) {
+              namesLeftOut++;
+              break;
+            }
             state.routeNameCharactersLeft -= cost;
             (routeFiles ??= []).push(detachString(file));
           }
@@ -689,7 +740,10 @@ function readWorkout(xml: string, state: WorkoutReadState): AppleWorkout | undef
         case 'Location': {
           // Before there were route files, every point of a route was listed here:
           // <Location date=".." latitude=".." longitude=".." horizontalAccuracy=".." .../>
-          if (state.inlinePointsLeft <= 0) break;
+          if (state.inlinePointsLeft <= 0) {
+            pointsLeftOut++;
+            break;
+          }
           const lat = parseXmlNumber(attrs.latitude);
           const lng = parseXmlNumber(attrs.longitude);
           if (Number.isNaN(lat) || Number.isNaN(lng)) break;
@@ -714,6 +768,14 @@ function readWorkout(xml: string, state: WorkoutReadState): AppleWorkout | undef
   });
   if (!found) return undefined;
   finishInlineRoute(); // the element was cut off inside a route
+  if (namesLeftOut > 0) {
+    state.leftOut.routeNames += namesLeftOut;
+    state.leftOut.namedWorkouts++;
+  }
+  if (pointsLeftOut > 0) {
+    state.leftOut.inlinePoints += pointsLeftOut;
+    state.leftOut.inlineWorkouts++;
+  }
 
   // Without an end date, the duration says where the end is at least (pauses not counted). A
   // duration of 1e300 minutes would put it where no calendar reaches: such a workout would then
@@ -781,6 +843,46 @@ interface WorkoutScan {
   /** Set when reading stopped with an error; `workouts` then holds what was found before it. */
   failed: boolean;
   error?: unknown;
+  /** What was passed over because a limit was reached, for the report (see `limitNotes`). */
+  leftOut: LeftOut;
+}
+
+interface LeftOut extends BudgetsSpent {
+  /** Workouts that were not read at all because as many as the limit allows were kept already. */
+  workouts: number;
+}
+
+/**
+ * What the report says about limits that were reached: one line each, saying what was passed over,
+ * how much of it, and what that means for the runs. Empty for every export a person can make.
+ */
+function limitNotes(leftOut: LeftOut, limits: AppleHealthLimits): string[] {
+  const were = (count: number): string => (count === 1 ? 'was' : 'were');
+  const notes: string[] = [];
+  if (leftOut.workouts > 0) {
+    notes.push(
+      `The limit of ${workoutsShown(limits.workouts)} was reached: ${shown(leftOut.workouts)} ` +
+        `more ${were(leftOut.workouts)} passed over (a route file of one of those is still ` +
+        'imported, with the kind of workout guessed from pace)',
+    );
+  }
+  if (leftOut.inlinePoints > 0) {
+    notes.push(
+      'Routes written into the export itself (exports made before 2019) are read up to ' +
+        `${shown(limits.inlinePoints)} points: about ${shown(leftOut.inlinePoints)} more, in ` +
+        `${workoutsShown(leftOut.inlineWorkouts)}, ${were(leftOut.inlinePoints)} left out, so ` +
+        'those routes are cut short or missing',
+    );
+  }
+  if (leftOut.routeNames > 0) {
+    notes.push(
+      `Only so many names of route files can be kept: ${shown(leftOut.routeNames)} more, in ` +
+        `${workoutsShown(leftOut.namedWorkouts)}, ${were(leftOut.routeNames)} passed over ` +
+        '(those routes are still imported, each on its own, matched to a workout by time where ' +
+        'possible)',
+    );
+  }
+  return notes;
 }
 
 /**
@@ -792,11 +894,18 @@ async function scanWorkouts(
   zip: ZipArchive,
   entry: ZipEntry,
   sink: ImportSink,
+  limits: AppleHealthLimits,
 ): Promise<WorkoutScan> {
   const workouts: AppleWorkout[] = [];
-  const state = newReadState();
+  const state = newReadState(limits);
+  /** Counted without being read: looking into each would cost what the limit is there to save. */
+  let workoutsPassedOver = 0;
+  const leftOut = (): LeftOut => ({ ...state.leftOut, workouts: workoutsPassedOver });
   const scanner = createWorkoutScanner((xml) => {
-    if (workouts.length >= MAX_WORKOUTS) return;
+    if (workouts.length >= limits.workouts) {
+      workoutsPassedOver++;
+      return;
+    }
     const workout = readWorkout(xml, state);
     if (!workout) return;
     // A workout without a route is only kept for one purpose: to lend its type to a route file
@@ -847,13 +956,13 @@ async function scanWorkouts(
     });
   } catch (error) {
     // A damaged archive, usually. The workouts read so far are still good.
-    return { workouts, cancelled, failed: true, error };
+    return { workouts, cancelled, failed: true, error, leftOut: leftOut() };
   }
   if (sinkFailed) throw sinkError;
-  if (cancelled) return { workouts, cancelled, failed: false };
+  if (cancelled) return { workouts, cancelled, failed: false, leftOut: leftOut() };
   scanner.end();
   report(true);
-  return { workouts, cancelled, failed: false };
+  return { workouts, cancelled, failed: false, leftOut: leftOut() };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1052,9 +1161,14 @@ function indexRoutes(
  * - an activity WITHOUT segments for each outdoor run, walk or hike whose route file is missing or
  *   empty, which is how these get counted for the user as "had no GPS route";
  * - at most one `skip` about the export as a whole (no routes at all, or the XML unreadable), plus
- *   one per route file that could not be unpacked.
+ *   one per route file that could not be unpacked;
+ * - one `skip` for each of `limits` that was reached, saying what was passed over and how much.
  */
-export async function importAppleHealthExport(zip: ZipArchive, sink: ImportSink): Promise<void> {
+export async function importAppleHealthExport(
+  zip: ZipArchive,
+  sink: ImportSink,
+  limits: AppleHealthLimits = APPLE_HEALTH_LIMITS,
+): Promise<void> {
   const layout = readLayout(zip);
 
   // --- The workouts ---------------------------------------------------------------------------
@@ -1064,10 +1178,13 @@ export async function importAppleHealthExport(zip: ZipArchive, sink: ImportSink)
   let workouts: AppleWorkout[] = [];
   let xmlFailure: { name: string; error: unknown } | undefined;
   if (xml.entry) {
-    const scan = await scanWorkouts(zip, xml.entry, sink);
+    const scan = await scanWorkouts(zip, xml.entry, sink, limits);
     if (scan.cancelled) return;
     workouts = scan.workouts.sort(byStart);
     if (scan.failed) xmlFailure = { name: xml.entry.name, error: scan.error };
+    // Said first: the list of what could not be used is cut after a hundred lines, and a limit
+    // that was reached explains more of what follows than any single file does.
+    for (const reason of limitNotes(scan.leftOut, limits)) sink.skip({ name: EXPORT_NAME, reason });
   } else if (xml.unreadable) {
     xmlFailure = { name: xml.unreadable.entry.name, error: xml.unreadable.error };
   }
