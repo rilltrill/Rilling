@@ -145,10 +145,19 @@ describe('convertWorkout', () => {
   });
 
   it('gives the workout the name it has in an export file, so the two are one run', () => {
-    // The export importer names a workout by its start and end to the second.
+    // The export file prints the start and end with the fraction of a second dropped, and the
+    // importer names the workout by those whole seconds. Health itself knows the fraction.
     const parsed = convertWorkout(workout({ start: START + 400, end: END + 600 }), route(corner));
-    expect(parsed.sourceId).toBe(appleWorkoutId(START, END + 1000));
+    expect(parsed.sourceId).toBe(appleWorkoutId(START, END));
     expect(parsed.sourceId).toMatch(/^workout-[0-9a-z]+-[0-9a-z]+$/);
+    // Wherever in the second the workout started and ended.
+    for (const fraction of [0, 1, 499, 500, 700, 999]) {
+      const same = convertWorkout(
+        workout({ start: START + fraction, end: END + 999 - fraction }),
+        route(corner),
+      );
+      expect(same.sourceId).toBe(appleWorkoutId(START, END));
+    }
   });
 
   it('has no name of its own: the list shows the sport and the day', () => {

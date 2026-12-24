@@ -1055,9 +1055,11 @@ function isOnFoot(sport: Sport | undefined): boolean {
  * Health is one run, with one set of choices made about it.
  */
 export function appleWorkoutId(startMs: number, endMs: number): string {
-  const start = Math.round(startMs / 1000).toString(36);
+  // Whole seconds, cut off rather than rounded: Health knows the instants to a fraction of a
+  // second, and the export file prints them with the fraction dropped.
+  const start = Math.floor(startMs / 1000).toString(36);
   return Number.isFinite(endMs)
-    ? `workout-${start}-${Math.round(endMs / 1000).toString(36)}`
+    ? `workout-${start}-${Math.floor(endMs / 1000).toString(36)}`
     : `workout-${start}`;
 }
 

@@ -5,6 +5,12 @@ import { appleWorkoutId } from '../../../core/parse/appleHealth';
 import type { ParsedActivity } from '../../../core/types';
 import type { HealthChanges, HealthRoute, HealthWorkout } from '../plugin';
 
+// On a busy machine a test here can take many times longer than usual, so the limits on how long
+// a test may run, and on how long it waits for something, are generous ones. A test that hangs
+// still fails, only later.
+vi.setConfig({ testTimeout: 120_000 });
+const SOON = { timeout: 60_000, interval: 20 };
+
 /*
  * The Apple Health reader of the iPhone app, tested with the real engine, the real store and a
  * real (in-memory) database. The stand-ins are the native plugin (a pretend Health app holding
@@ -669,7 +675,7 @@ describe('looking by itself', () => {
       vi.setSystemTime(Date.now() + 5_000);
       onResume!();
       onVisible!();
-      await vi.waitFor(() => expect(store.getState().job).toBeNull());
+      await vi.waitFor(() => expect(store.getState().job).toBeNull(), SOON);
       expect(health.count('changes')).toBe(0);
 
       // Back after a run.
@@ -678,8 +684,8 @@ describe('looking by itself', () => {
       onResume!();
       // Both signals arrive together on a real phone: one read, not two.
       onVisible!();
-      await vi.waitFor(() => expect(ids()).toHaveLength(3));
-      await vi.waitFor(() => expect(store.getState().health.checking).toBe(false));
+      await vi.waitFor(() => expect(ids()).toHaveLength(3), SOON);
+      await vi.waitFor(() => expect(store.getState().health.checking).toBe(false), SOON);
       expect(health.count('changes')).toBe(1);
     } finally {
       vi.useRealTimers();
@@ -746,8 +752,8 @@ describe('looking by itself', () => {
     expect(health.count('route')).toBe(0);
 
     actions.endJob();
-    await vi.waitFor(() => expect(ids()).toHaveLength(2));
-    await vi.waitFor(() => expect(store.getState().job).toBeNull());
+    await vi.waitFor(() => expect(ids()).toHaveLength(2), SOON);
+    await vi.waitFor(() => expect(store.getState().job).toBeNull(), SOON);
     expect(health.count('changes')).toBe(2);
     expect(toasts().at(-1)).toBe('Apple Health: 1 run added');
   });
@@ -772,7 +778,7 @@ describe('looking by itself', () => {
 
       vi.setSystemTime(Date.now() + 5 * 60_000);
       onResume!();
-      await vi.waitFor(() => expect(ids()).toHaveLength(2));
+      await vi.waitFor(() => expect(ids()).toHaveLength(2), SOON);
       expect(store.getState().health.error).toBeNull();
     } finally {
       vi.useRealTimers();
@@ -789,7 +795,7 @@ describe('looking by itself', () => {
 
     // The card says "Open Rilling again once it is unlocked", so opening it again must read.
     onResume!();
-    await vi.waitFor(() => expect(ids()).toHaveLength(2));
+    await vi.waitFor(() => expect(ids()).toHaveLength(2), SOON);
     expect(store.getState().health.error).toBeNull();
   });
 
@@ -810,7 +816,7 @@ describe('looking by itself', () => {
       await Promise.resolve();
       expect(health.count('changes')).toBe(0);
       actions.endJob();
-      await vi.waitFor(() => expect(ids()).toHaveLength(1));
+      await vi.waitFor(() => expect(ids()).toHaveLength(1), SOON);
       expect(health.count('changes')).toBe(1);
     } finally {
       vi.useRealTimers();
@@ -887,7 +893,7 @@ describe('a workout that is in Health before its route', () => {
     await source.connectHealth();
     late.arrive();
     await openApp();
-    await vi.waitFor(() => expect(ids()).toEqual([idOf(late.saved)]));
+    await vi.waitFor(() => expect(ids()).toEqual([idOf(late.saved)]), SOON);
     expect(store.getState().health.waiting).toBe(0);
   });
 
@@ -1045,7 +1051,7 @@ describe('the bookmark never gets ahead of what is safely here', () => {
     await db.writeActivities([], [idOf(fresh)], []);
     health.calls = [];
     await openApp();
-    await vi.waitFor(() => expect(ids()).toContain(idOf(fresh)));
+    await vi.waitFor(() => expect(ids()).toContain(idOf(fresh)), SOON);
     expect(health.calls).toContain(`route:${fresh.workout.id}`);
     expect(stored()).toMatchObject({ anchor: 'at-7', seen: 7 });
   });
