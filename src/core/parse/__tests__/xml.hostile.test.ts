@@ -837,7 +837,11 @@ describe('hostile input: shapes meant to make a parser slow', () => {
 // ---------------------------------------------------------------------------------------------
 
 interface ExpectedActivity {
-  segments: { lat: number[]; lng: number[]; time?: number[] }[];
+  /**
+   * `loose` is not part of what a parser hands on: the times of a segment that cannot keep them
+   * because one of its points has none. They count when the times of the file are judged.
+   */
+  segments: { lat: number[]; lng: number[]; time?: number[]; loose?: number[] }[];
   name?: string;
   sport?: Sport;
   startTime?: number;
@@ -867,7 +871,9 @@ function expectedSegments(lists: readonly ModelPoint[][]): ExpectedActivity['seg
       lng: kept.map((p) => p.lng),
     };
     // All or nothing: one kept point without a time costs the segment its time array.
-    if (kept.every((p) => !Number.isNaN(p.time))) segment.time = kept.map((p) => p.time);
+    const times = kept.map((p) => p.time).filter((t) => !Number.isNaN(t));
+    if (times.length === kept.length) segment.time = times;
+    else if (times.length > 0) segment.loose = times;
     segments.push(segment);
   }
   return segments;
@@ -998,9 +1004,13 @@ function settleExpected(
   let firstRealPointS: number | undefined;
   let forward = 0;
   let backward = 0;
-  for (const segment of expected.segments) {
-    const time = segment.time;
-    if (!time) continue;
+  // The segments that keep their times first, then the times of those that cannot.
+  const lists = [
+    ...expected.segments.filter((segment) => segment.time),
+    ...expected.segments.filter((segment) => segment.loose),
+  ];
+  for (const segment of lists) {
+    const time = (segment.time ?? segment.loose) as number[];
     hadTimes = true;
     firstRealPointS ??= time.find(real);
     // One time that cannot be real costs the segment all of its times.

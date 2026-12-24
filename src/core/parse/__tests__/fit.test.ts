@@ -598,6 +598,39 @@ describe('parseFit', () => {
       expect(activity.startApprox).toBe(true);
     });
 
+    it('is not fooled by a record without a time among records that carry the same time', () => {
+      /** Records at the given FIT timestamps; null is a record that has no timestamp field. */
+      const mixed = (times: readonly (number | null)[]): Uint8Array => {
+        const w = new FitWriter().define(0, MSG_RECORD, RECORD_FIELDS).define(1, MSG_RECORD, [
+          [0, 's32'],
+          [1, 's32'],
+        ]);
+        times.forEach((t, i) => {
+          if (t === null) w.data(1, recordValues(i).slice(1));
+          else w.data(0, [t, ...recordValues(i).slice(1)]);
+        });
+        return w.file();
+      };
+      const t = fitTime(T0);
+      // The record without a time costs the track its times; the others still stand still.
+      for (const times of [
+        [t, null, t],
+        [t, t, null],
+        [t, null, null],
+      ]) {
+        const activity = only(parseFit(mixed(times)));
+        expect(activity.segments[0]!.lat, String(times)).toHaveLength(3);
+        expect(activity.segments[0], String(times)).not.toHaveProperty('time');
+        expect(activity.startTime, String(times)).toBe(Date.parse(T0));
+        expect(activity.startApprox, String(times)).toBe(true);
+      }
+      // A recording with one such record keeps its exact start.
+      const recording = only(parseFit(mixed([t, null, t + 2, t + 3])));
+      expect(recording.segments[0]).not.toHaveProperty('time');
+      expect(recording.startTime).toBe(Date.parse(T0));
+      expect(recording).not.toHaveProperty('startApprox');
+    });
+
     it('strips the times of a recording with one damaged timestamp, and still dates it', () => {
       const t = fitTime(T0);
       // The third record claims the year 2110.

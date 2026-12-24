@@ -691,6 +691,57 @@ describe('parseGpx: times that are not those of a recording', () => {
     expect(a.startApprox).toBe(true);
   });
 
+  it('is not fooled by a point without a time among points that carry the same moment', () => {
+    // The point without a time costs the segment its times (all or nothing). What is left of
+    // them still shows a planner's stamp, not a recording.
+    const stamp = '2024-03-09T17:45:12Z';
+    for (const times of [
+      [stamp, null, stamp],
+      [null, stamp, stamp],
+      [stamp, stamp, null],
+      // A single time among points without one shows no time passing either.
+      [stamp, null, null],
+    ]) {
+      const a = only(parseGpx(points(times)));
+      expect(a.segments, String(times)).toEqual(UNTIMED);
+      expect(a.startTime, String(times)).toBe(Date.UTC(2024, 2, 9, 17, 45, 12));
+      expect(a.startApprox, String(times)).toBe(true);
+    }
+    // The same for a line written back to front, and for a route (<rte>) instead of a track.
+    const reversed = only(
+      parseGpx(
+        points(['2023-05-01T14:00:20Z', null, '2023-05-01T14:00:10Z', '2023-05-01T14:00:00Z']),
+      ),
+    );
+    expect(reversed.segments[0]).not.toHaveProperty('time');
+    expect(reversed.startTime).toBe(Date.UTC(2023, 4, 1, 14, 0, 20));
+    expect(reversed.startApprox).toBe(true);
+    const route = only(
+      parseGpx(
+        `<gpx><rte><rtept lat="50" lon="8"><time>${stamp}</time></rtept><rtept lat="50.001" lon="8"/><rtept lat="50.002" lon="8"><time>${stamp}</time></rtept></rte></gpx>`,
+      ),
+    );
+    expect(route.segments).toEqual(UNTIMED);
+    expect(route.startTime).toBe(Date.UTC(2024, 2, 9, 17, 45, 12));
+    expect(route.startApprox).toBe(true);
+    // 1970 on all points but one is still no date at all.
+    const zero = '1970-01-01T00:00:00Z';
+    const undated = only(parseGpx(points([zero, null, zero])));
+    expect(undated).not.toHaveProperty('startTime');
+    expect(undated).not.toHaveProperty('startApprox');
+  });
+
+  it('still dates a recording exactly when one of its points has no time', () => {
+    const a = only(
+      parseGpx(
+        points(['2023-05-01T14:00:00Z', null, '2023-05-01T14:00:10Z', '2023-05-01T14:00:20Z']),
+      ),
+    );
+    expect(a.segments[0]).not.toHaveProperty('time');
+    expect(a.startTime).toBe(Date.UTC(2023, 4, 1, 14, 0, 0));
+    expect(a).not.toHaveProperty('startApprox');
+  });
+
   it('prefers nothing over 1970, and the date of the file over nothing', () => {
     const zero = '1970-01-01T00:00:00Z';
     const dated = points(
