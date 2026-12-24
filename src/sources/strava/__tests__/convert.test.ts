@@ -1,5 +1,10 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { growth, proportional } from '../../../core/__tests__/cost';
 import { convertStravaActivity, type Converted, type StravaActivity } from '../convert';
+
+// On a busy machine a test here can take many times longer than usual, so the limit on how long
+// a test may run is a generous one. A test that hangs still fails, only later.
+vi.setConfig({ testTimeout: 120_000 });
 
 /*
  * Adversarial tests for turning one entry of Strava's activity list into what the engine ingests.
@@ -195,22 +200,33 @@ describe('summary polyline', () => {
     expect(parsed.segments[0]!.time).toBeUndefined();
   });
 
-  it('handles a very long line quickly', () => {
-    const random = seeded(7);
-    const long: LatLng[] = [MUNICH];
-    for (let i = 1; i < 60_000; i++) {
-      const prev = long[i - 1]!;
-      long.push([
-        Math.round((prev[0] + (random() - 0.5) * 0.001) * 1e5) / 1e5,
-        Math.round((prev[1] + (random() - 0.5) * 0.001) * 1e5) / 1e5,
-      ]);
-    }
-    const encoded = encode5(long);
-    const started = performance.now();
-    const track = trackOf(convertStravaActivity(run({ map: { summary_polyline: encoded } })));
-    expect(performance.now() - started).toBeLessThan(1500);
-    expect(track.length).toBeGreaterThanOrEqual(long.length);
-  });
+  it('handles a very long line at a cost in proportion to its length', async () => {
+    const POINTS = 64_000;
+    /** A wandering line of `points` points, encoded as Strava sends it. */
+    const lineOf = (points: number): string => {
+      const random = seeded(7);
+      const long: LatLng[] = [MUNICH];
+      for (let i = 1; i < points; i++) {
+        const prev = long[i - 1]!;
+        long.push([
+          Math.round((prev[0] + (random() - 0.5) * 0.001) * 1e5) / 1e5,
+          Math.round((prev[1] + (random() - 0.5) * 0.001) * 1e5) / 1e5,
+        ]);
+      }
+      return encode5(long);
+    };
+    const convert = (encoded: string): Converted =>
+      convertStravaActivity(run({ map: { summary_polyline: encoded } }));
+    const encoded = lineOf(POINTS);
+    expect(trackOf(convert(encoded)).length).toBeGreaterThanOrEqual(POINTS);
+    // 64 times the points, about 64 times the work: not 64 x 64 times.
+    const cost = await growth(
+      [POINTS / 64, POINTS],
+      (points) => (points === POINTS ? encoded : lineOf(points)),
+      convert,
+    );
+    expect(cost.ratio).toBeLessThan(proportional(64));
+  }, 120_000);
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -1016,26 +1032,31 @@ describe('hostile input', () => {
     expect(converted).toBeGreaterThan(500);
   });
 
-  it('answers quickly on polylines built to make a decoder spin or overflow', () => {
-    const cases = [
-      '~'.repeat(200_000), // one number that never ends
-      '_'.repeat(200_000), // the same with zero payload
-      '?'.repeat(200_000), // a hundred thousand points on top of each other
-      `${encode5(STRAIGHT)}${'~'.repeat(5000)}`, // good data with an endless tail
-      `${'~'.repeat(12)}?${'~'.repeat(12)}?`.repeat(2000), // numbers far beyond any coordinate
-      encode5(STRAIGHT).slice(0, -1), // cut off in the middle of the last number
-      encode5(STRAIGHT).split('').reverse().join(''),
+  it('answers quickly on polylines built to make a decoder spin or overflow', async () => {
+    // Each at `n` 64ths of its full length.
+    const cases: ((n: number) => string)[] = [
+      (n) => '~'.repeat(3125 * n), // one number that never ends
+      (n) => '_'.repeat(3125 * n), // the same with zero payload
+      (n) => '?'.repeat(3125 * n), // a hundred thousand points on top of each other
+      (n) => `${encode5(STRAIGHT)}${'~'.repeat(80 * n)}`, // good data with an endless tail
+      (n) => `${'~'.repeat(12)}?${'~'.repeat(12)}?`.repeat(32 * n), // far beyond any coordinate
+      () => encode5(STRAIGHT).slice(0, -1), // cut off in the middle of the last number
+      () => encode5(STRAIGHT).split('').reverse().join(''),
     ];
-    for (const polyline of cases) {
-      const started = performance.now();
-      const out = convertStravaActivity(run({ map: { summary_polyline: polyline } }));
-      expect(performance.now() - started).toBeLessThan(1500);
+    const convert = (polyline: string): Converted =>
+      convertStravaActivity(run({ map: { summary_polyline: polyline } }));
+    for (const build of cases) {
+      const out = convert(build(64));
       if ('parsed' in out) {
         const seg = out.parsed.segments[0]!;
         expect(seg.lng).toHaveLength(seg.lat.length);
       }
+      // "Quickly": a decoder that spins costs more per character the longer the line is. 64
+      // times the line must cost about 64 times as much, not 64 x 64 times.
+      const cost = await growth([1, 64], build, convert);
+      expect(cost.ratio, build(1).slice(0, 12)).toBeLessThan(proportional(64));
     }
-  });
+  }, 120_000);
 
   // Once a bug, since fixed (convert.ts, convertStravaActivity, first use of `a`): an entry of the
   // list that is not an object makes the function throw a TypeError ("Cannot read properties of
