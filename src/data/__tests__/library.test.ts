@@ -518,6 +518,36 @@ describe('a run the user deleted', () => {
   });
 });
 
+describe('a file saved from the app', () => {
+  it.each([
+    // Christmas morning in Auckland is still the 24th in Greenwich.
+    ['Pacific/Auckland', '2026-12-24T12:30:00Z', '2026-12-25'],
+    // And an evening in Los Angeles is already tomorrow there.
+    ['America/Los_Angeles', '2026-12-25T03:30:00Z', '2026-12-24'],
+  ])('is named after the day it is where the user is (%s)', async (zone, now, day) => {
+    const names: string[] = [];
+    vi.doMock('../download', () => ({
+      download: (name: string) => {
+        names.push(name);
+        return Promise.resolve('downloaded');
+      },
+    }));
+    vi.stubEnv('TZ', zone);
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date(now) });
+    try {
+      await openApp();
+      await fromFile([recorded('14000000001', 0)]);
+      await actions.exportBackup();
+      await actions.exportGeoJSON();
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllEnvs();
+      vi.doUnmock('../download');
+    }
+    expect(names).toEqual([`rilling-backup-${day}.json`, `rilling-territory-${day}.geojson`]);
+  });
+});
+
 describe('the banner about new ground', () => {
   /** The words the banner uses for where the ground came from. */
   const from = () => {

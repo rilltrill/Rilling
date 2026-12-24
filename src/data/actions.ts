@@ -1633,8 +1633,11 @@ interface Backup {
   activities: Activity[];
 }
 
+/** Today's date for a file name, as the user's calendar has it (not Greenwich's). */
 function stamp(): string {
-  return new Date().toISOString().slice(0, 10);
+  const now = new Date();
+  const two = (n: number) => String(n).padStart(2, '0');
+  return `${now.getFullYear()}-${two(now.getMonth() + 1)}-${two(now.getDate())}`;
 }
 
 /**
