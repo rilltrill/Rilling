@@ -54,6 +54,8 @@ function defaultUnits(): Units {
 }
 
 const KEY = 'rilling.settings.v1';
+/** Where the settings are kept, for whoever needs to know when another tab changes them. */
+export const SETTINGS_KEY = KEY;
 const SPORTS: Sport[] = ['run', 'trail-run', 'walk', 'hike', 'ride', 'other'];
 
 function num(v: unknown, fallback: number, lo: number, hi: number): number {
@@ -70,14 +72,16 @@ export function sanitizeSettings(raw: unknown): Settings {
   >;
   const sports = Array.isArray(r.countedSports)
     ? SPORTS.filter((s) => (r.countedSports as unknown[]).includes(s))
-    : d.countedSports;
+    : [];
+  // Only the colours on offer: every one of them was checked for legible text and map shading,
+  // and any other colour (a hand-edited backup, say) could not be picked again once changed.
+  const stored = typeof r.color === 'string' ? r.color.toLowerCase() : '';
+  const color = TERRITORY_COLORS.find((c) => c.value === stored)?.value ?? d.color;
   return {
     units: r.units === 'imperial' || r.units === 'metric' ? r.units : d.units,
-    color:
-      typeof r.color === 'string' && /^#[0-9a-f]{6}$/i.test(r.color)
-        ? r.color.toLowerCase()
-        : d.color,
-    countedSports: sports.length ? sports : d.countedSports,
+    color,
+    // A copy, so that nobody who changes the list they were given changes the defaults with it.
+    countedSports: sports.length ? sports : [...d.countedSports],
     loopParams: {
       gapM: num(lp.gapM, d.loopParams.gapM, 5, MAX_GAP_M),
       finishSnapM: num(lp.finishSnapM, d.loopParams.finishSnapM, 0, 300),

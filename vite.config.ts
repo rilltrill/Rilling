@@ -82,15 +82,20 @@ function offline(): Plugin {
       const files = (await listFiles(outDir))
         .filter((f) => f !== 'sw.js' && !f.endsWith('.map'))
         .sort();
+      // Each file with the SHA-256 of its contents: the worker refuses to store a file that
+      // arrives as anything else (a copy of the previous version from one of the host's caches,
+      // say), so a new version is taken whole or not at all.
+      const hashes: Record<string, string> = {};
       const hash = createHash('sha256');
       for (const file of files) {
-        hash
-          .update(file)
-          .update('\0')
-          .update(await readFile(join(outDir, file)))
-          .update('\0');
+        const contents = await readFile(join(outDir, file));
+        hashes[file] = createHash('sha256').update(contents).digest('hex');
+        hash.update(file).update('\0').update(contents).update('\0');
       }
-      const precache = { version: hash.digest('hex').slice(0, 16), files };
+      // The worker's own code counts towards the version too: a change to it alone must not have
+      // the new worker share the old one's stored files.
+      hash.update(worker);
+      const precache = { version: hash.digest('hex').slice(0, 16), files: hashes };
       const parts = worker.split(PRECACHE_PLACEHOLDER);
       if (parts.length !== 2) {
         throw new Error(

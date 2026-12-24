@@ -23,6 +23,11 @@ export type ExistingActivity = ActivityLite & {
   forceClose?: boolean;
   /** Set when the user corrected the sport by hand. */
   userSport?: Sport;
+  /**
+   * Not a stored run but the memory of one the user deleted. A copy of it that arrives is left
+   * out, whatever its detail and whichever cleaner made it: nothing replaces a deletion.
+   */
+  removed?: true;
 };
 
 /** A territory input plus the cache key of its loops, so the worker can tell what changed. */
@@ -101,6 +106,8 @@ export interface ImportSummary {
   /** Stored runs superseded by a better copy, or refreshed from the source. */
   replaced: number;
   duplicates: number;
+  /** Left out because the user deleted the run earlier (counted apart from `duplicates`). */
+  deleted?: number;
   /**
    * Files or archive members that could not be used, with the reason: the first MAX_SKIPS_KEPT of
    * them. A damaged table can name a million files that are not there; nobody reads that list,

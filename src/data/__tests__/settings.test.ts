@@ -262,10 +262,37 @@ describe('sanitizeSettings: whatever comes in, usable settings come out', () => 
     },
   );
 
-  it('accepts a colour in upper case and stores it in lower case', () => {
-    expect(sanitizeSettings({ color: '#ABCDEF' }).color).toBe('#abcdef');
+  it('accepts an offered colour in upper case and stores it in lower case', () => {
     expect(sanitizeSettings({ color: '#Ff7A3d' }).color).toBe('#ff7a3d');
-    expect(sanitizeSettings({ color: '#000000' }).color).toBe('#000000');
+    for (const c of TERRITORY_COLORS) {
+      expect(sanitizeSettings({ color: c.value.toUpperCase() }).color).toBe(c.value);
+    }
+  });
+
+  it('takes only the colours the app offers, and the default for any other', () => {
+    // A well-formed colour that is not on offer (a hand-edited backup, an older palette) could
+    // be unreadable on the map or behind button labels, and could never be chosen again.
+    for (const other of ['#abcdef', '#ABCDEF', '#000000', '#ffffff', '#c6ff3e', '#0b0d10']) {
+      expect(TERRITORY_COLORS.map((c) => c.value)).not.toContain(other.toLowerCase());
+      expect(sanitizeSettings({ ...CUSTOM, color: other }), other).toEqual({
+        ...CUSTOM,
+        color: DEFAULT_SETTINGS.color,
+      });
+    }
+  });
+
+  it('never hands out the list of default sports itself', () => {
+    // Whoever gets settings may change them; the defaults must stay what they are.
+    const before = [...DEFAULT_SETTINGS.countedSports];
+    for (const raw of [null, {}, { countedSports: [] }, { countedSports: ['swim'] }, 'junk']) {
+      const settings = sanitizeSettings(raw);
+      expect(settings.countedSports).toEqual(before);
+      expect(settings.countedSports).not.toBe(DEFAULT_SETTINGS.countedSports);
+      settings.countedSports.push('ride');
+      settings.countedSports.length = 0;
+      expect(DEFAULT_SETTINGS.countedSports).toEqual(before);
+      expect(sanitizeSettings(raw).countedSports).toEqual(before);
+    }
   });
 
   describe('counted sports', () => {

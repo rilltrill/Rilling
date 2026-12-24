@@ -23,13 +23,20 @@ export interface JobState {
 /** Shown as a banner after an import or sync added ground. */
 export interface Gain {
   areaM2: number;
+  /** How many of the runs that just came in added ground. */
   runs: number;
+  /** How many runs came in altogether, with or without loops. */
+  imported: number;
+  /** The runs that added ground, so the banner can show them on the map. */
+  ids: string[];
 }
 
 /** Asks the map to move. `seq` changes on every request so the same target can be asked for twice. */
 export interface Focus {
-  target: 'territory' | 'everything' | 'run';
+  target: 'territory' | 'everything' | 'run' | 'runs';
   id?: string;
+  /** For 'runs': the runs to show together. */
+  ids?: readonly string[];
   seq: number;
 }
 

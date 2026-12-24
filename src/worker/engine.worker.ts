@@ -174,6 +174,13 @@ class Ingestor {
       refreshed = true;
     } else {
       const decision = mergeDecision(lite, this.known);
+      if (decision.action !== 'add') {
+        const match = this.known.find((k) => k.id === decision.existingId);
+        if (match?.removed) {
+          this.summary.deleted = (this.summary.deleted ?? 0) + 1;
+          return;
+        }
+      }
       if (decision.action === 'skip') {
         this.summary.duplicates++;
         return;

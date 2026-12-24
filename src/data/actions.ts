@@ -31,7 +31,14 @@ import {
   type TerritoryCache,
 } from './db';
 import { download } from './download';
-import { sanitizeSettings, saveSettings, type Settings } from './settings';
+import { isWideLayout } from './platform';
+import {
+  SETTINGS_KEY,
+  loadSettings,
+  sanitizeSettings,
+  saveSettings,
+  type Settings,
+} from './settings';
 import { getState, setState, toast, type AppState, type Focus, type Panel } from './store';
 
 /**
@@ -52,7 +59,15 @@ interface Decision {
   excluded?: true;
   forceClose?: true;
   sport?: Sport;
+  /**
+   * The user deleted this run. Kept is just enough to know the run again when Strava lists it
+   * (see `existing`): a deleted run must not come back with the next sync.
+   */
+  removed?: DeletedRun;
 }
+
+/** What tells one run from another without its route: when, how far and whereabouts. */
+type DeletedRun = Pick<Activity, 'startTime' | 'distanceM' | 'bbox'> & { startApprox?: true };
 
 let decisions: Record<string, Decision> = {};
 let cancelCurrent: (() => void) | null = null;
@@ -79,6 +94,13 @@ export function isCounted(activity: Activity, settings: Settings): boolean {
 const unsaved = { any: false, removed: new Set<string>(), cleared: false };
 
 /**
+ * True once what is stored has been read into the page. Until then (storage could not be opened
+ * when the app started) the page knows nothing of the stored library, and must not write: its
+ * own picture, put over runs it has never seen, would wipe what the user decided about them.
+ */
+let loaded = false;
+
+/**
  * Write to the database, but never let a storage failure take the app down: the session carries on
  * in memory and the user is told that nothing is being saved. `removes` names the runs the write
  * deletes ('all' for everything), so that a failed deletion can be made good later.
@@ -87,10 +109,7 @@ async function persist(
   write: () => Promise<void>,
   removes: readonly string[] | 'all' = [],
 ): Promise<void> {
-  try {
-    await write();
-  } catch (err) {
-    console.error('Storage write failed', err);
+  const owe = () => {
     unsaved.any = true;
     if (removes === 'all') {
       unsaved.cleared = true;
@@ -98,6 +117,19 @@ async function persist(
     } else {
       for (const id of removes) unsaved.removed.add(id);
     }
+  };
+  if (!loaded) {
+    // Nothing is written before the stored library has been read: this change stays owed, and
+    // is saved with everything else once reading works (see `adoptStored`).
+    owe();
+    await catchUp();
+    return;
+  }
+  try {
+    await write();
+  } catch (err) {
+    console.error('Storage write failed', err);
+    owe();
     warnStorage(
       err,
       'Your browser refused to save data (storage full or private browsing). Runs added now will be gone when this tab closes.',
@@ -128,8 +160,16 @@ let catchingUp = false;
  */
 async function catchUp(): Promise<void> {
   if (catchingUp) return;
+  if (!loaded && isBusy()) {
+    // An import or a sync is under way against the page as it is. Its results are merged with
+    // what is stored once it is done, not in the middle of it.
+    adoptWhenIdle();
+    return;
+  }
   catchingUp = true;
   try {
+    const adopting = !loaded;
+    if (adopting) await adoptStored();
     const s = getState();
     const removed = [...unsaved.removed];
     const cleared = unsaved.cleared;
@@ -148,6 +188,10 @@ async function catchUp(): Promise<void> {
       toast('Storage is working again. Everything you see here is saved.', 'success');
       announceChange();
     }
+    if (adopting) {
+      listenToOtherTabs();
+      void refreshTerritory();
+    }
   } catch (err) {
     console.error('Storage is still not taking everything', err);
   } finally {
@@ -155,8 +199,77 @@ async function catchUp(): Promise<void> {
   }
 }
 
+let idleTimer: ReturnType<typeof setTimeout> | null = null;
+
+function adoptWhenIdle(): void {
+  if (idleTimer) return;
+  idleTimer = setTimeout(() => {
+    idleTimer = null;
+    if (!loaded) void catchUp();
+  }, 1000);
+}
+
+/**
+ * Storage could not be read when the app started and can be now: bring in what is stored, and
+ * merge it with what was added to the page in the meantime, by the rules any import follows. A
+ * stored run keeps what the user decided about it, whichever copy of its route is kept.
+ */
+async function adoptStored(): Promise<void> {
+  const stored = await loadAll();
+  const storedDecisions = (await kvGet<Record<string, Decision>>('decisions')) ?? {};
+  if (unsaved.cleared) {
+    // "Delete all runs" was used in the meantime: that goes for what is stored as well.
+    loaded = true;
+    return;
+  }
+  const s = getState();
+  // What was decided in this session is the newer word.
+  decisions = { ...storedDecisions, ...decisions };
+  const kept = stored.activities.filter((a) => !unsaved.removed.has(a.id));
+  const byId = new Map(kept.map((a) => [a.id, a]));
+  const loops = new Map<string, ActivityLoops>();
+  for (const l of stored.loops) if (byId.has(l.activityId)) loops.set(l.activityId, l);
+  const known = kept.map(toLite);
+  for (const mine of s.activities) {
+    const lite = toLite(mine);
+    const same = byId.get(mine.id);
+    let next: Activity;
+    if (same && mine.cachedAt !== undefined && same.cachedAt !== undefined) {
+      // A synced run fetched afresh: the new copy, as a sync would have refreshed it in place.
+      next = { ...withChoicesOf(mine, same), importedAt: same.importedAt };
+    } else {
+      const decision = mergeDecision(lite, known);
+      if (decision.action === 'skip') continue;
+      if (decision.action === 'replace') {
+        const old = byId.get(decision.existingId);
+        next = old ? withChoicesOf(mine, old) : mine;
+        if (old && old.id !== mine.id) {
+          byId.delete(old.id);
+          loops.delete(old.id);
+          unsaved.removed.add(old.id);
+        }
+        const at = known.findIndex((k) => k.id === decision.existingId);
+        if (at >= 0) known.splice(at, 1);
+      } else {
+        next = withDecision(mine);
+      }
+      known.push(lite);
+    }
+    byId.set(next.id, next);
+    const found = s.loops.get(mine.id);
+    // Loops are kept only while they belong to the run as it now stands (closed by hand or not).
+    if (found && found.key === loopCacheKey(next, s.settings.loopParams)) loops.set(next.id, found);
+    else loops.delete(next.id);
+  }
+  const selectedId = s.selectedId !== null && byId.has(s.selectedId) ? s.selectedId : null;
+  setState({ activities: sortActivities([...byId.values()]), loops, selectedId });
+  loaded = true;
+}
+
 /** Try once more to save everything, at the user's request. True when storage is whole again. */
 export async function retrySaving(): Promise<boolean> {
+  // Never read: what is stored is brought in first, and only then is anything written.
+  if (!loaded) unsaved.any = true;
   if (!unsaved.any) {
     // Nothing failed to be written (storage could not be opened at all, say): see whether it can now.
     try {
@@ -217,6 +330,30 @@ function listenToOtherTabs(): void {
     reloadWanted = true;
     scheduleReload(600);
   };
+  // The browser tells every other tab when the settings are stored (never the tab that did it).
+  if (typeof globalThis.addEventListener === 'function') {
+    globalThis.addEventListener('storage', (event: Event) => {
+      const key = (event as StorageEvent).key;
+      if (key !== null && key !== SETTINGS_KEY) return;
+      if (adoptSettings()) void refreshTerritory();
+    });
+  }
+}
+
+/**
+ * Take over the settings as another tab stored them. Two tabs working to different loop rules
+ * would each find the other's loops out of date and work them out again, in turns, without end.
+ * True when the change calls for the territory to be worked out again.
+ */
+function adoptSettings(): boolean {
+  const before = getState().settings;
+  const settings = loadSettings();
+  if (JSON.stringify(before) === JSON.stringify(settings)) return false;
+  setState({ settings });
+  const rulesChanged = JSON.stringify(before.loopParams) !== JSON.stringify(settings.loopParams);
+  // A search under the old rules is void from here on.
+  if (rulesChanged) loopsJob?.cancel();
+  return rulesChanged || before.countedSports.join() !== settings.countedSports.join();
 }
 
 function scheduleReload(delayMs: number): void {
@@ -236,6 +373,8 @@ function scheduleReload(delayMs: number): void {
 }
 
 async function reloadFromStorage(): Promise<void> {
+  // What the other tab stored was worked out under its settings: go by the same ones.
+  adoptSettings();
   try {
     await loadStored();
   } catch (err) {
@@ -245,8 +384,8 @@ async function reloadFromStorage(): Promise<void> {
   await refreshTerritory();
 }
 
-function existing(s: AppState = getState()): ExistingActivity[] {
-  return s.activities.map((a) => {
+function existing(s: AppState = getState(), withDeleted = false): ExistingActivity[] {
+  const list = s.activities.map((a) => {
     const e: ExistingActivity = toLite(a);
     if (a.cachedAt !== undefined) e.cachedAt = a.cachedAt;
     const loops = s.loops.get(a.id);
@@ -256,6 +395,38 @@ function existing(s: AppState = getState()): ExistingActivity[] {
     if (a.sportEdited) e.userSport = a.sport;
     return e;
   });
+  if (withDeleted) {
+    // For a Strava sync, runs the user deleted count as still here: Strava's copy of such a run
+    // is then recognised and left out, instead of coming back at every sync. (`removed` tells
+    // the worker that nothing may replace the entry, however good the copy that arrives.)
+    const here = new Set(s.activities.map((a) => a.id));
+    for (const [id, decision] of Object.entries(decisions)) {
+      if (!decision.removed || here.has(id)) continue;
+      list.push({ id, ...decision.removed, trackDetail: 'full', importedAt: 0, removed: true });
+    }
+  }
+  return list;
+}
+
+/**
+ * These runs are here again because the user put them here (a file import, a restored backup):
+ * they are no longer remembered as deleted.
+ */
+function unmarkDeleted(ids: readonly string[]): void {
+  const back = ids.filter((id) => decisions[id]?.removed);
+  if (!back.length) return;
+  const next = { ...decisions };
+  for (const id of back) delete next[id];
+  decisions = next;
+  void persist(() => kvSet('decisions', decisions));
+}
+
+/**
+ * Forget which runs were deleted. Called when Strava is disconnected: connecting again starts
+ * from scratch, with everything Strava lists.
+ */
+export function forgetDeletedRuns(): void {
+  unmarkDeleted(Object.keys(decisions));
 }
 
 function saveDecision(activity: Activity): void {
@@ -337,6 +508,13 @@ export async function init(): Promise<void> {
       err,
       'Your browser is not letting Rilling store anything (private browsing, or storage is blocked or full). You can look around, but runs added now will be gone when this tab closes.',
     );
+    // Often it is only slow (a phone waking up, another tab letting go): look again by itself.
+    unsaved.any = true;
+    for (const wait of [4000, 15_000, 45_000]) {
+      setTimeout(() => {
+        if (!loaded) void catchUp();
+      }, wait);
+    }
     return;
   }
   setState({ ready: true });
@@ -365,11 +543,27 @@ async function loadStored(): Promise<void> {
     selectedId: selectedId !== null && ids.has(selectedId) ? selectedId : null,
   });
 
+  loaded = true;
+
   // Show the stored territory straight away when it still matches what is on disk.
   const signature = signatureOf(territoryInputs());
   if (cache && cache.signature === signature && isTerritory(cache.territory)) {
     territorySignature = signature;
     territoryOrder = Array.isArray(cache.order) ? cache.order : null;
+    applyTerritory(cache.territory);
+  } else if (
+    cache &&
+    isTerritory(cache.territory) &&
+    !getState().territory.contributions.length &&
+    activities.some((a) => loops.get(a.id)?.key !== loopCacheKey(a, getState().settings.loopParams))
+  ) {
+    // The stored loops were found by an earlier version of the loop finder (or under other
+    // rules) and are about to be found again, which takes a while with many runs. Until then
+    // the territory as it was last worked out is a far better picture than none at all. It is
+    // shown without being taken for current: the refresh that follows replaces it, whatever it
+    // finds (no loops at all included), and does not build on it.
+    territorySignature = STALE_SIGNATURE;
+    territoryOrder = null;
     applyTerritory(cache.territory);
   }
 }
@@ -419,6 +613,8 @@ function isTerritory(t: unknown): t is Territory {
 // ---------------------------------------------------------------------------------------------
 
 let territorySignature = signatureOf([]);
+/** Stands for "what is on screen was not built from the current loops": equal to no signature. */
+const STALE_SIGNATURE = 'stale';
 /** The inputs the territory on screen was built from, oldest first; null when not known. */
 let territoryOrder: string[] | null = [];
 /** The engine worker that built (and so remembers) the territory on screen. */
@@ -667,6 +863,8 @@ async function applyIngested(items: IngestedActivity[]): Promise<void> {
     }
   }
   setState({ activities: sortActivities([...byId.values()]), loops });
+  // A deleted run that arrives from a file again was imported on purpose: it is wanted again.
+  unmarkDeleted(put.filter((a) => a.cachedAt === undefined).map((a) => a.id));
   await persist(() => writeActivities(put, remove, putLoops), remove);
 }
 
@@ -678,6 +876,12 @@ interface IngestOptions {
   label: string;
   /** True when the caller already put up the progress bar and will take it down. */
   ownsJob?: boolean;
+  /**
+   * For a Strava sync after synced runs were cleared for being a week old: the runs that were
+   * cleared, and how much ground the map showed before. Fetching those again is not new ground,
+   * so only what goes beyond it is announced.
+   */
+  heldBefore?: { ids: ReadonlySet<string>; areaM2: number };
 }
 
 /** Run one ingest job in the worker. Returns null when it failed (the user has been told). */
@@ -688,10 +892,16 @@ async function runIngest(
   const before = getState().territory.areaM2;
   const hadRuns = getState().activities.length > 0;
   const epoch = ingestEpoch;
+  /** The runs this job brought in, to say afterwards which of them added ground. */
+  const brought = new Set<string>();
   const job = engine.ingest(request, {
     onProgress: updateJob,
-    // After "Delete all runs" or a Strava sign-out, what this job still delivers is not wanted.
-    onActivities: (items) => (epoch === ingestEpoch ? applyIngested(items) : undefined),
+    onActivities: (items) => {
+      // After "Delete all runs" or a Strava sign-out, what this job still delivers is not wanted.
+      if (epoch !== ingestEpoch) return undefined;
+      for (const item of items) brought.add(item.activity.id);
+      return applyIngested(items);
+    },
   });
   if (options.ownsJob) {
     const outer = cancelCurrent;
@@ -724,10 +934,30 @@ async function runIngest(
 
   setState({ importReport: { title: options.title, at: Date.now(), summary } });
   const territory = getState().territory;
-  const gained = territory.areaM2 - before;
+  // Runs that were only cleared for a while and are fetched again give back ground the map
+  // already showed: the banner is for what goes beyond that, and for the other runs.
+  const held = options.heldBefore;
+  const again = held ? [...brought].filter((id) => held.ids.has(id)).length : 0;
+  const gained = territory.areaM2 - Math.max(before, held?.areaM2 ?? 0);
   if (summary.added + summary.replaced > 0) {
-    if (gained > 0.5)
-      setState({ gain: { areaM2: gained, runs: summary.added + summary.replaced } });
+    // Only some of the runs that came in went round anything new: the banner counts those.
+    const { contributions } = getState();
+    const ids =
+      gained > 0.5
+        ? [...brought].filter(
+            (id) => !held?.ids.has(id) && (contributions.get(id)?.gainedM2 ?? 0) > 0,
+          )
+        : [];
+    if (gained > 0.5 && (ids.length || !held)) {
+      setState({
+        gain: {
+          areaM2: gained,
+          runs: ids.length,
+          imported: Math.max(ids.length, summary.added + summary.replaced - again),
+          ids,
+        },
+      });
+    }
     if (!hadRuns) focus(territory.bbox ? 'territory' : 'everything');
     if (getState().persistent === null)
       void requestPersistence().then((persistent) => setState({ persistent }));
@@ -742,6 +972,7 @@ export function summaryText(summary: ImportSummary): string {
   if (summary.added) parts.push(`${runs(summary.added)} added`);
   if (summary.replaced) parts.push(`${summary.replaced.toLocaleString()} updated`);
   if (summary.duplicates) parts.push(`${summary.duplicates.toLocaleString()} already here`);
+  if (summary.deleted) parts.push(`${summary.deleted.toLocaleString()} you deleted left out`);
   if (summary.withoutRoute)
     parts.push(`${summary.withoutRoute.toLocaleString()} without a GPS route`);
   if (summary.skippedCount) {
@@ -764,6 +995,7 @@ export async function importFiles(files: readonly File[]): Promise<void> {
   for (const file of backups) await restoreBackup(file);
   if (!rest.length) return;
 
+  const gainBefore = getState().gain;
   const summary = await runIngest(
     {
       kind: 'importFiles',
@@ -779,6 +1011,15 @@ export async function importFiles(files: readonly File[]): Promise<void> {
     summaryText(summary),
     nothing && (summary.skippedCount || summary.withoutRoute) ? 'error' : 'success',
   );
+  // On a phone the Add sheet covers most of the map. When these files added ground (not: when a
+  // banner from an earlier import is still up), step aside and show it; the report of what was
+  // read stays under Add runs.
+  const now = getState();
+  const gain = now.gain !== gainBefore ? now.gain : null;
+  if (gain?.ids.length && now.panel === 'add' && !now.selectedId && !isWideLayout()) {
+    closePanel();
+    focus('runs', undefined, gain.ids);
+  }
 }
 
 /** Used by source plugins (Strava) that fetch activities themselves. */
@@ -791,7 +1032,8 @@ export function ingestParsed(
     kind: 'ingest',
     items,
     source,
-    existing: existing(),
+    // Only a Strava sync treats deleted runs as still here; a file is imported on purpose.
+    existing: existing(getState(), options.cachedAt !== undefined),
     params: getState().settings.loopParams,
     ...(options.cachedAt !== undefined ? { cachedAt: options.cachedAt } : {}),
   };
@@ -845,8 +1087,23 @@ export async function removeActivities(ids: readonly string[], forget = true): P
   if (forget) {
     const next = { ...decisions };
     let changed = false;
+    const byId = new Map(s.activities.map((a) => [a.id, a]));
     for (const id of gone) {
-      if (id in next) {
+      const a = byId.get(id);
+      if (a && a.source !== 'demo' && a.cachedAt === undefined) {
+        // One of the user's own runs, deleted on purpose: remembered as deleted, so that a
+        // Strava sync does not bring it back (see `existing`). Whatever else was decided about
+        // it goes with it.
+        next[id] = {
+          removed: {
+            startTime: a.startTime,
+            distanceM: a.distanceM,
+            bbox: a.bbox,
+            ...(a.startApprox ? { startApprox: true as const } : {}),
+          },
+        };
+        changed = true;
+      } else if (id in next) {
         delete next[id];
         changed = true;
       }
@@ -910,7 +1167,12 @@ export function updateSettings(patch: Partial<Settings>): void {
 }
 
 export function openPanel(panel: Panel): void {
-  setState((s) => ({ panel: s.panel === panel ? 'none' : panel, selectedId: null }));
+  // Pressing the tab of the open section closes it. Under a run's card the section is not on
+  // screen, so there the same press brings it back instead.
+  setState((s) => ({
+    panel: s.panel === panel && !s.selectedId ? 'none' : panel,
+    selectedId: null,
+  }));
 }
 
 export function closePanel(): void {
@@ -919,23 +1181,41 @@ export function closePanel(): void {
 
 /**
  * Show one run's card. The map moves to the run unless `move` is false (the user tapped the run on
- * the map, so they are already looking at it).
+ * the map, so they are already looking at it). The section the card was opened from stays open
+ * underneath, so closing the card goes back to the list or the statistics as they were left.
  */
 export function selectRun(id: string | null, move = true): void {
   if (id === null) {
     setState({ selectedId: null });
     return;
   }
-  setState({ selectedId: id, panel: 'none', gain: null });
+  setState({ selectedId: id, gain: null });
   if (move) focus('run', id);
 }
 
-export function focus(target: Focus['target'], id?: string): void {
-  setState({ focus: { target, seq: focusSeq++, ...(id !== undefined ? { id } : {}) } });
+export function focus(target: Focus['target'], id?: string, ids?: readonly string[]): void {
+  setState({
+    focus: {
+      target,
+      seq: focusSeq++,
+      ...(id !== undefined ? { id } : {}),
+      ...(ids !== undefined ? { ids } : {}),
+    },
+  });
 }
 
 export function dismissGain(): void {
   setState({ gain: null });
+}
+
+/** Show the ground the last import added: a single run gets its card, several are shown together. */
+export function showGain(): void {
+  const gain = getState().gain;
+  if (!gain?.ids.length) return;
+  // On a phone an open sheet would cover the very thing being shown.
+  if (!isWideLayout()) closePanel();
+  if (gain.ids.length === 1) selectRun(gain.ids[0]!);
+  else focus('runs', undefined, gain.ids);
 }
 
 export function dismissImportReport(): void {
@@ -987,6 +1267,16 @@ export async function exportBackup(): Promise<void> {
     toast(
       'No backup was saved: the share sheet was closed before choosing where to put it.',
       'error',
+    );
+    return;
+  }
+  if (how === 'unsure') {
+    // The share sheet could not be used and the ordinary download was tried, which an installed
+    // iPhone app may quietly not carry out: no "saved" without knowing.
+    toast(
+      'The backup could not be handed to the share sheet, so it may not have been saved. Look for the file in the Files app; if it is not there, try again.',
+      'error',
+      14_000,
     );
     return;
   }
@@ -1059,6 +1349,10 @@ function sanitizeActivity(raw: unknown): Activity | null {
   if (r.forceClose === true) activity.forceClose = true;
   if (r.sportEdited === true) activity.sportEdited = true;
   if (r.startApprox === true) activity.startApprox = true;
+  // Which cleaner made the route: without it, a restored run would count as made by the first
+  // one, and importing its file again would replace it for nothing.
+  if (typeof r.cleaner === 'number' && Number.isInteger(r.cleaner) && r.cleaner >= 1)
+    activity.cleaner = r.cleaner;
   return activity;
 }
 
@@ -1073,9 +1367,25 @@ function sanitizeDecisions(raw: unknown): Record<string, Decision> {
     if (v.excluded === true) d.excluded = true;
     if (v.forceClose === true) d.forceClose = true;
     if (ALL_SPORTS.includes(v.sport as Sport)) d.sport = v.sport as Sport;
+    const removed = sanitizeDeleted(v.removed);
+    if (removed) d.removed = removed;
     if (Object.keys(d).length) out[id] = d;
   }
   return out;
+}
+
+/** The note that a run was deleted, as a backup carries it; null when it is not a usable one. */
+function sanitizeDeleted(raw: unknown): DeletedRun | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  const finite = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+  if (!finite(r.startTime) || !finite(r.distanceM) || !isBBox(r.bbox)) return null;
+  return {
+    startTime: r.startTime,
+    distanceM: r.distanceM,
+    bbox: [...r.bbox],
+    ...(r.startApprox === true ? { startApprox: true as const } : {}),
+  };
 }
 
 export async function restoreBackup(file: File): Promise<void> {
@@ -1100,12 +1410,13 @@ export async function restoreBackup(file: File): Promise<void> {
     return;
   }
   const known = existing();
+  const here = new Map(getState().activities.map((a) => [a.id, a]));
   const put: Activity[] = [];
   const remove: string[] = [];
   let duplicates = 0;
   let broken = 0;
   for (const raw of b.activities) {
-    const activity = sanitizeActivity(raw);
+    let activity = sanitizeActivity(raw);
     if (!activity) {
       broken++;
       continue;
@@ -1117,6 +1428,11 @@ export async function restoreBackup(file: File): Promise<void> {
       continue;
     }
     if (decision.action === 'replace') {
+      // The copy in the backup is the better one (the recorded route instead of a preview, or a
+      // route cleaned by a newer version). What the user has since decided about the run here
+      // (not counted, closed by hand, another type) is newer than the backup, and stays.
+      const current = here.get(decision.existingId);
+      if (current) activity = withChoicesOf(activity, current);
       remove.push(decision.existingId);
       const at = known.findIndex((k) => k.id === decision.existingId);
       if (at >= 0) known.splice(at, 1);
@@ -1133,9 +1449,16 @@ export async function restoreBackup(file: File): Promise<void> {
   for (const id of gone) loops.delete(id);
   const hadRuns = s.activities.length > 0;
   setState({ activities: sortActivities([...byId.values()]), loops });
+  // A deleted run that is restored was put back on purpose: it is wanted again.
+  unmarkDeleted(put.map((a) => a.id));
   await persist(() => writeActivities(put, remove), remove);
 
   const restored = sanitizeDecisions(b.decisions);
+  // The backup may remember a run as deleted that is here now (imported again since, or in the
+  // backup itself): a run that is here is not a deleted one.
+  for (const [id, decision] of Object.entries(restored)) {
+    if (decision.removed && byId.has(id)) delete restored[id];
+  }
   const fresh = new Set(Object.keys(restored).filter((id) => !(id in decisions)));
   if (fresh.size) {
     decisions = { ...restored, ...decisions };

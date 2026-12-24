@@ -12,9 +12,18 @@ import { getState, setState } from './store';
 /** How often to ask the server for a new version when the app comes back to the foreground. */
 const CHECK_EVERY_MS = 5 * 60_000;
 
+/** How long the Reload button of a crash screen waits for the server to say whether there is one. */
+const ASK_SERVER_MS = 6000;
+/** ...and for a new version it found to finish downloading, before it reloads as things are. */
+const DOWNLOAD_MS = 25_000;
+/** After asking a waiting version to take over: reload anyway if nothing has happened by then. */
+const TAKE_OVER_MS = 4000;
+
 let registration: ServiceWorkerRegistration | null = null;
 let lastCheck = 0;
 let reloading = false;
+/** Set once a crash screen has asked for the newest version: reload as soon as it is in charge. */
+let switching = false;
 
 function reload(): void {
   if (reloading) return;
@@ -47,8 +56,9 @@ export function registerOffline(): void {
       controlled = true;
       return;
     }
-    // Do not pull the rug from under a running import; ask instead.
-    if (getState().job) setState({ update: 'reload' });
+    // Do not pull the rug from under a running import; ask instead. (Unless the screen that asked
+    // for the switch has nothing left to lose: see `reloadToNewest`.)
+    if (getState().job && !switching) setState({ update: 'reload' });
     else reload();
   });
 
@@ -84,10 +94,72 @@ export function applyUpdate(): void {
     setState({ update: 'reload' });
     waiting.postMessage({ type: 'activate-now' });
     // Should the worker have died in the meantime, a plain reload still gets the new version.
-    setTimeout(reload, 4000);
+    setTimeout(reload, TAKE_OVER_MS);
     return;
   }
   reload();
+}
+
+/** Resolves with the promise, or with undefined when it fails or takes longer than `ms`. */
+function within<T>(promise: Promise<T>, ms: number): Promise<T | undefined> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(undefined), ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      () => {
+        clearTimeout(timer);
+        resolve(undefined);
+      },
+    );
+  });
+}
+
+/** Resolves once a version that is being downloaded is ready to take over, or has failed. */
+function downloaded(worker: ServiceWorker): Promise<void> {
+  return new Promise((resolve) => {
+    const check = () => {
+      if (worker.state !== 'installing') resolve();
+    };
+    worker.addEventListener('statechange', check);
+    check();
+  });
+}
+
+/**
+ * The Reload button of a screen the app cannot get past by itself (see ErrorBoundary).
+ *
+ * A plain reload brings the same version back from the copy kept for offline use, fault and all,
+ * however often it is pressed, and the "Update" offer is not on such a screen. So: ask the server
+ * for a newer version first, let it finish downloading, and switch to it. Only when there is none
+ * (or no connection) is the page reloaded as it is.
+ */
+export async function reloadToNewest(): Promise<void> {
+  const sw = 'serviceWorker' in navigator ? navigator.serviceWorker : undefined;
+  if (!sw) {
+    reload();
+    return;
+  }
+  const reg = registration ?? (await within(sw.getRegistration(), ASK_SERVER_MS)) ?? null;
+  if (!reg) {
+    reload();
+    return;
+  }
+  // Fails at once without a connection; the time limit is for a connection that never answers.
+  await within(reg.update(), ASK_SERVER_MS);
+  if (reg.installing) await within(downloaded(reg.installing), DOWNLOAD_MS);
+  const waiting = reg.waiting;
+  if (!waiting) {
+    reload();
+    return;
+  }
+  // The worker takes over, which fires `controllerchange` (see registerOffline), which reloads.
+  // Whatever was running on the page is lost to the fault already, so it does not hold this up.
+  switching = true;
+  waiting.postMessage({ type: 'activate-now' });
+  setTimeout(reload, TAKE_OVER_MS);
 }
 
 export function dismissUpdate(): void {

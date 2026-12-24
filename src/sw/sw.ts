@@ -12,14 +12,21 @@
  * vite.config.ts). The browser notices the changed file, installs the new worker next to the old
  * one, and the page offers "Update" (see src/data/offline.ts). Until the user accepts, the old
  * worker keeps serving the old, complete set of files, so a half-updated app can never be seen.
+ *
+ * The list also says what each file must contain. A new version is only accepted when every file
+ * arrives exactly as it was built; otherwise the previous version stays in charge and the browser
+ * tries again later.
  */
 const sw = self as unknown as ServiceWorkerGlobalScope;
 
 interface Precache {
   /** Changes whenever any file of the build changes. */
   version: string;
-  /** Paths relative to the app's folder. */
-  files: string[];
+  /**
+   * Every file of the build: its path relative to the app's folder, and the SHA-256 of its
+   * contents (in hex) as they were when the build was made.
+   */
+  files: Record<string, string>;
 }
 
 // Replaced at build time with the base64 of the JSON list (base64 so that it is safe inside any
@@ -35,22 +42,37 @@ const shellUrl = new URL('index.html', scope).href;
 const cachePrefix = `rilling-shell-${scope.pathname}-`;
 const cacheName = cachePrefix + precache.version;
 
+async function sha256(data: ArrayBuffer): Promise<string> {
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', data));
+  return Array.from(digest, (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
 sw.addEventListener('install', (event) => {
   event.waitUntil(
     (async () => {
-      const cache = await caches.open(cacheName);
-      await Promise.all(
-        precache.files.map(async (file) => {
+      // Any failure fails the whole install, and the previous version simply stays in charge.
+      const fetched = await Promise.all(
+        Object.entries(precache.files).map(async ([file, expected]) => {
           const url = new URL(file, scope).href;
-          // 'reload' skips the browser's own cache. The host lets browsers reuse files for ten
-          // minutes; an old index.html stored under a new version would ask for scripts that no
-          // longer exist.
+          // 'reload' skips the browser's own cache: the host lets browsers reuse files for ten
+          // minutes.
           const response = await fetch(new Request(url, { cache: 'reload' }));
-          // Any failure fails the whole install, and the previous version simply stays in charge.
           if (!response.ok) throw new Error(`${file}: HTTP ${response.status}`);
-          await cache.put(url, response);
+          // 'reload' cannot skip the host's own caches. Right after a new version is published
+          // one of them may still hand out the previous index.html, which asks for scripts that
+          // no longer exist: stored under this version it would open as an empty page, on every
+          // launch, with no update on offer. So every file must be the one this version was built
+          // with.
+          if ((await sha256(await response.clone().arrayBuffer())) !== expected) {
+            throw new Error(`${file}: not the file this version was built with`);
+          }
+          return { url, response };
         }),
       );
+      // Stored only once all of them are known to be right, so that a failed attempt leaves
+      // nothing half-filled behind.
+      const cache = await caches.open(cacheName);
+      await Promise.all(fetched.map(({ url, response }) => cache.put(url, response)));
     })(),
   );
 });
