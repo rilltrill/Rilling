@@ -1740,6 +1740,8 @@ export async function restoreBackup(file: File): Promise<void> {
   const loops = new Map(s.loops);
   for (const id of gone) loops.delete(id);
   const hadRuns = s.activities.length > 0;
+  // An app whose stored runs have not been read yet is not known to be empty.
+  const empty = loaded && !hadRuns;
   setState({ activities: sortActivities([...byId.values()]), loops });
   // A deleted run that is restored was put back on purpose: it is wanted again.
   unmarkDeleted(put.map((a) => a.id));
@@ -1770,7 +1772,7 @@ export async function restoreBackup(file: File): Promise<void> {
     }
   }
   // Settings come along only into an empty app; otherwise the current ones stay.
-  if (!hadRuns && b.settings) {
+  if (empty && b.settings) {
     const settings = sanitizeSettings(b.settings);
     setState({ settings });
     saveSettings(settings);

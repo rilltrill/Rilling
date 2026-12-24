@@ -957,6 +957,39 @@ describe('a start at which storage could not be opened', () => {
       'strava:14000000002 excluded summary synced',
     ]);
   });
+
+  it('does not take the settings of a backup restored meanwhile: the app is unread, not empty', async () => {
+    await fromFile(three());
+    const file = new File(
+      [
+        JSON.stringify({
+          app: 'rilling',
+          version: 1,
+          activities: store.getState().activities,
+          settings: {
+            ...store.getState().settings,
+            units: 'imperial',
+            countedSports: ['walk'],
+            loopParams: { gapM: 40, finishSnapM: 0, minAreaM2: 25_000 },
+          },
+        }),
+      ],
+      'rilling-backup.json',
+    );
+    actions.updateSettings({ units: 'metric', countedSports: ['run', 'trail-run', 'hike'] });
+    await actions.territorySettled();
+    const settings = store.getState().settings;
+    const before = area();
+    expect(before).toBeGreaterThan(600_000);
+
+    await openAppBlind();
+    await actions.restoreBackup(file);
+    await storageBack();
+    expect(store.getState().settings).toEqual(settings);
+    expect(JSON.parse(localStorage.getItem('rilling.settings.v1')!)).toEqual(settings);
+    expect(ids()).toHaveLength(3);
+    expect(area()).toBe(before);
+  });
 });
 
 describe('settings changed in another tab', () => {
