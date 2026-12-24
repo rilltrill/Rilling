@@ -81,6 +81,8 @@ export interface HealthStatus {
   seen: number;
   /** How many of them came with a GPS route. */
   withRoute: number;
+  /** How many were outdoor runs, walks, hikes or rides: the ones that should have a route. */
+  outdoor: number;
   /** A message for the user when the last read failed. */
   error: string | null;
 }
@@ -149,6 +151,7 @@ let state: AppState = {
     lastCheckAt: null,
     seen: 0,
     withRoute: 0,
+    outdoor: 0,
     error: null,
   },
 };

@@ -59,6 +59,23 @@ const app = vi.hoisted(() => ({
   abandoned: 0,
   /** Resolves when the app has its territory up to date; tests may hold it back. */
   settled: Promise.resolve() as Promise<void>,
+  /** True while a test runs the app as the iPhone app (the native shell) rather than a page. */
+  native: false,
+  /** What the app registered with the shell for being opened by an address. */
+  opened: [] as ((event: { url: string }) => void)[],
+}));
+
+vi.mock('../../../data/platform', () => ({
+  isNative: () => app.native,
+}));
+
+vi.mock('@capacitor/app', () => ({
+  App: {
+    addListener: async (event: string, listener: (event: { url: string }) => void) => {
+      if (event === 'appUrlOpen') app.opened.push(listener);
+      return { remove: async () => undefined };
+    },
+  },
 }));
 
 vi.mock('../../../data/store', () => ({
@@ -402,6 +419,8 @@ beforeEach(() => {
   app.refused.length = 0;
   app.engineFails = false;
   app.removed.length = 0;
+  app.native = false;
+  app.opened.length = 0;
   vi.stubGlobal('localStorage', storage);
   vi.stubGlobal('navigator', { onLine: true });
   vi.stubGlobal('fetch', strava.fetch);
@@ -754,6 +773,141 @@ describe("coming back from Strava's sign-in page", () => {
     expect(typeof status().error).toBe('string');
     expect(app.toasts.some((t) => t.kind === 'error')).toBe(true);
     expect(address.href).toBe(HOME);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// The iPhone app: Strava's sign-in leaves for Safari and comes back by opening the app
+// ---------------------------------------------------------------------------------------------
+
+describe('signing in from the iPhone app', () => {
+  const STATE = `rl-${'5f'.repeat(16)}`;
+  const APP_ADDRESS = 'rilling://localhost/strava';
+  // Where the page inside the app lives; no browser can be sent there.
+  const INSIDE = 'capacitor://localhost/';
+
+  /** iOS opens the app with an address, as it does when Safari follows Strava's redirect. */
+  async function openAppWith(address: string): Promise<void> {
+    expect(app.opened).toHaveLength(1);
+    app.opened[0]!({ url: address });
+    for (let i = 0; i < 50; i++) await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+
+  const back = (params: Record<string, string>) => `${APP_ADDRESS}?${new URLSearchParams(params)}`;
+
+  beforeEach(() => {
+    app.native = true;
+    visit(INSIDE);
+    saveSession(KEYS);
+    strava.activities = [stravaRun(9_000_000_001)];
+  });
+
+  it('asks Strava to send the sign-in back to the app, not to a web page', async () => {
+    const plugin = await loadApp();
+    await plugin.initStrava();
+    plugin.beginConnect();
+    const to = new URL(navigations[0]!);
+    expect(to.searchParams.get('redirect_uri')).toBe(APP_ADDRESS);
+    // What to type into Strava's form: "localhost" is the one callback domain Strava accepts for
+    // an address like the app's.
+    expect(plugin.stravaSetupInfo()).toEqual({
+      callbackDomain: 'localhost',
+      website: 'http://localhost',
+    });
+  });
+
+  it('finishes the sign-in when iOS opens the app with the address Strava sent', async () => {
+    const plugin = await loadApp();
+    await plugin.initStrava();
+    plugin.beginConnect();
+    const state = loadPending()!.state;
+    const code = strava.issueCode();
+    await openAppWith(back({ state, code, scope: 'read,activity:read_all' }));
+    await idle();
+
+    expect(strava.tokenCalls()).toHaveLength(1);
+    expect(strava.tokenCalls()[0]!.form!.get('code')).toBe(code);
+    expect(isConnected(loadSession())).toBe(true);
+    expect(loadPending()).toBeNull();
+    expect(status().connected).toBe(true);
+    expect(app.ingested).toHaveLength(1);
+    // The page inside the app never went anywhere.
+    expect(happened.filter((e) => e.startsWith('address'))).toEqual([]);
+  });
+
+  it('calls the sign-in off when Strava reports that access was refused', async () => {
+    savePending({ state: STATE, startedAt: T0 - 60_000 });
+    const plugin = await loadApp();
+    await plugin.initStrava();
+    await openAppWith(back({ state: STATE, error: 'access_denied' }));
+    expect(loadPending()).toBeNull();
+    expect(app.toasts.at(-1)?.text).toBe('Strava sign-in was cancelled.');
+    expect(strava.tokenCalls()).toHaveLength(0);
+  });
+
+  const strays: [string, (code: string) => string][] = [
+    [
+      'a link that carries a state this app did not make',
+      (code) => back({ state: `rl-${'66'.repeat(16)}`, code }),
+    ],
+    ['a link without a state', (code) => back({ code })],
+    [
+      'a link to another place in the app',
+      (code) => `rilling://localhost/other?${new URLSearchParams({ state: STATE, code })}`,
+    ],
+    [
+      'a link to another host',
+      (code) => `rilling://evil.example/strava?${new URLSearchParams({ state: STATE, code })}`,
+    ],
+    [
+      'a web address',
+      (code) => `https://localhost/strava?${new URLSearchParams({ state: STATE, code })}`,
+    ],
+    ['something that is not an address', () => 'not an address'],
+    ['an empty address', () => ''],
+  ];
+  it.each(strays)(
+    'ignores %s: any web page can make a link that opens the app',
+    async (_, make) => {
+      savePending({ state: STATE, startedAt: T0 - 60_000 });
+      const plugin = await loadApp();
+      await plugin.initStrava();
+      // An attacker's own code, valid at Strava: accepting it would tie the app to their account.
+      await openAppWith(make(strava.issueCode()));
+      expect(strava.tokenCalls()).toHaveLength(0);
+      expect(isConnected(loadSession())).toBe(false);
+      // The sign-in that is under way is not thrown away either, and nothing is shown.
+      expect(loadPending()?.state).toBe(STATE);
+      expect(status().strandedCode ?? null).toBeNull();
+      expect(app.toasts).toEqual([]);
+    },
+  );
+
+  it('ignores a link when no sign-in was started here', async () => {
+    const plugin = await loadApp();
+    await plugin.initStrava();
+    await openAppWith(back({ state: STATE, code: strava.issueCode() }));
+    expect(strava.tokenCalls()).toHaveLength(0);
+    expect(status().strandedCode ?? null).toBeNull();
+  });
+
+  it('takes the whole address pasted by hand when iOS did not open the app', async () => {
+    const plugin = await loadApp();
+    await plugin.initStrava();
+    plugin.beginConnect();
+    const state = loadPending()!.state;
+    const code = strava.issueCode();
+    await plugin.submitPastedCode(back({ state, code, scope: 'read,activity:read_all' }));
+    await idle();
+    expect(isConnected(loadSession())).toBe(true);
+  });
+
+  it('does not listen for addresses in a browser', async () => {
+    app.native = false;
+    visit(HOME);
+    const plugin = await loadApp();
+    await plugin.initStrava();
+    expect(app.opened).toHaveLength(0);
   });
 });
 

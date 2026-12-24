@@ -46,9 +46,15 @@ env:
 
 jobs:
   simulator:
-    name: Build and start in the iOS Simulator
-    runs-on: macos-latest
-    timeout-minutes: 45
+    name: Build and start in the iOS Simulator (${{ matrix.mac }})
+    # GitHub's Macs are sometimes all taken; asking for two kinds gets an answer from whichever
+    # is free first. One green job is enough.
+    strategy:
+      fail-fast: false
+      matrix:
+        mac: [macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.mac }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
 
@@ -138,7 +144,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:
-          name: iphone-simulator
+          name: iphone-simulator-${{ matrix.mac }}
           path: |
             xcodebuild.log
             app.log

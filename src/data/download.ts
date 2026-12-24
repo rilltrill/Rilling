@@ -29,7 +29,8 @@ async function shareFromApp(name: string, text: string): Promise<Handed> {
       return 'shared';
     } catch (err) {
       // Closing the sheet without choosing anything is reported as an error that says so.
-      if (/cancel/i.test(err instanceof Error ? err.message : String(err))) return 'cancelled';
+      const said = (err as { message?: unknown } | null)?.message ?? err;
+      if (/cancel/i.test(typeof said === 'string' ? said : '')) return 'cancelled';
       throw err;
     }
   } catch (err) {

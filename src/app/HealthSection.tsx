@@ -74,11 +74,11 @@ export function HealthSection() {
           Check now.
         </p>
       )}
-      {read && !health.checking && health.seen > 0 && health.withRoute === 0 && (
+      {read && !health.checking && health.outdoor > 0 && health.withRoute === 0 && (
         <p className="note">
-          <strong>None of these workouts came with a route.</strong> If you record outdoors, the
-          likeliest reason is that routes are switched off for Rilling: <WhereToAllow />, then press
-          Read everything again below.
+          <strong>None of your outdoor workouts came with a route.</strong> The likeliest reason is
+          that routes are switched off for Rilling: <WhereToAllow />, then press Read everything
+          again below.
         </p>
       )}
       <div className="row">

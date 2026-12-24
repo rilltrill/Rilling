@@ -35,8 +35,12 @@ const KEY = 'rilling.health.v1';
 /** Workouts per page. Each page is taken in, and its bookmark stored, before the next is asked for. */
 const PAGE = 40;
 
-/** Coming back to the app reads Health again when the last read is at least this old. */
-const AUTO_CHECK_AFTER_MS = 60_000;
+/**
+ * Coming back to the app reads Health again when the last read is at least this old. Asking
+ * Health for what is new costs next to nothing; this only keeps two signals that arrive
+ * together (the app "resumes" and its page becomes "visible") from asking twice.
+ */
+const AUTO_CHECK_AFTER_MS = 15_000;
 /** After a read that failed, the app does not try by itself again for this long. */
 const HOLD_AFTER_FAILURE_MS = 5 * 60_000;
 
@@ -45,12 +49,16 @@ interface Stored {
   /** Health's bookmark: everything saved before it has been read. */
   anchor?: string;
   lastCheckAt?: number;
-  /** Workouts Health has shown so far, of every kind, and how many came with a route. */
+  /**
+   * Workouts Health has shown so far, of every kind; how many came with a route; and how many
+   * were outdoor runs, walks, hikes or rides, which should have one.
+   */
   seen: number;
   withRoute: number;
+  outdoor: number;
 }
 
-const NOTHING: Stored = { connected: false, seen: 0, withRoute: 0 };
+const NOTHING: Stored = { connected: false, seen: 0, withRoute: 0, outdoor: 0 };
 
 function load(): Stored {
   try {
@@ -62,6 +70,7 @@ function load(): Stored {
       connected: r.connected === true,
       seen: count(r.seen),
       withRoute: count(r.withRoute),
+      outdoor: count(r.outdoor),
     };
     if (typeof r.anchor === 'string' && r.anchor) stored.anchor = r.anchor;
     if (count(r.lastCheckAt)) stored.lastCheckAt = count(r.lastCheckAt);
@@ -96,6 +105,7 @@ function publish(): void {
     lastCheckAt: stored.lastCheckAt ?? null,
     seen: stored.seen,
     withRoute: stored.withRoute,
+    outdoor: stored.outdoor,
     error,
   };
   setState({ health });
@@ -144,33 +154,42 @@ export async function initHealth(): Promise<void> {
     console.info('No resume events', err);
   }
   await territorySettled();
-  await autoCheck();
+  // A fresh start always looks, however recent the last read.
+  await autoCheck(true);
 }
 
 let waitingForIdle = false;
 
-/** Read Health when connected and the last read is a little while ago. Says nothing unless it finds something. */
-async function autoCheck(): Promise<void> {
+/**
+ * Read Health when connected and the last read is a little while ago (or `now`: whenever it
+ * was). Says nothing unless it finds something.
+ */
+async function autoCheck(now = false): Promise<void> {
   const stored = load();
   if (!available || !stored.connected || checking) return;
-  const now = Date.now();
-  if (now < holdUntil) return;
+  const time = Date.now();
+  if (time < holdUntil) return;
   const last = stored.lastCheckAt ?? 0;
   // A time in the future means the clock was set back since: it says nothing.
-  if (last <= now && now - last < AUTO_CHECK_AFTER_MS) return;
+  if (!now && last <= time && time - last < AUTO_CHECK_AFTER_MS) return;
   if (isBusy()) {
     // Something else is running (an import, a Strava sync): read Health once it is done.
-    if (waitingForIdle) return;
-    waitingForIdle = true;
-    const stop = subscribe(() => {
-      if (getState().job !== null) return;
-      stop();
-      waitingForIdle = false;
-      void autoCheck();
-    });
+    whenIdle();
     return;
   }
   await checkHealth({ quiet: true });
+}
+
+/** Look again, whenever the last read was, as soon as no job is running. */
+function whenIdle(): void {
+  if (waitingForIdle) return;
+  waitingForIdle = true;
+  const stop = subscribe(() => {
+    if (getState().job !== null) return;
+    stop();
+    waitingForIdle = false;
+    void autoCheck(true);
+  });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -215,7 +234,7 @@ export async function rereadHealth(): Promise<void> {
     return;
   }
   const stored = load();
-  save({ connected: stored.connected, seen: 0, withRoute: 0 });
+  save({ ...NOTHING, connected: stored.connected });
   forgetDeletedRuns();
   publish();
   await checkHealth();
@@ -239,13 +258,32 @@ export async function checkHealth(options: { quiet?: boolean } = {}): Promise<vo
     count
       ? `Reading Apple Health · ${count.toLocaleString()} workout${count === 1 ? '' : 's'}`
       : 'Reading Apple Health';
+  /** Workouts looked at in this read, for the progress line. */
+  let looked = 0;
+  /**
+   * The progress bar, which also keeps other jobs from starting. A read the app started by
+   * itself only puts it up once Health turns out to have something: most times it has not, and
+   * a bar that flashes up each time the app is opened would be noise.
+   */
+  let barUp = false;
+  /** Another job took the bar while this read was still asking: it steps back and looks later. */
+  let outrun = false;
+  const raiseBar = (): boolean => {
+    if (!barUp && isBusy()) {
+      outrun = true;
+      return false;
+    }
+    barUp = true;
+    // Also puts Cancel back after an ingest, which takes it away when it finishes.
+    beginJob(label(looked), stop);
+    return true;
+  };
+
   checking = true;
   error = null;
   publish();
-  beginJob(label(0), stop);
+  if (!quiet) raiseBar();
   const tally = beginTally();
-  /** Workouts looked at in this read, for the progress line. */
-  let looked = 0;
   let failed = false;
 
   try {
@@ -257,9 +295,11 @@ export async function checkHealth(options: { quiet?: boolean } = {}): Promise<vo
         limit: PAGE,
       });
       const listed: unknown[] = Array.isArray(page?.workouts) ? page.workouts : [];
+      if (listed.length && !raiseBar()) break;
       const items: ParsedActivity[] = [];
       let seen = 0;
       let withRoute = 0;
+      let outdoor = 0;
       for (const raw of listed) {
         if (stopped) break;
         const workout = checkWorkout(raw);
@@ -268,6 +308,7 @@ export async function checkHealth(options: { quiet?: boolean } = {}): Promise<vo
         updateJob(label(looked), 0, 0);
         if (!workout) continue;
         const sport = workoutSport(workout);
+        if (isRouteSport(sport)) outdoor++;
         // An indoor session has no route to ask for.
         const route = workout.indoor ? null : await Health.route({ id: workout.id });
         const parsed = convertWorkout(workout, route);
@@ -301,13 +342,12 @@ export async function checkHealth(options: { quiet?: boolean } = {}): Promise<vo
         ...load(),
         seen: stored.seen + seen,
         withRoute: stored.withRoute + withRoute,
+        outdoor: stored.outdoor + outdoor,
         ...(typeof page?.anchor === 'string' && page.anchor ? { anchor: page.anchor } : {}),
       };
       save(stored);
       publish();
       if (page?.more !== true) break;
-      // The ingest took the Cancel button away when it finished; put it back for the next page.
-      beginJob(label(looked), stop);
     }
   } catch (err) {
     failed = true;
@@ -315,10 +355,16 @@ export async function checkHealth(options: { quiet?: boolean } = {}): Promise<vo
     error = explain(err);
     if (!quiet) toast(error, 'error', 12_000);
   } finally {
-    endJob();
+    if (barUp) endJob();
     checking = false;
   }
 
+  if (outrun) {
+    // Nothing was taken in and no bookmark moved: the same read starts again after that job.
+    publish();
+    whenIdle();
+    return;
+  }
   if (failed) holdUntil = Date.now() + HOLD_AFTER_FAILURE_MS;
   else if (!stopped) save({ ...load(), lastCheckAt: Date.now() });
   publish();
