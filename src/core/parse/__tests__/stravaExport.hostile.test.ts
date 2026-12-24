@@ -3,10 +3,15 @@ import type { Zippable } from 'fflate';
 import { describe, expect, it, vi } from 'vitest';
 import { ALL_SPORTS } from '../../types';
 import type { ParsedActivity, SourceKind } from '../../types';
+import { cost, cpuMs, growth, proportional } from '../../__tests__/cost';
 import { importFiles } from '../import';
 import { importStravaExport, isStravaExport, parseActivityDate, parseCsv } from '../stravaExport';
 import type { ImportProgress, ImportSink, ImportSkip, ZipArchive } from '../types';
 import { openZip } from '../zip';
+
+// Thousands of damaged archives and tables of a hundred thousand rows: on a busy machine a test
+// here may take many times longer than usual. A hang still fails, only later.
+vi.setConfig({ testTimeout: 120_000 });
 
 // An adversarial second look at the Strava export importer: archives and tables that are damaged,
 // enormous, or merely odd in ways real exports and real users produce. Nothing is mocked; every
@@ -699,6 +704,11 @@ describe('importStravaExport: a table damaged in hundreds of ways', () => {
   it('never throws, never reads outside activities/, and never hands on nonsense (700 variants)', async () => {
     const rand = seeded(424242);
     const digits = /[0-9]+/g;
+    // The yardstick for what a variant may cost: the undamaged table, read right after it.
+    const intact = await archive({ 'activities.csv': MARKED_TABLE, ...MARKED_FILES });
+    let damagedMs = 0;
+    let intactMs = 0;
+    let dearest = { ms: 0, what: '' };
     for (let variant = 0; variant < 700; variant++) {
       const [language, header] = MARKED_HEADERS[variant % 2] ?? MARKED_HEADERS[0];
       const table = csvText([header, ...MARKED_ROWS.map(cells)]);
@@ -706,9 +716,13 @@ describe('importStravaExport: a table damaged in hundreds of ways', () => {
       const what = `${language}, variant ${variant}: ${JSON.stringify(text).slice(0, 300)}`;
       const { zip, opened } = watched(await archive({ 'activities.csv': text, ...MARKED_FILES }));
       const rec = recorder();
-      const started = performance.now();
+      const before = cpuMs();
       await importStravaExport(zip, rec.sink);
-      expect(performance.now() - started, what).toBeLessThan(2000);
+      const between = cpuMs();
+      await importStravaExport(intact, recorder().sink);
+      intactMs += cpuMs() - between;
+      damagedMs += between - before;
+      if (between - before > dearest.ms) dearest = { ms: between - before, what };
 
       expectSaneOutput(rec, what);
       for (const name of opened) {
@@ -725,6 +739,11 @@ describe('importStravaExport: a table damaged in hundreds of ways', () => {
         if (lat !== undefined) expect(lat, what).toBeLessThan(20);
       }
     }
+    // No damage makes the table expensive to read: all variants together cost no more than ten
+    // times the undamaged table read as often, and no single one more than all 700 readings of
+    // the undamaged table together.
+    expect(damagedMs).toBeLessThan(intactMs * 10);
+    expect(dearest.ms, dearest.what).toBeLessThan(intactMs);
   }, 120_000);
 
   it('keeps every route with its own row when whole rows are shuffled, repeated, dropped or padded', async () => {
@@ -822,6 +841,26 @@ function numberedTable(count: number, suffix: string): string {
   return englishCsv(...rows);
 }
 
+let ordinaryExport: Promise<ZipArchive> | undefined;
+
+/**
+ * What importing an ordinary small export costs on this machine at this moment (processor time,
+ * milliseconds): a hundred rows, each with a short GPX recording of its own. The yardstick for
+ * imports of damaged members, measured anew next to each of them so that a busy or slow machine
+ * moves both alike.
+ */
+async function ordinaryImportMs(): Promise<number> {
+  ordinaryExport ??= (() => {
+    const files: Files = { 'activities.csv': numberedTable(100, '.gpx') };
+    for (let k = 0; k < 100; k++) {
+      files[`activities/${k}.gpx`] = strToU8(gpx('2025-01-01T07:00:00Z', 30, 11));
+    }
+    return archive(files);
+  })();
+  const zip = await ordinaryExport;
+  return cost(() => importStravaExport(zip, recorder().sink));
+}
+
 /**
  * Imports `members` (one per row of a numbered table) and checks that every row is accounted
  * for exactly once: handed on under its own id, or reported under its own name. The parsers
@@ -837,9 +876,12 @@ async function importNumbered(
   members.forEach((bytes, k) => {
     files[`activities/${k}${suffix}`] = bytes;
   });
-  const started = performance.now();
-  const rec = await run(files);
-  expect(performance.now() - started, what).toBeLessThan(10_000);
+  const zip = await archive(files);
+  const rec = recorder();
+  const took = await cost(() => importStravaExport(zip, rec.sink));
+  // Whatever the members are, importing them must not cost more than a hundred ordinary exports
+  // of a hundred recordings each (it costs about as much as one): see `ordinaryImportMs`.
+  expect(took, what).toBeLessThan(100 * (await ordinaryImportMs()));
   expectSaneOutput(rec, what);
 
   const outcome = new Map<number, string>();
@@ -1882,44 +1924,64 @@ async function garbageCollector(): Promise<(() => void) | undefined> {
 describe('importStravaExport: enormous and absurd tables', () => {
   const ONE_FILE: Files = { 'activities/1.gpx': gpx('2025-01-01T07:00:00Z', 4, 11) };
 
-  it('gets through 150 000 rows without a recording in a few seconds, reporting as it goes', async () => {
-    const lines: string[] = [csvLine(HEADER)];
-    for (let i = 0; i < 150_000; i++) {
-      lines.push(
-        i % 3 === 0
-          ? `${i + 1},"Jan 5, 2025, 6:30:00 PM",Gym ${i},Workout,,,,,,,`
-          : i % 3 === 1
-            ? `${i + 1},"Jan 5, 2025, 6:30:00 PM",Lost ${i},Run,,,,activities/gone-${i}.fit.gz,,,`
-            : `${i + 1},"Jan 5, 2025, 6:30:00 PM",Bug ${i},Run,,,,#error#,,,`,
-      );
-    }
-    const started = performance.now();
-    const rec = await run({ 'activities.csv': `${lines.join('\n')}\n`, ...ONE_FILE });
-    expect(performance.now() - started).toBeLessThan(20_000);
+  it('gets through 150 000 rows without a recording, reporting as it goes', async () => {
+    /** An export of `rows` rows: a third each without a file, with a lost one, hit by the bug. */
+    const exportOf = (rows: number): Promise<ZipArchive> => {
+      const lines: string[] = [csvLine(HEADER)];
+      for (let i = 0; i < rows; i++) {
+        lines.push(
+          i % 3 === 0
+            ? `${i + 1},"Jan 5, 2025, 6:30:00 PM",Gym ${i},Workout,,,,,,,`
+            : i % 3 === 1
+              ? `${i + 1},"Jan 5, 2025, 6:30:00 PM",Lost ${i},Run,,,,activities/gone-${i}.fit.gz,,,`
+              : `${i + 1},"Jan 5, 2025, 6:30:00 PM",Bug ${i},Run,,,,#error#,,,`,
+        );
+      }
+      return archive({ 'activities.csv': `${lines.join('\n')}\n`, ...ONE_FILE });
+    };
+    const ROWS = 153_600;
+    const zip = await exportOf(ROWS);
+    const rec = recorder();
+    await importStravaExport(zip, rec.sink);
 
-    expect(rec.activities).toHaveLength(100_000 + 1); // and the one recording, as a loose file
-    expect(rec.skips).toHaveLength(50_000);
+    expect(rec.activities).toHaveLength((ROWS * 2) / 3 + 1); // and the one recording, loose
+    expect(rec.skips).toHaveLength(ROWS / 3);
     expect(rec.skips[0]).toEqual({
       name: 'Lost 1',
       reason: 'activities/gone-1.fit.gz: Not found in the export',
     });
     // One report per 50 rows, plus the one before the table is read, one for the loose file and
     // the final one.
-    expect(rec.progress).toHaveLength(150_000 / 50 + 3);
+    expect(rec.progress).toHaveLength(ROWS / 50 + 3);
     expect(rec.progress.at(-1)).toEqual({
       label: 'Reading Strava export',
-      done: 150_001,
-      total: 150_001,
+      done: ROWS + 1,
+      total: ROWS + 1,
     });
-  }, 60_000);
+
+    // 64 times the rows cost about 64 times as much. Looking for each lost file among all the
+    // others, or keeping the reports in a way that gets slower as they pile up, would cost
+    // 64 x 64 times as much.
+    const grown = await growth(
+      [ROWS / 64, ROWS],
+      (rows) => (rows === ROWS ? zip : exportOf(rows)),
+      (table) => importStravaExport(table, recorder().sink),
+      1,
+    );
+    expect(grown.ratio).toBeLessThan(proportional(64));
+  }, 120_000);
 
   it('does not keep millions of cells of a line that is nothing but commas', async () => {
-    const cellsOnTheLine = 6_000_000;
-    const table =
-      `${csvLine(HEADER)}\n` +
-      `1,,First,Run,,,,activities/1.gpx${','.repeat(cellsOnTheLine)}\n` +
-      '2,,Second,Run,,,,activities/1.gpx\n';
-    const zip = await archive({ 'activities.csv': table, ...ONE_FILE });
+    const cellsOnTheLine = 6_400_000;
+    const exportOf = (cells: number): Promise<ZipArchive> =>
+      archive({
+        'activities.csv':
+          `${csvLine(HEADER)}\n` +
+          `1,,First,Run,,,,activities/1.gpx${','.repeat(cells)}\n` +
+          '2,,Second,Run,,,,activities/1.gpx\n',
+        ...ONE_FILE,
+      });
+    const zip = await exportOf(cellsOnTheLine);
     const collect = await garbageCollector();
 
     collect?.();
@@ -1935,9 +1997,7 @@ describe('importStravaExport: enormous and absurd tables', () => {
         }
       },
     });
-    const started = performance.now();
     await importStravaExport(zip, rec.sink);
-    expect(performance.now() - started).toBeLessThan(10_000);
 
     // The line is read past correctly: its own start is used and the next row is found.
     expect(rec.skips).toEqual([]);
@@ -1948,18 +2008,43 @@ describe('importStravaExport: enormous and absurd tables', () => {
     // Split into cells and kept, the line alone would be 48 MB (eight bytes a cell); the text of
     // the table accounts for 6 MB. Only measurable where the collector can be called.
     if (collect) expect((whileRowIsHeld - before) / (1024 * 1024)).toBeLessThan(24);
-  }, 60_000);
+
+    // Nor does reading past it cost more than its length: 64 times the commas, about 64 times
+    // the work.
+    const grown = await growth(
+      [cellsOnTheLine / 64, cellsOnTheLine],
+      (cells) => (cells === cellsOnTheLine ? zip : exportOf(cells)),
+      (table) => importStravaExport(table, recorder().sink),
+      2,
+    );
+    expect(grown.ratio).toBeLessThan(proportional(64));
+  }, 120_000);
 
   it('is not slowed down by one cell of many megabytes, and does not show it', async () => {
-    const huge = `Felt "great", really.\n`.repeat(60_000); // 1.3 MB, seven times over in the table
-    const table = englishCsv(
-      { id: '1', name: huge, type: huge, description: huge, file: 'activities/1.gpx' },
-      { id: '2', date: huge, name: 'After', type: 'Run', file: huge },
-      { id: huge, name: 'Huge id', file: 'activities/1.gpx', moving: huge, distance: huge },
+    /** A table whose cells hold one sentence `times` over: 64 000 times make 1.4 MB a cell. */
+    const exportOf = (times: number): Promise<ZipArchive> => {
+      const huge = `Felt "great", really.\n`.repeat(times);
+      return archive({
+        'activities.csv': englishCsv(
+          { id: '1', name: huge, type: huge, description: huge, file: 'activities/1.gpx' },
+          { id: '2', date: huge, name: 'After', type: 'Run', file: huge },
+          { id: huge, name: 'Huge id', file: 'activities/1.gpx', moving: huge, distance: huge },
+        ),
+        ...ONE_FILE,
+      });
+    };
+    const TIMES = 64_000; // seven such cells in the table
+    const zip = await exportOf(TIMES);
+    const rec = recorder();
+    await importStravaExport(zip, rec.sink);
+    // Cells 64 times as long cost about 64 times as much to get past, not 64 x 64 times.
+    const grown = await growth(
+      [TIMES / 64, TIMES],
+      (times) => (times === TIMES ? zip : exportOf(times)),
+      (table) => importStravaExport(table, recorder().sink),
+      2,
     );
-    const started = performance.now();
-    const rec = await run({ 'activities.csv': table, ...ONE_FILE });
-    expect(performance.now() - started).toBeLessThan(20_000);
+    expect(grown.ratio).toBeLessThan(proportional(64));
     expectSaneOutput(rec, 'huge cells');
     expect(rec.activities.map((a) => [a.sourceId, a.name?.length, pointCount(a)])).toEqual([
       ['1', 200, 4],
@@ -2019,23 +2104,34 @@ describe('importStravaExport: enormous and absurd tables', () => {
   });
 
   it('finds members quickly however many there are and however the names differ in case', async () => {
-    const count = 20_000;
-    const files: Files = {};
-    const lines: string[] = [csvLine(HEADER)];
-    const track = strToU8(gpx('2025-01-01T07:00:00Z', 2, 11));
-    for (let i = 0; i < count; i++) {
-      files[`activities/Upload${i}.GPX`] = track;
-      // Wrong case and a ".gz" too many: the slowest way of finding a member.
-      lines.push(`${i + 1},,Run ${i},Run,,,,activities/upload${i}.gpx.gz,,,`);
-    }
-    const zip = await archive({ 'activities.csv': `${lines.join('\n')}\n`, ...files }, 0);
+    const exportOf = (members: number): Promise<ZipArchive> => {
+      const files: Files = {};
+      const lines: string[] = [csvLine(HEADER)];
+      const track = strToU8(gpx('2025-01-01T07:00:00Z', 2, 11));
+      for (let i = 0; i < members; i++) {
+        files[`activities/Upload${i}.GPX`] = track;
+        // Wrong case and a ".gz" too many: the slowest way of finding a member.
+        lines.push(`${i + 1},,Run ${i},Run,,,,activities/upload${i}.gpx.gz,,,`);
+      }
+      return archive({ 'activities.csv': `${lines.join('\n')}\n`, ...files }, 0);
+    };
+    const count = 19_200;
+    const zip = await exportOf(count);
     const rec = recorder();
-    const started = performance.now();
     await importStravaExport(zip, rec.sink);
-    expect(performance.now() - started).toBeLessThan(30_000);
     expect(rec.skips).toEqual([]);
     expect(rec.activities).toHaveLength(count);
     expect(rec.activities.every((a) => pointCount(a) === 2)).toBe(true);
+
+    // "Quickly" means without going through all the members for each row: 64 times the members
+    // then cost 64 x 64 times as much, instead of about 64 times.
+    const grown = await growth(
+      [count / 64, count],
+      (members) => (members === count ? zip : exportOf(members)),
+      (archived) => importStravaExport(archived, recorder().sink),
+      1,
+    );
+    expect(grown.ratio).toBeLessThan(proportional(64));
   }, 120_000);
 });
 
