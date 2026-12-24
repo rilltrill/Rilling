@@ -1,5 +1,6 @@
 import { Suspense, lazy, useEffect, useState } from 'react';
 import { cancelJob, closePanel, importFiles, selectRun } from '../data/actions';
+import { reloadToNewest } from '../data/offline';
 import { getState, useApp } from '../data/store';
 import { AddPanel } from './AddPanel';
 import { chartColor, inkOn } from './color';
@@ -24,28 +25,36 @@ const MapView = lazy(() => import('../map/MapView'));
 
 function JobBar() {
   const job = useApp((s) => s.job);
-  if (!job) return null;
-  const known = job.total > 0;
-  const percent = known ? Math.min(100, Math.round((job.done / job.total) * 100)) : 0;
+  const known = !!job && job.total > 0;
+  const percent = job && known ? Math.min(100, Math.round((job.done / job.total) * 100)) : 0;
   return (
-    <div className="jobbar" role="status" aria-live="polite">
-      <div className="jobbar-text">
-        <span>{job.label}</span>
-        {known && (
-          <span className="jobbar-count">
-            {job.done.toLocaleString()} / {job.total.toLocaleString()}
-          </span>
-        )}
-        {job.cancellable && (
-          <button className="icon-btn small" onClick={cancelJob} aria-label="Stop">
-            <IconClose size={16} />
-          </button>
-        )}
-      </div>
-      <div className={`progress${known ? '' : ' indeterminate'}`}>
-        <div className="progress-fill" style={known ? { width: `${percent}%` } : undefined} />
-      </div>
-    </div>
+    <>
+      {/* Screen readers only announce changes inside something that was on the page already, so
+          this line is always here and says what is being done (not every step of the count). */}
+      <p className="sr-only" role="status">
+        {job ? job.label : ''}
+      </p>
+      {job && (
+        <div className="jobbar">
+          <div className="jobbar-text">
+            <span>{job.label}</span>
+            {known && (
+              <span className="jobbar-count">
+                {job.done.toLocaleString()} / {job.total.toLocaleString()}
+              </span>
+            )}
+            {job.cancellable && (
+              <button className="icon-btn small" onClick={cancelJob} aria-label="Stop">
+                <IconClose size={16} />
+              </button>
+            )}
+          </div>
+          <div className={`progress${known ? '' : ' indeterminate'}`}>
+            <div className="progress-fill" style={known ? { width: `${percent}%` } : undefined} />
+          </div>
+        </div>
+      )}
+    </>
   );
 }
 
@@ -62,7 +71,7 @@ function MapUnavailable() {
           <strong>The map could not be loaded.</strong> Your runs and statistics still work. Check
           your connection, then reload.
         </p>
-        <button className="btn small" onClick={() => location.reload()}>
+        <button className="btn small" onClick={() => void reloadToNewest()}>
           Reload
         </button>
       </div>
@@ -136,11 +145,12 @@ export function App() {
   if (stranded) return <StrandedCode code={stranded} />;
 
   const welcome = ready && empty && panel === 'none' && !selectedId;
-  // On a phone a sheet (or the welcome card) reaches up over the lower map buttons.
+  // On a phone a sheet (or the welcome card) reaches up over the lower map buttons. A run's card
+  // does not: it stops below them, so the run it describes can be seen above it.
   const covered = welcome || (panel !== 'none' && !selectedId);
 
   return (
-    <main className={`app${covered ? ' sheet-open' : ''}`}>
+    <main className={`app${covered ? ' sheet-open' : ''}${selectedId ? ' card-open' : ''}`}>
       <ErrorBoundary fallback={() => <MapUnavailable />}>
         <Suspense fallback={<div className="map map-loading" />}>
           <MapView />

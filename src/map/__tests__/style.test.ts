@@ -1,6 +1,13 @@
 import type { LayerSpecification, StyleSpecification } from 'maplibre-gl';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { blankStyle, labelLayerId, loadBasemap, wantsBlankMap } from '../style';
+import {
+  absolute,
+  blankStyle,
+  labelLayerId,
+  loadBasemap,
+  normalise,
+  wantsBlankMap,
+} from '../style';
 
 /**
  * Background maps come from free public servers whose styles the app does not control. These
@@ -764,5 +771,158 @@ describe('loadBasemap', () => {
     expect(style.center).toEqual(copy['center']);
     expect(style.zoom).toBe(11);
     expect(labelLayerId(style.layers)).toBe('highway_name_other');
+  });
+});
+
+describe('absolute', () => {
+  const STYLE = 'https://maps.example/styles/dark/style.json';
+
+  it('completes an address against the style file, braces left as they are', () => {
+    expect(absolute('tiles/{z}/{x}/{y}.pbf', STYLE)).toBe(
+      'https://maps.example/styles/dark/tiles/{z}/{x}/{y}.pbf',
+    );
+    expect(absolute('/fonts/{fontstack}/{range}.pbf', STYLE)).toBe(
+      'https://maps.example/fonts/{fontstack}/{range}.pbf',
+    );
+    expect(absolute('//cdn.example/{z}/{x}/{y}.pbf', STYLE)).toBe(
+      'https://cdn.example/{z}/{x}/{y}.pbf',
+    );
+  });
+
+  it('leaves complete addresses of any kind alone', () => {
+    for (const value of [
+      'https://tiles.example/planet.json',
+      'http://tiles.example/{z}/{x}/{y}.png',
+      'pmtiles://https://example.com/planet.pmtiles',
+      'mapbox://mapbox.satellite',
+      'data:application/json,{}',
+    ]) {
+      expect(absolute(value, STYLE)).toBe(value);
+    }
+  });
+
+  it('hands back what it cannot complete instead of throwing', () => {
+    // No page to go by (as in these tests) and a style address that is itself relative: there is
+    // nothing to complete the address from, so it stays as written.
+    expect(() => absolute('tiles/{z}/{x}/{y}.pbf', 'styles/dark.json')).not.toThrow();
+    expect(absolute('tiles/{z}/{x}/{y}.pbf', 'styles/dark.json')).toBe('tiles/{z}/{x}/{y}.pbf');
+    expect(absolute('/fonts/a.pbf', '')).toBe('/fonts/a.pbf');
+    expect(absolute('', STYLE)).toBe('');
+  });
+
+  it('completes against the page when the style file sits next to the app', () => {
+    vi.stubGlobal('document', { baseURI: 'https://runner.example/rilling/index.html' });
+    expect(absolute('tiles/{z}/{x}/{y}.pbf', 'styles/dark.json')).toBe(
+      'https://runner.example/rilling/styles/tiles/{z}/{x}/{y}.pbf',
+    );
+    expect(absolute('/fonts/a.pbf', 'styles/dark.json')).toBe('https://runner.example/fonts/a.pbf');
+  });
+
+  it('passes through things that are not text at all', () => {
+    for (const junk of [undefined, null, 42, {}, ['a']]) {
+      expect(() => absolute(junk as unknown as string, STYLE)).not.toThrow();
+      expect(absolute(junk as unknown as string, STYLE)).toBe(junk);
+    }
+  });
+});
+
+describe('normalise', () => {
+  const STYLE = 'https://maps.example/styles/dark/style.json';
+  const valid = (patch: Record<string, unknown> = {}) => ({
+    version: 8,
+    sources: {},
+    layers: [{ id: 'background', type: 'background' }],
+    ...patch,
+  });
+
+  it.each([
+    ['nothing', null],
+    ['nothing at all', undefined],
+    ['a text', 'Service Unavailable'],
+    ['a number', 503],
+    ['a list', [1, 2, 3]],
+    ['an error message', { message: 'Too many requests' }],
+    ['a style of another version', valid({ version: 7 })],
+    ['a style without layers', valid({ layers: undefined })],
+    ['a style whose layers are not a list', valid({ layers: {} })],
+    ['a style without sources', valid({ sources: undefined })],
+    ['a style whose sources are a list', valid({ sources: [] })],
+    ['a style whose sources are a text', valid({ sources: 'none' })],
+  ])('does not take %s for a style', (_what, raw) => {
+    expect(() => normalise(raw, STYLE)).not.toThrow();
+    expect(normalise(raw, STYLE)).toBeNull();
+  });
+
+  it('accepts a style with no sources, fonts or pictures at all', () => {
+    const style = normalise(valid(), STYLE);
+    expect(style).not.toBeNull();
+    expect(style!.layers).toHaveLength(1);
+    expect(style!.glyphs).toBeUndefined();
+    expect(style!.sprite).toBeUndefined();
+  });
+
+  it.each([
+    ['a font address that is a number', valid({ glyphs: 42 })],
+    ['pictures that are neither an address nor a list', valid({ sprite: { url: 'x' } })],
+    ['a picture entry that is nothing', valid({ sprite: [{ id: 'a', url: 'a' }, null] })],
+    ['a picture entry that is loose text', valid({ sprite: ['loose'] })],
+    ['a picture entry without an address', valid({ sprite: [{ id: 'nameless' }] })],
+    ['a picture entry whose address is a number', valid({ sprite: [{ id: 'n', url: 7 }] })],
+    ['a source that is nothing', valid({ sources: { a: null } })],
+    ['a source that is text', valid({ sources: { a: 'not a source' } })],
+    ['a source that is a list', valid({ sources: { a: [] } })],
+    ['a source whose address is not text', valid({ sources: { a: { url: { href: 'x' } } } })],
+    ['a source whose tiles are not a list', valid({ sources: { a: { tiles: 't/{z}.png' } } })],
+    ['a source with a tile address that is a number', valid({ sources: { a: { tiles: [5] } } })],
+  ])('turns down a style with %s, without throwing', (_what, raw) => {
+    // The map would refuse such a style and stay empty; turned down here, the next server (or
+    // the plain background) is used instead.
+    expect(() => normalise(raw, STYLE)).not.toThrow();
+    expect(normalise(raw, STYLE)).toBeNull();
+  });
+
+  it('completes every address and leaves everything else as it came', () => {
+    const style = normalise(
+      valid({
+        glyphs: '/fonts/{fontstack}/{range}.pbf',
+        sprite: [
+          { id: 'basics', url: 'sprites/basics' },
+          { id: 'elsewhere', url: 'https://sprites.example/x' },
+        ],
+        sources: {
+          good: { type: 'vector', url: 'planet.json', tiles: ['t/{z}/{x}/{y}.pbf'] },
+          noAddress: { type: 'geojson', data: { type: 'FeatureCollection', features: [] } },
+        },
+        center: [8.54, 47.37],
+      }),
+      STYLE,
+    );
+    expect(style).not.toBeNull();
+    expect(style!.glyphs).toBe('https://maps.example/fonts/{fontstack}/{range}.pbf');
+    expect(style!.sprite).toEqual([
+      { id: 'basics', url: 'https://maps.example/styles/dark/sprites/basics' },
+      { id: 'elsewhere', url: 'https://sprites.example/x' },
+    ]);
+    expect(style!.sources['good']).toEqual({
+      type: 'vector',
+      url: 'https://maps.example/styles/dark/planet.json',
+      tiles: ['https://maps.example/styles/dark/t/{z}/{x}/{y}.pbf'],
+    });
+    expect(style!.sources['noAddress']).toEqual({
+      type: 'geojson',
+      data: { type: 'FeatureCollection', features: [] },
+    });
+    expect(style!.center).toEqual([8.54, 47.37]);
+  });
+
+  it('keeps a style usable when its own address cannot be made sense of', () => {
+    const raw = valid({
+      glyphs: 'fonts/{fontstack}/{range}.pbf',
+      sources: { a: { type: 'vector', url: 'https://tiles.example/planet.json' } },
+    });
+    const style = normalise(raw, 'not an address');
+    expect(style).not.toBeNull();
+    expect(style!.glyphs).toBe('fonts/{fontstack}/{range}.pbf');
+    expect((style!.sources['a'] as { url: string }).url).toBe('https://tiles.example/planet.json');
   });
 });

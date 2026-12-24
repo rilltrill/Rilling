@@ -14,7 +14,8 @@ export function Welcome() {
       </h1>
       <p>
         Run a loop and the ground inside it is yours. Rilling draws that territory from your own
-        runs and nobody can take it: no rivals, no leaderboard, no account. It only ever grows.
+        runs and nobody can take it: no rivals, no leaderboard, no account. A new run can only add
+        to it.
       </p>
       <InstallHint />
       <div className="welcome-actions">

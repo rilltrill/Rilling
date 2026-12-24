@@ -5,7 +5,11 @@ import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url';
 import type { BBox, LngLat } from '../core/types';
 import type { MapTheme, ViewMode } from '../data/settings';
 import { EMPTY, type FeatureCollection } from './geojson';
+import type { Padding } from './layout';
+import { LAP_OPACITY, TERRITORY_OPACITY, mix, territoryFill } from './shading';
 import { blankStyle, labelLayerId, loadBasemap, wantsBlankMap } from './style';
+
+export type { Padding };
 
 maplibregl.setWorkerUrl(workerUrl);
 
@@ -24,13 +28,6 @@ export interface MapData {
   selected: FeatureCollection;
 }
 
-export interface Padding {
-  top: number;
-  bottom: number;
-  left: number;
-  right: number;
-}
-
 const SOURCES: Record<keyof MapData, string> = {
   territory: 'rl-territory',
   loops: 'rl-loops',
@@ -41,18 +38,6 @@ const SOURCES: Record<keyof MapData, string> = {
 const RAD = Math.PI / 180;
 /** How close (in screen pixels) a tap has to be to a route to mean that route. */
 const TAP_RADIUS_PX = 14;
-
-/** Blend two #rrggbb colours: t = 0 gives `a`, t = 1 gives `b`. */
-function mix(a: string, b: string, t: number): string {
-  const pa = parseInt(a.slice(1), 16);
-  const pb = parseInt(b.slice(1), 16);
-  const ch = (shift: number) => {
-    const x = (pa >> shift) & 255;
-    const y = (pb >> shift) & 255;
-    return Math.round(x + (y - x) * t);
-  };
-  return `#${((1 << 24) | (ch(16) << 16) | (ch(8) << 8) | ch(0)).toString(16).slice(1)}`;
-}
 
 function kind(name: string): maplibregl.FilterSpecification {
   return ['==', ['get', 'kind'], name];
@@ -141,6 +126,12 @@ const LAYERS: maplibregl.AddLayerObject[] = [
  * Owns the MapLibre map. Knows nothing about runs or settings: it is handed GeoJSON and an
  * appearance, and reports taps.
  */
+/**
+ * How much smaller a run picked on the map may be drawn for all of it to show beside its card
+ * (3 = to a third of its size). Beyond that the user is clearly looking at a detail of it.
+ */
+const MAX_ZOOM_OUT_ON_TAP = 3;
+
 export class MapController {
   readonly map: maplibregl.Map;
   /** Called with the tapped position and how many metres of slack the tap deserves. */
@@ -154,6 +145,8 @@ export class MapController {
   private basemapRequest = 0;
   private readonly geolocate: maplibregl.GeolocateControl;
   private destroyed = false;
+  /** True while the map still shows what `fit` last put there (nobody has moved it since). */
+  private fitIntact = false;
 
   /** Throws when the browser cannot provide WebGL 2. */
   constructor(container: HTMLElement, appearance: MapAppearance) {
@@ -188,6 +181,10 @@ export class MapController {
     map.addControl(this.geolocate, 'top-right');
 
     map.on('style.load', () => this.ensureLayers());
+    // Only a drag, pinch or scroll carries the event that caused it: our own moves do not.
+    map.on('movestart', (e) => {
+      if ((e as { originalEvent?: unknown }).originalEvent) this.fitIntact = false;
+    });
     map.on('click', (e) => {
       const metresPerPixel =
         (40_075_016.686 * Math.cos(e.lngLat.lat * RAD)) / (512 * 2 ** map.getZoom());
@@ -256,7 +253,7 @@ export class MapController {
     const { theme, color, showRoutes, viewMode } = this.appearance;
     const dark = theme === 'dark';
     // On a light map the bright territory colours wash out, so they are deepened a little.
-    const fill = dark ? color : mix(color, '#000000', 0.18);
+    const fill = territoryFill(color, theme);
     const edge = dark ? color : mix(color, '#000000', 0.42);
     const ink = dark ? '#ffffff' : '#14181d';
     const paper = dark ? '#0b0d10' : '#ffffff';
@@ -266,10 +263,11 @@ export class MapController {
       map.setLayoutProperty(layer, 'visibility', visible ? 'visible' : 'none');
 
     paint('rl-territory-fill', 'fill-color', fill);
-    paint('rl-territory-fill', 'fill-opacity', dark ? 0.26 : 0.34);
+    paint('rl-territory-fill', 'fill-opacity', TERRITORY_OPACITY[theme]);
     paint('rl-heat', 'fill-color', fill);
-    // Each run's loops are drawn separately here, so ground circled often comes out stronger.
-    paint('rl-heat', 'fill-opacity', dark ? 0.15 : 0.2);
+    // Each run's loops are drawn separately here, over the territory, so ground circled often
+    // comes out stronger and ground circled once is never fainter than in the ordinary view.
+    paint('rl-heat', 'fill-opacity', LAP_OPACITY[theme]);
     paint('rl-territory-glow', 'line-color', edge);
     paint('rl-territory-glow', 'line-opacity', dark ? 0.5 : 0.3);
     paint('rl-territory-line', 'line-color', edge);
@@ -288,7 +286,6 @@ export class MapController {
     paint('rl-sel-finish', 'circle-stroke-color', paper);
 
     show('rl-heat', viewMode === 'heat');
-    show('rl-territory-fill', viewMode !== 'heat');
     show('rl-routes', showRoutes);
   }
 
@@ -333,32 +330,91 @@ export class MapController {
     }
   }
 
-  fit(bbox: BBox, padding: Padding, animate: boolean): void {
+  /** Never let the padding eat the whole map (small windows, tall cards). */
+  private usable(padding: Padding): boolean {
+    const size = this.map.getContainer().getBoundingClientRect();
+    return (
+      padding.left + padding.right < size.width - 40 &&
+      padding.top + padding.bottom < size.height - 40
+    );
+  }
+
+  /** Show all of `bbox` inside the padding. `durationMs` 0 jumps there without animation. */
+  fit(bbox: BBox, padding: Padding, durationMs: number): void {
     const [w, s, e, n] = bbox;
     if (![w, s, e, n].every(Number.isFinite)) return;
-    const size = this.map.getContainer().getBoundingClientRect();
-    // Never let the padding eat the whole map (small windows, tall cards).
-    const fitsX = padding.left + padding.right < size.width - 80;
-    const fitsY = padding.top + padding.bottom < size.height - 80;
     this.map.fitBounds(
       [
         [w, Math.max(-85, s)],
         [e, Math.min(85, n)],
       ],
       {
-        padding: fitsX && fitsY ? padding : 24,
+        padding: this.usable(padding) ? padding : 24,
         maxZoom: 16.5,
-        duration: animate ? 800 : 0,
+        duration: durationMs,
       },
     );
+    this.fitIntact = true;
+  }
+
+  /** Whether the map is still where `fit` last put it: nobody has dragged or zoomed it since. */
+  fitStands(): boolean {
+    return this.fitIntact;
+  }
+
+  /**
+   * Bring a run that was picked on the map out from under its card, disturbing the view as little
+   * as possible. Returns true when the run was fitted afresh (so the caller can keep it fitted).
+   *
+   *  - It fits beside the card at this zoom: the map slides until all of it shows (or stays put).
+   *  - It is a little too big: the map zooms out just enough to show all of it.
+   *  - It is far too big, because the user has zoomed right in on a detail: the zoom is theirs,
+   *    and only `point` (the place that was tapped) is slid into view.
+   */
+  reveal(bbox: BBox, point: LngLat, padding: Padding): boolean {
+    if (!this.usable(padding)) return false;
+    const [w, s, e, n] = bbox;
+    if (![w, s, e, n, point[0], point[1]].every(Number.isFinite)) return false;
+    const size = this.map.getContainer().getBoundingClientRect();
+    const free = {
+      left: padding.left,
+      top: padding.top,
+      right: size.width - padding.right,
+      bottom: size.height - padding.bottom,
+    };
+    const a = this.map.project([w, Math.min(85, n)]);
+    const b = this.map.project([e, Math.max(-85, s)]);
+    let box = { left: a.x, top: a.y, right: b.x, bottom: b.y };
+    const tooBig = Math.max(
+      (box.right - box.left) / (free.right - free.left),
+      (box.bottom - box.top) / (free.bottom - free.top),
+    );
+    if (tooBig > 1 && tooBig <= MAX_ZOOM_OUT_ON_TAP) {
+      this.fit(bbox, padding, 300);
+      return true;
+    }
+    if (tooBig > 1) {
+      const p = this.map.project(point);
+      box = { left: p.x, top: p.y, right: p.x, bottom: p.y };
+    }
+    const shift = (lo: number, hi: number, freeLo: number, freeHi: number) =>
+      lo < freeLo ? lo - freeLo : hi > freeHi ? hi - freeHi : 0;
+    const dx = shift(box.left, box.right, free.left, free.right);
+    const dy = shift(box.top, box.bottom, free.top, free.bottom);
+    if (Math.abs(dx) < 1 && Math.abs(dy) < 1) return false;
+    this.fitIntact = false;
+    this.map.panBy([dx, dy], { duration: 300 });
+    return false;
   }
 
   zoomBy(delta: number): void {
+    this.fitIntact = false;
     this.map.easeTo({ zoom: this.map.getZoom() + delta, duration: 250 });
   }
 
   /** Show (and follow) the user's position. Asks for permission the first time. */
   locate(): void {
+    this.fitIntact = false;
     this.geolocate.trigger();
   }
 }

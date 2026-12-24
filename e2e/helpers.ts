@@ -114,12 +114,35 @@ export async function openSection(
   await expect(page.getByRole('heading', { name, exact: true })).toBeVisible();
 }
 
+/** Wait until the app has finished what it was doing (reading files, working out territory). */
+export async function settled(page: Page): Promise<void> {
+  await expect(page.locator('.jobbar')).toHaveCount(0);
+}
+
+/** True when the page is laid out as on a phone: sheets over the map instead of a side column. */
+export function isPhoneLayout(page: Page): boolean {
+  return (page.viewportSize()?.width ?? 1280) < 700;
+}
+
 export async function importFiles(
   page: Page,
   files: { name: string; mimeType: string; buffer: Buffer }[],
 ): Promise<void> {
+  // An earlier import must be over first: on a phone the sheet steps aside as it ends when it
+  // added ground, and would take the file button away from under this one.
+  await settled(page);
   await openSection(page, 'Add runs');
   await page.locator('.dropzone + input[type=file]').setInputFiles(files);
+}
+
+/**
+ * The report of what the last import did, under "Add runs". On a phone that sheet closes when an
+ * import has added ground (so the ground can be seen), so it is opened again here if need be.
+ */
+export async function importReport(page: Page): Promise<Locator> {
+  await settled(page);
+  await openSection(page, 'Add runs');
+  return page.locator('.card', { hasText: /^Import/ });
 }
 
 /** The headline area in hectares, whatever unit the app chose to show it in (metric settings). */

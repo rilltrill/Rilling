@@ -65,16 +65,48 @@ function ImportReport() {
   );
 }
 
+/**
+ * The everyday case once the history is in: one new run. Open for someone who has runs already;
+ * folded away on a first visit, where the whole history further down is what is wanted.
+ */
+function LatestRun({ open }: { open: boolean }) {
+  return (
+    <details className="more recipe" open={open}>
+      <summary>Adding just your latest run</summary>
+      <ol className="steps">
+        <li>
+          On <strong>strava.com</strong> (the website in your browser, not the Strava app) open the
+          run, press the <strong>…</strong> button and choose <strong>Export GPX</strong>.
+        </li>
+        <li>
+          Press <strong>Choose files</strong> below and pick the file that was saved.
+        </li>
+      </ol>
+      <p className="fineprint">
+        If your phone&rsquo;s browser does not show that button, asking it for the desktop version
+        of the site may bring it up.
+      </p>
+      <p className="fineprint">
+        Not on Strava? Apple&rsquo;s Fitness and Health apps cannot save a single workout as a file.
+        Repeat the Health export further down (it only adds the runs that are not here yet), or use
+        an app that saves a workout as a GPX or FIT file.
+      </p>
+    </details>
+  );
+}
+
 export function AddPanel() {
   const input = useRef<HTMLInputElement>(null);
   const busy = useApp((s) => s.job !== null);
   const demo = useApp((s) => hasDemo(s));
+  const hasRuns = useApp((s) => s.activities.length > 0);
 
   return (
     <Sheet title="Add runs">
       <InstallHint />
       <section className="card">
         <h3>Files</h3>
+        <LatestRun open={hasRuns} />
         <button className="dropzone" onClick={() => input.current?.click()} disabled={busy}>
           <IconUpload size={26} />
           <span className="dropzone-title">
@@ -101,7 +133,8 @@ export function AddPanel() {
         />
         <p className="fineprint">
           Files are read here on your device and never uploaded. Runs you already have are
-          recognised and skipped, so importing the same thing twice is harmless.
+          recognised and skipped: importing a whole export again only adds the runs that are not
+          here yet.
         </p>
       </section>
 
@@ -144,9 +177,9 @@ export function AddPanel() {
         </ol>
         <p className="fineprint">
           Only workout routes are read; the rest of the health archive is ignored and nothing leaves
-          the phone. For hands-off updates instead, let the Strava app import from Health (Strava →
-          Settings → Applications, Services, and Devices → Health → Automatic Uploads) and connect
-          Strava here.
+          the phone. Doing the export again later only adds the workouts that are not here yet. For
+          hands-off updates instead, let the Strava app import from Health (Strava → Settings →
+          Applications, Services, and Devices → Health → Automatic Uploads) and connect Strava here.
         </p>
       </section>
 

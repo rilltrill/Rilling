@@ -2,7 +2,7 @@
 
 **Your runs. Your ground.** Rilling draws a territory map from your own runs: wherever a run
 closes a loop, the ground inside it becomes yours. There are no rivals, no leaderboard and no
-account. Nobody can take territory from you, and it only ever grows.
+account. Nobody can take territory from you, and a new run can only add to it.
 
 It is a single web page with no server behind it. Your runs are read, stored and drawn on your own
 device.
@@ -15,6 +15,15 @@ device.
   with a straight line. Two parts of a route that pass within 25 m of each other count as touching,
   so running back on the other pavement, cutting a corner or a bit of GPS wobble does not cost you
   the loop.
+- **But a shortcut is not a loop.** The straight line is only drawn when it stands in for a small
+  part of the way round (a quarter at most). If the route itself already leads from finish to
+  start by a short way (you started up a side street, or came back past your front door), a line
+  between the two would cut across ground you never went round, so it is left out. What is joined
+  instead is the last stretch to a street you had already covered, when you stopped a little short
+  of it (up to half the distance above, 100 m).
+- **Recordings are tidied first.** Positions the GPS made up (a jump across town, a fix that hangs
+  where you were ten minutes ago) are dropped, and a stretch of a run covered by car or train is
+  cut out, so that neither can close a loop for you.
 - **Out-and-backs claim nothing.** Running up a street and back down it encloses a sliver, not
   ground. Anything narrower than a street is ignored, as are loops smaller than 1,000 m² (a lap of
   a traffic island).
@@ -35,7 +44,10 @@ times you have circled it.
 ## Getting your runs in
 
 Everything goes through **Add runs**. Importing the same run twice is harmless: it is recognised
-and skipped, even when it arrives from two different sources.
+and skipped, even when it arrives from two different sources. One exception works in your favour:
+when an update to Rilling has improved how recordings are tidied, importing a file again replaces
+the stored copy of that run with the better one. What you decided about the run (not counted,
+closed by hand, its type) stays.
 
 ### Your Strava export (recommended)
 
@@ -75,12 +87,18 @@ to it. Two things to know first:
   for seven days. Rilling re-fetches at every sync and clears synced runs after a week without one,
   or when you disconnect. Runs imported from files are permanent and replace their synced copies.
   The routes Strava's API provides are also simplified previews, so edges are slightly approximate.
+- **A run you delete stays deleted.** A sync does not fetch it again. Importing its file again, or
+  disconnecting and connecting again, brings it back.
 
 Setup takes about five minutes, once, because Strava wants every personal app to register for its
 own keys. **Add runs → Strava → Set up Strava** walks you through it: you create an API application
 at [strava.com/settings/api](https://www.strava.com/settings/api) and paste its Client ID and
-Client Secret into Rilling. The keys are stored in your browser only and are sent to Strava and
-nowhere else. Rilling only ever reads; it never writes to Strava.
+Client Secret into Rilling. If Strava asks for an app icon, any picture will do. The keys are stored
+in your browser only and are sent to Strava and nowhere else. Rilling only ever reads; it never
+writes to Strava.
+
+If a sync fails, the Strava card says why. Rilling then waits a quarter of an hour before it tries
+by itself again; **Sync now** tries at once.
 
 **Disconnect** makes the device forget the sign-in and removes the synced runs. Strava keeps its
 own list of apps with access to your account at
@@ -95,12 +113,18 @@ page.
 
 A file that carries no times (a route drawn in a planner, say) is added as an undated route. If a
 file does not say what kind of activity it holds, the type is guessed from the pace and marked as
-a guess on the run's card, where you can correct it.
+a guess on the run's card, where you can correct it. The same goes for a recording that says it
+was a run but never once moves slower than traffic: it is filed as a ride, which you can correct.
 
 ## On an iPhone: install it first
 
 Open the site in Safari, tap **Share**, then **Add to Home Screen** (leave "Open as Web App"
-switched on), and from then on open Rilling from its icon.
+switched on), and from then on open Rilling from its icon. On newer versions of iOS there is no
+Share button on screen: tap **···** first, then **Share**, and look under **View More** if Add to
+Home Screen is not in the list.
+
+If you got to the site from another app (a link in Mail or Messages, say), the page may be showing
+inside that app, where Add to Home Screen does not exist. Open the page in Safari first.
 
 Do this **before** adding runs. An installed web app on iOS keeps its data completely apart from
 Safari: runs added in a Safari tab do not come along when you install afterwards, and Safari may
@@ -131,7 +155,14 @@ territory is drawn either way).
   every other project site of the same GitHub account. Browser storage is per address, so another
   site published by the same account could read what Rilling stores. That only matters if you
   publish other sites there that you do not trust; a custom domain gives Rilling an address of its
-  own.
+  own. A new address starts empty, though, so save a backup first (**Settings → Your data → Save a
+  backup**) and restore it at the new address. On an iPhone, do it in this order: add Rilling to
+  the Home Screen from the new address, open it from the new icon, restore the backup there, and
+  only then remove the old icon (removing an icon deletes the runs kept behind it). If you use the
+  Strava connection, also change the **Authorization Callback Domain** of your API application at
+  [strava.com/settings/api](https://www.strava.com/settings/api) to the new domain and set up
+  Strava again at the new address, where the setup steps show the value to enter (the keys are not
+  part of a backup).
 
 ## Publishing your own copy
 
@@ -147,7 +178,10 @@ If the first run happened before step 1, start it again from **Actions → Deplo
 Run workflow**.
 
 When a new version is published, an open or installed copy of the app shows "A new version of
-Rilling is ready" with an **Update** button.
+Rilling is ready" with an **Update** button. A new version is only taken once every one of its
+files has arrived exactly as it was built; until then the copy on the device keeps working. If the
+app ever stops with "Something went wrong", **Reload** first looks for a newer version and switches
+to it.
 
 ## Development
 

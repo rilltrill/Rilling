@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react';
-import { ALL_SPORTS, type Sport } from '../core/types';
+import { useEffect, useRef, useState } from 'react';
+import { ALL_SPORTS, type Activity, type Sport } from '../core/types';
 import { removeActivities, selectRun, updateActivity } from '../data/actions';
 import { useApp } from '../data/store';
 import { explainRun } from './explain';
@@ -14,6 +14,9 @@ import {
   IconLoop,
   IconTrash,
 } from './icons';
+import { useRunsView } from './panelMemory';
+import { RUNS_FILTERS, matchesFilter, neighbour } from './runsList';
+import { useSheetFocus } from './Sheet';
 
 /** Everything about one run: what it claimed, why (or why not), and the switches to overrule that. */
 export function RunCard({ id }: { id: string }) {
@@ -21,8 +24,12 @@ export function RunCard({ id }: { id: string }) {
   const loops = useApp((s) => s.loops);
   const contributions = useApp((s) => s.contributions);
   const settings = useApp((s) => s.settings);
+  const overRuns = useApp((s) => s.panel === 'runs');
+  const { filter } = useRunsView();
   const [confirmDelete, setConfirmDelete] = useState(false);
   useEffect(() => setConfirmDelete(false), [id]);
+  const heading = useRef<HTMLHeadingElement>(null);
+  useSheetFocus(heading);
 
   const index = activities.findIndex((a) => a.id === id);
   const activity = activities[index];
@@ -30,8 +37,16 @@ export function RunCard({ id }: { id: string }) {
   const runLoops = loops.get(id);
   const contribution = contributions.get(id);
   const verdict = explainRun(activity, runLoops, contribution, settings);
-  const newer = activities[index - 1];
-  const older = activities[index + 1];
+  // Opened from a filtered list, the arrows step through that list: someone working through
+  // their "No loop" runs should not be handed every run in between.
+  const listed =
+    overRuns && filter !== 'all' ? RUNS_FILTERS.find((f) => f.id === filter) : undefined;
+  const inList = (a: Activity) =>
+    !listed ||
+    matchesFilter(listed.id, explainRun(a, loops.get(a.id), contributions.get(a.id), settings));
+  const newer = neighbour(activities, index, -1, inList);
+  const older = neighbour(activities, index, 1, inList);
+  const among = listed ? ` in “${listed.label}”` : '';
   const time = durationText(activity.durationS);
   // Fetched through Strava's API: a cache that the next sync would bring straight back, so there
   // is nothing to delete; "Don't count this run" is the way to keep it out. Runs from files
@@ -43,7 +58,10 @@ export function RunCard({ id }: { id: string }) {
     <section className="sheet runcard glass" aria-label={`Run: ${activity.name}`}>
       <header className="sheet-head">
         <div className="runcard-title">
-          <h2>{activity.name}</h2>
+          {/* Shown cut to a few lines (a name can run to a paragraph); read out in full. */}
+          <h2 ref={heading} tabIndex={-1} title={activity.name}>
+            {activity.name}
+          </h2>
           <p className="run-meta">
             {activity.startApprox ? 'No recorded date, added ' : ''}
             {dayText(activity.startTime)}, {new Date(activity.startTime).getFullYear()} ·{' '}
@@ -56,8 +74,8 @@ export function RunCard({ id }: { id: string }) {
             className="icon-btn"
             disabled={!newer}
             onClick={() => newer && selectRun(newer.id)}
-            aria-label="Newer run"
-            title="Newer run"
+            aria-label={`Newer run${among}`}
+            title={`Newer run${among}`}
           >
             <IconChevronLeft size={20} />
           </button>
@@ -65,8 +83,8 @@ export function RunCard({ id }: { id: string }) {
             className="icon-btn"
             disabled={!older}
             onClick={() => older && selectRun(older.id)}
-            aria-label="Older run"
-            title="Older run"
+            aria-label={`Older run${among}`}
+            title={`Older run${among}`}
           >
             <IconChevronRight size={20} />
           </button>

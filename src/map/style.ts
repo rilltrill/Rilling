@@ -1,5 +1,6 @@
 import type { LayerSpecification, StyleSpecification } from 'maplibre-gl';
 import type { MapTheme } from '../data/settings';
+import { MAP_BACKGROUND } from './shading';
 
 /**
  * Background maps. No API key anywhere: the app asks free public tile servers and, when none of
@@ -19,8 +20,6 @@ const BASEMAPS: Record<MapTheme, string[]> = {
   ],
 };
 
-const BACKGROUND: Record<MapTheme, string> = { dark: '#0b0d10', light: '#eef0ec' };
-
 /** How long one map server gets to answer before the next is tried. */
 const STYLE_TIMEOUT_MS = 7000;
 
@@ -36,7 +35,11 @@ export function blankStyle(theme: MapTheme): StyleSpecification {
     name: 'blank',
     sources: {},
     layers: [
-      { id: 'background', type: 'background', paint: { 'background-color': BACKGROUND[theme] } },
+      {
+        id: 'background',
+        type: 'background',
+        paint: { 'background-color': MAP_BACKGROUND[theme] },
+      },
     ],
   };
 }
@@ -46,34 +49,79 @@ export function wantsBlankMap(): boolean {
   return new URLSearchParams(location.search).get('map') === 'blank';
 }
 
-/** Styles are handed to the map as objects, so addresses relative to the style file must be fixed up. */
-function absolute(value: string, styleUrl: string): string {
+/** Where the style file itself lives, as a full address; null when that cannot be worked out. */
+function styleBase(styleUrl: string): URL | null {
+  try {
+    return new URL(styleUrl);
+  } catch {
+    // Written relative to the app (a style file kept next to it): complete it from the page.
+  }
+  try {
+    const page = typeof document !== 'undefined' ? document.baseURI : location.href;
+    return new URL(styleUrl, page);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Styles are handed to the map as objects, so addresses relative to the style file must be fixed
+ * up. Done by hand rather than with `new URL(value, base)`, which would spell the {z}/{x}/{y}
+ * placeholders the map fills in as %7Bz%7D and so on. Anything that is not an address, or that
+ * cannot be completed because the style's own address is unknown, is handed back as it came.
+ */
+export function absolute(value: string, styleUrl: string): string {
+  if (typeof value !== 'string' || value === '') return value;
   if (/^[a-z][a-z0-9+.-]*:/i.test(value)) return value;
-  const base = new URL(styleUrl);
+  const base = styleBase(styleUrl);
+  if (!base) return value;
   if (value.startsWith('//')) return `${base.protocol}${value}`;
   if (value.startsWith('/')) return `${base.origin}${value}`;
   return `${base.origin}${base.pathname.replace(/[^/]*$/, '')}${value}`;
 }
 
-function normalise(raw: unknown, styleUrl: string): StyleSpecification | null {
-  const style = raw as StyleSpecification | null;
-  if (
-    !style ||
-    style.version !== 8 ||
-    !Array.isArray(style.layers) ||
-    typeof style.sources !== 'object'
-  )
-    return null;
-  if (typeof style.glyphs === 'string') style.glyphs = absolute(style.glyphs, styleUrl);
-  if (typeof style.sprite === 'string') style.sprite = absolute(style.sprite, styleUrl);
-  else if (Array.isArray(style.sprite)) {
-    style.sprite = style.sprite.map((s) => ({ ...s, url: absolute(s.url, styleUrl) }));
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  !!value && typeof value === 'object' && !Array.isArray(value);
+
+/**
+ * Check that what a map server sent is a style, and complete the addresses in it. Null when it is
+ * not a style, or when one of the pieces looked at here is of the wrong kind (a source that is
+ * not a source, a font address that is a number): the map would refuse such a style and show
+ * nothing, so it is turned down here, on purpose, and the next server gets its chance.
+ */
+export function normalise(raw: unknown, styleUrl: string): StyleSpecification | null {
+  if (!isRecord(raw) || raw['version'] !== 8 || !Array.isArray(raw['layers'])) return null;
+  const { glyphs, sprite, sources } = raw;
+  if (!isRecord(sources)) return null;
+
+  if (glyphs !== undefined) {
+    if (typeof glyphs !== 'string') return null;
+    raw['glyphs'] = absolute(glyphs, styleUrl);
   }
-  for (const source of Object.values(style.sources) as { url?: string; tiles?: string[] }[]) {
-    if (typeof source.url === 'string') source.url = absolute(source.url, styleUrl);
-    if (Array.isArray(source.tiles)) source.tiles = source.tiles.map((t) => absolute(t, styleUrl));
+
+  if (typeof sprite === 'string') raw['sprite'] = absolute(sprite, styleUrl);
+  else if (Array.isArray(sprite)) {
+    const entries: Record<string, unknown>[] = [];
+    for (const entry of sprite as unknown[]) {
+      if (!isRecord(entry) || typeof entry['url'] !== 'string') return null;
+      entries.push({ ...entry, url: absolute(entry['url'], styleUrl) });
+    }
+    raw['sprite'] = entries;
+  } else if (sprite !== undefined) return null;
+
+  for (const source of Object.values(sources)) {
+    if (!isRecord(source)) return null;
+    const { url, tiles } = source;
+    if (url !== undefined) {
+      if (typeof url !== 'string') return null;
+      source['url'] = absolute(url, styleUrl);
+    }
+    if (tiles !== undefined) {
+      if (!Array.isArray(tiles) || tiles.some((t) => typeof t !== 'string')) return null;
+      source['tiles'] = (tiles as string[]).map((t) => absolute(t, styleUrl));
+    }
   }
-  return style;
+  return raw as unknown as StyleSpecification;
 }
 
 export async function loadBasemap(theme: MapTheme): Promise<Basemap> {

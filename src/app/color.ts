@@ -63,12 +63,39 @@ export function chartColor(hex: string): string {
   return out;
 }
 
-/** Black or white, whichever reads better on the given background colour. */
-export function inkOn(hex: string): string {
-  const n = parseInt(hex.slice(1), 16);
-  const lum =
+const DARK_INK = '#0b0d10';
+const LIGHT_INK = '#ffffff';
+
+/**
+ * How bright a colour is, from 0 (black) to 1 (white), as the accessibility guidelines measure
+ * it. Reads the short form too (#fff). Null for anything that is not a plain hex colour.
+ */
+function luminance(hex: string): number | null {
+  const m = typeof hex === 'string' ? /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(hex) : null;
+  if (!m) return null;
+  const digits = m[1]!.length === 3 ? m[1]!.replace(/./g, '$&$&') : m[1]!;
+  const n = parseInt(digits, 16);
+  return (
     0.2126 * toLinear(((n >> 16) & 255) / 255) +
     0.7152 * toLinear(((n >> 8) & 255) / 255) +
-    0.0722 * toLinear((n & 255) / 255);
-  return lum > 0.4 ? '#0b0d10' : '#ffffff';
+    0.0722 * toLinear((n & 255) / 255)
+  );
+}
+
+const DARK_INK_LUMINANCE = luminance(DARK_INK)!;
+
+/**
+ * Near-black or white, whichever stands out more from the given background colour.
+ *
+ * Decided by comparing the two contrast ratios rather than by a fixed brightness: with a fixed
+ * cut-off, mid-bright colours such as the pink, orange and violet territory colours got white
+ * text at under 3:1 when dark text on them reaches about 7:1.
+ */
+export function inkOn(hex: string): string {
+  const lum = luminance(hex);
+  // Something that is not a colour gives no background at all; the panels behind are dark.
+  if (lum === null) return LIGHT_INK;
+  const withDark = (lum + 0.05) / (DARK_INK_LUMINANCE + 0.05);
+  const withLight = 1.05 / (lum + 0.05);
+  return withDark >= withLight ? DARK_INK : LIGHT_INK;
 }

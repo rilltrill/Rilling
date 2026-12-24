@@ -3,7 +3,8 @@ import { IconClose } from './icons';
 
 export function Toasts() {
   const toasts = useApp((s) => s.toasts);
-  if (!toasts.length) return null;
+  // The frame stays on the page even when empty: screen readers only announce what arrives
+  // inside something they already know about, not a message that brings its own frame along.
   return (
     <div className="toasts" role="status" aria-live="polite">
       {toasts.map((t) => (

@@ -1,3 +1,5 @@
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { expect, test } from '@playwright/test';
 import { gpxFile, importFiles, openApp, subline, territoryHa } from './helpers';
 
@@ -55,6 +57,105 @@ test("only the app's own files are kept for offline use", async ({ page }) => {
     expect(url).not.toMatch(/\.map$/);
   }
   expect(stored.urls.some((u) => u.endsWith('/index.html'))).toBe(true);
+});
+
+/**
+ * The site under test, passed on at a second local address where a test can stage a publishing
+ * mishap: a new version of the worker, and a host that for a while still hands out another page
+ * than the one that version was built with.
+ */
+async function mirror(baseURL: string) {
+  const upstream = new URL(baseURL);
+  const site = { url: '', republished: false, stalePage: false, close: async () => {} };
+  const server = createServer((request, response) => {
+    void (async () => {
+      const path = new URL(request.url ?? '/', upstream.origin);
+      const reply = await fetch(path);
+      let body = Buffer.from(await reply.arrayBuffer());
+      const file = path.pathname.slice(upstream.pathname.length) || 'index.html';
+      if (file === 'sw.js' && site.republished) {
+        body = Buffer.concat([body, Buffer.from('\n// published again\n')]);
+      }
+      if (file === 'index.html' && site.stalePage) {
+        body = Buffer.concat([body, Buffer.from('\n<!-- the page of another version -->\n')]);
+      }
+      response.writeHead(reply.status, {
+        'content-type': reply.headers.get('content-type') ?? 'application/octet-stream',
+        'cache-control': 'max-age=600',
+      });
+      response.end(body);
+    })().catch(() => {
+      response.writeHead(502).end();
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, 'localhost', resolve));
+  site.url = `http://localhost:${(server.address() as AddressInfo).port}${upstream.pathname}`;
+  site.close = () => new Promise<void>((resolve) => server.close(() => resolve()));
+  return site;
+}
+
+/** Look for a new version as the browser does on a visit; how its installation ended. */
+function checkForUpdate(page: import('@playwright/test').Page): Promise<string> {
+  return page.evaluate(async () => {
+    const registration = (await navigator.serviceWorker.getRegistration())!;
+    await registration.update();
+    const worker = registration.installing;
+    if (!worker) return registration.waiting ? 'installed' : 'nothing new';
+    await new Promise<void>((resolve) => {
+      const check = () => {
+        if (worker.state !== 'installing') resolve();
+      };
+      worker.addEventListener('statechange', check);
+      check();
+    });
+    return worker.state;
+  });
+}
+
+test('a new version is only taken once every file arrives as it was built', async ({
+  page,
+  baseURL,
+}) => {
+  const site = await mirror(baseURL!);
+  try {
+    await page.goto(`${site.url}?map=blank`);
+    await expect(subline(page)).not.toHaveText('Loading…');
+    await untilOfflineReady(page);
+    const storedPage = () =>
+      page.evaluate(async () => {
+        const texts: string[] = [];
+        for (const name of await caches.keys()) {
+          const cache = await caches.open(name);
+          for (const request of await cache.keys()) {
+            if (request.url.endsWith('/index.html'))
+              texts.push(await (await cache.match(request))!.text());
+          }
+        }
+        return texts;
+      });
+    const before = await storedPage();
+    expect(before).toHaveLength(1);
+
+    // A new version is published, but the host still hands out a page that does not belong to
+    // it. Stored like that, the app would open as an empty page from then on.
+    site.republished = true;
+    site.stalePage = true;
+    expect(await checkForUpdate(page)).toBe('redundant');
+    expect(await storedPage()).toEqual(before);
+    await expect(page.locator('.update')).toHaveCount(0);
+    // The version in charge is whole and still opens without a connection.
+    await page.context().setOffline(true);
+    await page.reload();
+    await expect(subline(page)).toHaveText('Add runs to claim your first ground');
+    await page.context().setOffline(false);
+
+    // The host has caught up: the next look takes the new version and offers it.
+    site.stalePage = false;
+    expect(await checkForUpdate(page)).toBe('installed');
+    await expect(page.getByText('A new version of Rilling is ready.')).toBeVisible();
+  } finally {
+    await site.close();
+  }
 });
 
 test('the page forbids scripts from anywhere but the app itself', async ({ page }) => {

@@ -1,6 +1,6 @@
-import { decodeTrack } from '../core/keys';
+import { decodeTrack, loopCacheKey } from '../core/keys';
 import { unwrapLongitudes } from '../core/geo/measure';
-import type { Activity, ActivityLoops, LngLat, Territory } from '../core/types';
+import type { Activity, ActivityLoops, LngLat, LoopParams, Territory } from '../core/types';
 import type { Feature, FeatureCollection } from 'geojson';
 
 export type { FeatureCollection };
@@ -61,16 +61,31 @@ export function routesData(
   return { type: 'FeatureCollection', features };
 }
 
-/** The loops of every counted run, one feature per run (for the "heat" view). */
+/**
+ * The loops of a run that may be drawn as ground it claims, if any. Not those of a run that claims
+ * nothing (set aside by the user, or of a sport that is switched off), and not loops worked out
+ * under other rules or by an earlier version of the loop finder: while those are being found
+ * again the map would otherwise show old and new shapes side by side.
+ */
+export function drawnLoops(
+  activity: Activity,
+  loops: ActivityLoops | undefined,
+  counted: boolean,
+  params: LoopParams,
+): ActivityLoops | undefined {
+  return counted && loops && loops.key === loopCacheKey(activity, params) ? loops : undefined;
+}
+
+/** The loops of every counted run, one feature per run (for the "how often" view). */
 export function loopsData(
   activities: readonly Activity[],
   loops: ReadonlyMap<string, ActivityLoops>,
   counted: (a: Activity) => boolean,
+  params: LoopParams,
 ): FeatureCollection {
   const features: Feature[] = [];
   for (const a of activities) {
-    if (!counted(a)) continue;
-    const l = loops.get(a.id);
+    const l = drawnLoops(a, loops.get(a.id), counted(a), params);
     if (!l || !l.polygons.length) continue;
     features.push({
       type: 'Feature',
@@ -81,7 +96,10 @@ export function loopsData(
   return { type: 'FeatureCollection', features };
 }
 
-/** Everything drawn for the selected run: route, loops, closing line, start and finish. */
+/**
+ * Everything drawn for the selected run: route, loops, closing lines, start and finish. Pass the
+ * loops through `drawnLoops` first: a run that does not count shows its route only.
+ */
 export function selectedData(
   activity: Activity | null,
   loops: ActivityLoops | undefined,
@@ -108,6 +126,15 @@ export function selectedData(
       type: 'Feature',
       properties: { kind: 'bridge' },
       geometry: { type: 'LineString', coordinates: loops.bridge },
+    });
+  }
+  // The shorter lines drawn instead of it (from an end to ground covered at another time) are
+  // closing lines too, and are drawn the same way.
+  if (loops?.joins?.length) {
+    features.push({
+      type: 'Feature',
+      properties: { kind: 'bridge' },
+      geometry: { type: 'MultiLineString', coordinates: loops.joins.map((join) => join.line) },
     });
   }
   const first = track[0]![0]!;

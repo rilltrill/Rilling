@@ -1,5 +1,15 @@
 import { expect, test, type Page, type Route } from '@playwright/test';
-import { encodePolyline, openApp, openSection, routePoints, subline, territoryHa } from './helpers';
+import {
+  encodePolyline,
+  gpxFile,
+  importFiles,
+  openApp,
+  openSection,
+  routePoints,
+  settled,
+  subline,
+  territoryHa,
+} from './helpers';
 
 test.use({ locale: 'en-GB', timezoneId: 'Europe/London' });
 
@@ -107,6 +117,10 @@ test('connecting Strava fetches runs, and disconnecting removes them', async ({
   await openApp(page);
   await openSection(page, 'Add runs');
   await page.getByRole('button', { name: 'Set up Strava' }).click();
+  // Strava may ask for a picture before it shows the keys: the steps say what to do then.
+  await expect(
+    page.getByText(/If Strava asks for an app icon, any picture will do\./),
+  ).toBeVisible();
   await page.getByLabel('Client ID').fill(CLIENT_ID);
   await page.getByLabel('Client Secret').fill(CLIENT_SECRET);
   await page.getByRole('button', { name: 'Connect with Strava' }).click();
@@ -130,6 +144,55 @@ test('connecting Strava fetches runs, and disconnecting removes them', async ({
   await openSection(page, 'Add runs');
   await page.getByRole('button', { name: 'Disconnect' }).click();
   await expect(subline(page)).toHaveText('Add runs to claim your first ground');
+});
+
+test('a run deleted here stays deleted when the next sync finds it on Strava', async ({
+  page,
+  baseURL,
+}) => {
+  const strava = await fakeStrava(page, baseURL!);
+  // The same workout as Strava's "Lunch loop", recorded by a watch and imported as a file.
+  const fromWatch = gpxFile({
+    lat: 51.5,
+    lon: -0.12,
+    sizeM: 500,
+    start: '2026-11-20T12:00:00Z',
+    name: 'Loop from my watch',
+  });
+  await openApp(page);
+  await importFiles(page, [fromWatch]);
+  await expect(subline(page)).toHaveText('1 loop from 1 run');
+
+  await settled(page);
+  await openSection(page, 'Add runs');
+  await page.getByRole('button', { name: 'Set up Strava' }).click();
+  await page.getByLabel('Client ID').fill(CLIENT_ID);
+  await page.getByLabel('Client Secret').fill(CLIENT_SECRET);
+  await page.getByRole('button', { name: 'Connect with Strava' }).click();
+  await expect(page.getByText('Connected as Robin Example.')).toBeVisible();
+  await expect.poll(() => strava.listRequests.length).toBe(2);
+  await settled(page);
+  // Strava's copy was recognised as the run that is already here.
+  await expect(subline(page)).toHaveText('1 loop from 1 run');
+
+  await openSection(page, 'Runs');
+  await page.getByRole('button', { name: /Loop from my watch/ }).click();
+  const card = page.locator('section.runcard');
+  await card.getByRole('button', { name: 'Delete', exact: true }).click();
+  await card.getByRole('button', { name: 'Really delete' }).click();
+  await expect(subline(page)).toHaveText('Add runs to claim your first ground');
+
+  // The next sync lists the activity, and there is no copy of it here any more.
+  await openSection(page, 'Add runs');
+  await page.getByRole('button', { name: 'Sync now' }).click();
+  await expect.poll(() => strava.listRequests.length).toBe(4);
+  // The progress bar stays up until the sync has stored whatever it found.
+  await settled(page);
+  await expect(subline(page)).toHaveText('Add runs to claim your first ground');
+
+  // Importing the file again is how it comes back.
+  await importFiles(page, [fromWatch]);
+  await expect(subline(page)).toHaveText('1 loop from 1 run');
 });
 
 test('a sign-in that lands in a window which did not start it is never traded for a token', async ({

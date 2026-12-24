@@ -1,39 +1,18 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo } from 'react';
 import type { Activity } from '../core/types';
 import { selectRun } from '../data/actions';
 import { useApp } from '../data/store';
-import { explainRun, type Verdict } from './explain';
+import { explainRun } from './explain';
 import { areaText, dayText, distanceText, monthText } from './format';
+import { RUNS_PAGE, runJustClosed, setRunsView, useRunsView } from './panelMemory';
+import {
+  RUNS_FILTERS,
+  groupByMonth,
+  matchesFilter,
+  type RunRow,
+  type RunsFilter,
+} from './runsList';
 import { Sheet } from './Sheet';
-
-type Filter = 'all' | 'claimed' | 'none' | 'off';
-
-const FILTERS: { id: Filter; label: string }[] = [
-  { id: 'all', label: 'All' },
-  { id: 'claimed', label: 'With loops' },
-  { id: 'none', label: 'No loop' },
-  { id: 'off', label: 'Not counted' },
-];
-
-const PAGE = 150;
-
-interface Row {
-  activity: Activity;
-  verdict: Verdict;
-}
-
-function matches(filter: Filter, verdict: Verdict): boolean {
-  switch (filter) {
-    case 'all':
-      return true;
-    case 'claimed':
-      return verdict.state === 'claimed' || verdict.state === 'held';
-    case 'none':
-      return verdict.state === 'none';
-    case 'off':
-      return verdict.state === 'off';
-  }
-}
 
 const SOURCE_BADGE: Partial<Record<Activity['source'], string>> = {
   strava: 'Strava',
@@ -45,10 +24,11 @@ export function RunsPanel() {
   const loops = useApp((s) => s.loops);
   const contributions = useApp((s) => s.contributions);
   const settings = useApp((s) => s.settings);
-  const [filter, setFilter] = useState<Filter>('all');
-  const [limit, setLimit] = useState(PAGE);
+  // Filter and length of the list outlive this component: it makes way for a run's card, and
+  // has to come back as it was left when the card is closed.
+  const { filter, limit } = useRunsView();
 
-  const rows = useMemo<Row[]>(
+  const rows = useMemo<RunRow[]>(
     () =>
       activities.map((activity) => ({
         activity,
@@ -62,45 +42,46 @@ export function RunsPanel() {
     [activities, loops, contributions, settings],
   );
   const counts = useMemo(() => {
-    const c: Record<Filter, number> = { all: rows.length, claimed: 0, none: 0, off: 0 };
+    const c: Record<RunsFilter, number> = { all: rows.length, claimed: 0, none: 0, off: 0 };
     for (const r of rows)
-      for (const f of ['claimed', 'none', 'off'] as const) if (matches(f, r.verdict)) c[f]++;
+      for (const f of ['claimed', 'none', 'off'] as const) if (matchesFilter(f, r.verdict)) c[f]++;
     return c;
   }, [rows]);
-  const shown = useMemo(() => rows.filter((r) => matches(filter, r.verdict)), [rows, filter]);
+  const shown = useMemo(() => rows.filter((r) => matchesFilter(filter, r.verdict)), [rows, filter]);
 
   // Month headings, each with the ground gained that month.
-  const groups = useMemo(() => {
-    const out: { month: string; gained: number; rows: Row[] }[] = [];
-    for (const row of shown.slice(0, limit)) {
-      const month = monthText(row.activity.startTime);
-      let group = out[out.length - 1];
-      if (!group || group.month !== month) {
-        group = { month, gained: 0, rows: [] };
-        out.push(group);
-      }
-      group.rows.push(row);
-      group.gained += contributions.get(row.activity.id)?.gainedM2 ?? 0;
+  const groups = useMemo(
+    () => groupByMonth(shown, limit, monthText, (id) => contributions.get(id)?.gainedM2 ?? 0),
+    [shown, limit, contributions],
+  );
+
+  // Back from a run's card: put the keyboard on that run's row, and bring the row into view if
+  // the card's arrows have wandered off to a run further up or down. (Runs after the sheet has
+  // put focus on its heading, which is right for a list opened afresh.)
+  useEffect(() => {
+    const id = runJustClosed();
+    if (!id) return;
+    for (const row of document.querySelectorAll<HTMLElement>('.sheet .run-row')) {
+      if (row.dataset['run'] !== id) continue;
+      row.focus({ preventScroll: true });
+      row.scrollIntoView({ block: 'nearest' });
+      break;
     }
-    return out;
-  }, [shown, limit, contributions]);
+  }, []);
 
   return (
-    <Sheet title="Runs">
+    <Sheet title="Runs" panel="runs">
       {rows.length === 0 ? (
         <p className="empty">No runs yet. Add some under “Add runs”.</p>
       ) : (
         <>
           <div className="chips" role="group" aria-label="Filter runs">
-            {FILTERS.map((f) => (
+            {RUNS_FILTERS.map((f) => (
               <button
                 key={f.id}
                 className={`chip${filter === f.id ? ' on' : ''}`}
                 aria-pressed={filter === f.id}
-                onClick={() => {
-                  setFilter(f.id);
-                  setLimit(PAGE);
-                }}
+                onClick={() => setRunsView({ filter: f.id, limit: RUNS_PAGE })}
               >
                 {f.label}
                 <span className="chip-count">{counts[f.id].toLocaleString()}</span>
@@ -119,7 +100,11 @@ export function RunsPanel() {
               <ul className="run-list">
                 {group.rows.map(({ activity, verdict }) => (
                   <li key={activity.id}>
-                    <button className="run-row" onClick={() => selectRun(activity.id)}>
+                    <button
+                      className="run-row"
+                      data-run={activity.id}
+                      onClick={() => selectRun(activity.id)}
+                    >
                       <span className="run-main">
                         <span className="run-name">{activity.name}</span>
                         <span className="run-meta">
@@ -142,7 +127,10 @@ export function RunsPanel() {
             </div>
           ))}
           {shown.length > limit && (
-            <button className="btn wide" onClick={() => setLimit(limit + PAGE * 2)}>
+            <button
+              className="btn wide"
+              onClick={() => setRunsView({ limit: limit + RUNS_PAGE * 2 })}
+            >
               Show older runs ({(shown.length - limit).toLocaleString()} more)
             </button>
           )}

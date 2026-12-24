@@ -9,12 +9,15 @@ export function StatCard() {
   const units = useApp((s) => s.settings.units);
   const runs = useApp((s) => s.activities.length);
   const ready = useApp((s) => s.ready);
+  const busy = useApp((s) => s.job !== null);
   const area = formatArea(territory.areaM2, units);
   const withLoops = territory.contributions.length;
 
   let sub: string;
   if (!ready) sub = 'Loading…';
   else if (runs === 0) sub = 'Add runs to claim your first ground';
+  // While loops are still being looked for, "no loops yet" would read as "your territory is gone".
+  else if (withLoops === 0 && busy) sub = `Working out the ground of ${plural(runs, 'run')}…`;
   else if (withLoops === 0) sub = `No loops yet in ${plural(runs, 'run')}`;
   else sub = `${plural(territory.loopCount, 'loop')} from ${plural(withLoops, 'run')}`;
 

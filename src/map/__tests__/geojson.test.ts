@@ -3,9 +3,18 @@ import { describe, expect, it } from 'vitest';
 import { computeLoops, ingestActivity } from '../../core/engine';
 import { haversineM, makeLocalProjection } from '../../core/geo/measure';
 import { encodePolyline } from '../../core/geo/polyline';
+import { loopCacheKey } from '../../core/keys';
 import { DEFAULT_LOOP_PARAMS, EMPTY_TERRITORY } from '../../core/types';
 import type { Activity, ActivityLoops, LngLat, Polygon, Territory } from '../../core/types';
-import { EMPTY, loopsData, routesData, selectedData, territoryData, trackOf } from '../geojson';
+import {
+  EMPTY,
+  drawnLoops,
+  loopsData,
+  routesData,
+  selectedData,
+  territoryData,
+  trackOf,
+} from '../geojson';
 
 /**
  * What the map is asked to draw. The recurring trap is the antimeridian: samples are stored with
@@ -326,17 +335,21 @@ describe('loopsData', () => {
   const b = runOf('b', [other]);
   const walk = runOf('walk', [ring], { sport: 'walk' });
   const loopless = runOf('loopless', [place(NYC, [pt(0, 0), pt(500, 0)])]);
+  const rules = DEFAULT_LOOP_PARAMS;
+  /** Loops as stored for `run` under the rules in force. */
+  const current = (run: Activity, polygons: Polygon[]) =>
+    loopsOf(run.id, polygons, { key: loopCacheKey(run, rules) });
   const loops = new Map<string, ActivityLoops>([
-    ['a', loopsOf('a', [[ring]])],
-    ['b', loopsOf('b', [[other], [ring]])],
-    ['walk', loopsOf('walk', [[ring]])],
-    ['loopless', loopsOf('loopless', [])],
+    ['a', current(a, [[ring]])],
+    ['b', current(b, [[other], [ring]])],
+    ['walk', current(walk, [[ring]])],
+    ['loopless', current(loopless, [])],
     ['deleted', loopsOf('deleted', [[ring]])],
   ]);
   const counted = (x: Activity) => x.sport === 'run';
 
   it('shows the loops of runs that count, and only those', () => {
-    const data = loopsData([walk, b, loopless, a], loops, counted);
+    const data = loopsData([walk, b, loopless, a], loops, counted, rules);
     expect(data.features.map((f) => f.properties?.['id'])).toEqual(['b', 'a']);
     const [fb, fa] = data.features;
     expect(fb!.geometry).toEqual({ type: 'MultiPolygon', coordinates: [[other], [ring]] });
@@ -344,9 +357,70 @@ describe('loopsData', () => {
   });
 
   it('shows nothing for runs whose loops are not known yet', () => {
-    expect(loopsData([a, b], new Map(), counted).features).toEqual([]);
-    expect(loopsData([], loops, counted).features).toEqual([]);
-    expect(loopsData([a, b, walk], loops, () => false).features).toEqual([]);
+    expect(loopsData([a, b], new Map(), counted, rules).features).toEqual([]);
+    expect(loopsData([], loops, counted, rules).features).toEqual([]);
+    expect(loopsData([a, b, walk], loops, () => false, rules).features).toEqual([]);
+  });
+
+  it('leaves out loops that were found under other rules, until they are found again', () => {
+    // The rules were just changed: every stored loop is out of date until worked out afresh.
+    // Drawn anyway, old shapes and new would lie over each other in the "how often" view.
+    const changed = { ...rules, gapM: rules.gapM + 5 };
+    expect(loopsData([a, b], loops, counted, changed).features).toEqual([]);
+    // One run has been redone under the new rules; only that one is drawn.
+    const redone = new Map(loops).set(
+      'b',
+      loopsOf('b', [[other]], { key: loopCacheKey(b, changed) }),
+    );
+    const data = loopsData([a, b], redone, counted, changed);
+    expect(data.features.map((f) => f.properties?.['id'])).toEqual(['b']);
+  });
+
+  it('leaves out loops stored before the run was closed by hand', () => {
+    const byHand = { ...a, forceClose: true };
+    expect(loopsData([byHand], loops, counted, rules).features).toEqual([]);
+    const again = new Map(loops).set('a', current(byHand, [[ring]]));
+    expect(loopsData([byHand], again, counted, rules).features).toHaveLength(1);
+  });
+});
+
+describe('drawnLoops', () => {
+  const ring = place(NYC, rectXY(0, 0, 300, 300));
+  const run = runOf('lap', [ring]);
+  const rules = DEFAULT_LOOP_PARAMS;
+  const stored = loopsOf('lap', [[ring]], {
+    key: loopCacheKey(run, rules),
+    bridge: [ring[3]!, ring[0]!],
+  });
+
+  it('hands back the loops of a run that counts, untouched', () => {
+    expect(drawnLoops(run, stored, true, rules)).toBe(stored);
+  });
+
+  it('gives nothing for a run that does not count, so only its route is drawn', () => {
+    // "Don't count this run": its loops claim nothing, and must not be drawn as if they did.
+    expect(drawnLoops(run, stored, false, rules)).toBeUndefined();
+    const picture = selectedData(run, drawnLoops(run, stored, false, rules));
+    expect(picture.features.map((f) => f.properties?.['kind']).sort()).toEqual([
+      'finish',
+      'route',
+      'start',
+    ]);
+    // Counted again, loops and closing line are back.
+    const back = selectedData(run, drawnLoops(run, stored, true, rules));
+    expect(back.features.map((f) => f.properties?.['kind']).sort()).toEqual([
+      'bridge',
+      'finish',
+      'loops',
+      'route',
+      'start',
+    ]);
+  });
+
+  it('gives nothing while the loops are unknown or out of date', () => {
+    expect(drawnLoops(run, undefined, true, rules)).toBeUndefined();
+    expect(drawnLoops(run, { ...stored, key: 'older' }, true, rules)).toBeUndefined();
+    expect(drawnLoops(run, stored, true, { ...rules, minAreaM2: 12345 })).toBeUndefined();
   });
 });
 
@@ -419,6 +493,69 @@ describe('selectedData', () => {
       type: 'LineString',
       coordinates: bridge,
     });
+  });
+
+  it('draws the lines that join an end to ground covered at another time as closing lines', () => {
+    const ring = place(NYC, rectXY(0, 0, 300, 300));
+    const run = runOf('lap', [ring]);
+    const finish = {
+      end: 'finish' as const,
+      line: [ring[2]!, ring[1]!] as [LngLat, LngLat],
+      lengthM: 40,
+    };
+    const start = {
+      end: 'start' as const,
+      line: [ring[0]!, ring[3]!] as [LngLat, LngLat],
+      lengthM: 30,
+    };
+    const one = selectedData(
+      run,
+      loopsOf('lap', [[ring]], { joins: [finish], unjoined: 'passed' }),
+    );
+    expect(kinds(one.features).sort()).toEqual(['bridge', 'finish', 'loops', 'route', 'start']);
+    expect(byKind(one.features, 'bridge')).toHaveLength(1);
+    expect(byKind(one.features, 'bridge')[0]!.geometry).toEqual({
+      type: 'MultiLineString',
+      coordinates: [finish.line],
+    });
+    // Both ends joined: still one feature, with both lines.
+    const two = selectedData(
+      run,
+      loopsOf('lap', [[ring]], { joins: [finish, start], unjoined: 'passed' }),
+    );
+    expect(byKind(two.features, 'bridge')).toHaveLength(1);
+    expect(byKind(two.features, 'bridge')[0]!.geometry).toEqual({
+      type: 'MultiLineString',
+      coordinates: [finish.line, start.line],
+    });
+    // A run the map may not draw loops for shows no such line either.
+    const off = selectedData(run, undefined);
+    expect(kinds(off.features)).not.toContain('bridge');
+  });
+
+  it('draws the join of a real run that stopped short of its home street', () => {
+    // Out and back along the home street, round the home block, stopping 45 m short.
+    const run = imported('home', NYC, [
+      pt(0, 0),
+      pt(1000, 0),
+      pt(1000, 5),
+      pt(-100, 5),
+      pt(-100, 95),
+      pt(150, 95),
+      pt(150, 45),
+    ]);
+    const loops = computeLoops(run, DEFAULT_LOOP_PARAMS);
+    expect(loops.joins).toHaveLength(1);
+    const { features } = selectedData(run, loops);
+    const lines = byKind(features, 'bridge');
+    expect(lines).toHaveLength(1);
+    const [from, to] = positions(lines[0]!);
+    const finish = pointOf(byKind(features, 'finish')[0]);
+    // From the finish marker, some 40 m down to the street.
+    expect(haversineM([from![0]!, from![1]!], finish)).toBeLessThan(1);
+    const length = haversineM([from![0]!, from![1]!], [to![0]!, to![1]!]);
+    expect(length).toBeGreaterThan(35);
+    expect(length).toBeLessThan(48);
   });
 
   it('never repeats a kind, and every feature is well-formed GeoJSON', () => {

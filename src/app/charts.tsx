@@ -16,7 +16,7 @@ import { areaText, dateText } from './format';
  * House rules followed here: one series, one colour (the territory colour stepped down for charts,
  * `--chart`); 2px lines and a faint wash under them; bars at most 24px wide with rounded tops;
  * solid hairline grid; a label only where it earns its place (the latest value, the best month);
- * every value also reachable by hover, by keyboard and in a table.
+ * every value also reachable by hover, by a tap, by keyboard and in a table.
  */
 
 const M2_PER_KM2 = 1_000_000;
@@ -66,14 +66,57 @@ function useWidth(): [React.RefObject<HTMLDivElement | null>, number] {
   return [ref, width];
 }
 
+/**
+ * Which point of a chart is being read. A mouse passing over shows values as it goes. A tap, a
+ * click or the arrow keys pick a point, and that one stays up until another is picked or the user
+ * turns to something else: on a touch screen there is no hovering, so a tap has to do the showing.
+ */
+function useReading(count: number) {
+  const [index, setIndex] = useState<number | null>(null);
+  const [picked, setPicked] = useState(false);
+  const frame = useRef<HTMLElement>(null);
+  // A pick is dropped by a press anywhere outside the chart. (Not when the chart loses focus: on
+  // an iPhone, pressing a button that belongs to the chart takes focus away from it first.)
+  useEffect(() => {
+    if (!picked) return;
+    const onDown = (e: PointerEvent) => {
+      if (e.target instanceof Node && frame.current?.contains(e.target)) return;
+      setPicked(false);
+      setIndex(null);
+    };
+    document.addEventListener('pointerdown', onDown);
+    return () => document.removeEventListener('pointerdown', onDown);
+  }, [picked]);
+  const active = index !== null && index < count ? index : null;
+  return {
+    frame,
+    /** The point whose value is on show, if any. */
+    active,
+    /** True when it was chosen on purpose rather than passed over. */
+    picked: picked && active !== null,
+    hover: (i: number | null) => {
+      if (!picked) setIndex(i);
+    },
+    pick: (i: number) => {
+      setIndex(i);
+      setPicked(true);
+    },
+    clear: () => {
+      setPicked(false);
+      setIndex(null);
+    },
+  };
+}
+
 function Tooltip({ x, width, children }: { x: number; width: number; children: ReactNode }) {
   // Keep the bubble inside the chart: anchor it left or right of the pointer as room allows.
   const right = x > width / 2;
   return (
+    // Hidden from screen readers: the same words are announced from a line of their own.
     <div
       className="chart-tip"
       style={right ? { right: width - x + 10 } : { left: x + 10 }}
-      role="presentation"
+      aria-hidden="true"
     >
       {children}
     </div>
@@ -81,26 +124,46 @@ function Tooltip({ x, width, children }: { x: number; width: number; children: R
 }
 
 function ChartFrame({
+  frame,
   title,
   subtitle,
+  reading,
   table,
+  onLeave,
   children,
 }: {
+  frame: React.RefObject<HTMLElement | null>;
   title: string;
   subtitle: string;
-  table: ReactNode;
+  /** The picked value in words, announced to screen readers as it changes. */
+  reading: string;
+  /** Built only when asked for: a long history makes thousands of rows. */
+  table: () => ReactNode;
+  /** The keyboard has left the chart for something else. */
+  onLeave: () => void;
   children: ReactNode;
 }) {
+  const [tableOpen, setTableOpen] = useState(false);
   return (
-    <figure className="chart">
+    <figure
+      className="chart"
+      ref={frame}
+      onBlur={(e) => {
+        const to = e.relatedTarget;
+        if (to instanceof Node && !e.currentTarget.contains(to)) onLeave();
+      }}
+    >
       <figcaption>
         <span className="chart-title">{title}</span>
         <span className="chart-sub">{subtitle}</span>
       </figcaption>
       {children}
-      <details className="more chart-table">
+      <p className="sr-only" aria-live="polite">
+        {reading}
+      </p>
+      <details className="more chart-table" onToggle={(e) => setTableOpen(e.currentTarget.open)}>
         <summary>Show as a table</summary>
-        {table}
+        {tableOpen && table()}
       </details>
     </figure>
   );
@@ -169,7 +232,7 @@ export function GrowthChart({
   onPick: (id: string) => void;
 }) {
   const [ref, width] = useWidth();
-  const [active, setActive] = useState<number | null>(null);
+  const { frame, active, picked, hover, pick, clear } = useReading(points.length);
   const clip = useId();
 
   const last = points[points.length - 1]!;
@@ -209,12 +272,16 @@ export function GrowthChart({
   };
   const onKey = (e: KeyboardEvent) => {
     const at = active ?? points.length - 1;
-    if (e.key === 'ArrowLeft') setActive(Math.max(0, at - 1));
-    else if (e.key === 'ArrowRight') setActive(Math.min(points.length - 1, at + 1));
-    else if (e.key === 'Home') setActive(0);
-    else if (e.key === 'End') setActive(points.length - 1);
+    if (e.key === 'ArrowLeft') pick(Math.max(0, at - 1));
+    else if (e.key === 'ArrowRight') pick(Math.min(points.length - 1, at + 1));
+    else if (e.key === 'Home') pick(0);
+    else if (e.key === 'End') pick(points.length - 1);
     else if (e.key === 'Enter' || e.key === ' ') onPick(points[at]!.id);
-    else return;
+    else if (e.key === 'Escape' && picked) {
+      // Lets go of the picked point only; the next Escape closes the panel as usual.
+      clear();
+      e.stopPropagation();
+    } else return;
     e.preventDefault();
   };
 
@@ -223,9 +290,16 @@ export function GrowthChart({
 
   return (
     <ChartFrame
+      frame={frame}
       title="Territory over time"
       subtitle={`${axis.unit}, after each run`}
-      table={
+      reading={
+        picked && shown
+          ? `${shown.name}, ${dateText(shown.t)}: ${areaText(shown.gainedM2, units)} of new ground, ${areaText(shown.totalM2, units)} in all.`
+          : ''
+      }
+      onLeave={clear}
+      table={() => (
         <table>
           <thead>
             <tr>
@@ -249,7 +323,7 @@ export function GrowthChart({
               ))}
           </tbody>
         </table>
-      }
+      )}
     >
       <div className="chart-plot" ref={ref}>
         {width > 0 && (
@@ -257,17 +331,16 @@ export function GrowthChart({
             width={width}
             height={H + AXIS_BAND}
             role="img"
-            aria-label={`Territory over time. Now ${areaText(last.totalM2, units)} after ${points.length} runs with loops. Use the arrow keys to step through runs.`}
+            aria-label={`Territory over time. Now ${areaText(last.totalM2, units)} after ${points.length} runs with loops. Use the arrow keys to step through runs, Enter to open one.`}
             tabIndex={0}
             onKeyDown={onKey}
-            onBlur={() => setActive(null)}
-            onPointerMove={(e) =>
-              setActive(nearest(e.clientX, e.currentTarget.getBoundingClientRect()))
-            }
-            onPointerLeave={() => setActive(null)}
-            onClick={(e) =>
-              onPick(points[nearest(e.clientX, e.currentTarget.getBoundingClientRect())]!.id)
-            }
+            onPointerMove={(e) => {
+              // A finger dragging across is scrolling the panel, not reading the chart.
+              if (e.pointerType === 'mouse')
+                hover(nearest(e.clientX, e.currentTarget.getBoundingClientRect()));
+            }}
+            onPointerLeave={() => hover(null)}
+            onClick={(e) => pick(nearest(e.clientX, e.currentTarget.getBoundingClientRect()))}
           >
             <defs>
               <clipPath id={clip}>
@@ -318,6 +391,20 @@ export function GrowthChart({
           </Tooltip>
         )}
       </div>
+      {/* Reading a value and opening the run are two steps: a tap that threw you out of the
+          statistics and into a run's card was a tap too far. */}
+      <div className="chart-pick">
+        {picked && shown ? (
+          <>
+            <span className="chart-pick-name">{shown.name}</span>
+            <button className="btn small" onClick={() => onPick(shown.id)}>
+              Open this run
+            </button>
+          </>
+        ) : (
+          <span className="chart-pick-hint">Pick a point on the chart to see its run.</span>
+        )}
+      </div>
     </ChartFrame>
   );
 }
@@ -335,7 +422,7 @@ export interface MonthBar {
 
 export function MonthlyChart({ months, units }: { months: MonthBar[]; units: Units }) {
   const [ref, width] = useWidth();
-  const [active, setActive] = useState<number | null>(null);
+  const { frame, active, picked, hover, pick, clear } = useReading(months.length);
 
   const max = Math.max(...months.map((m) => m.gainedM2));
   const axis = areaAxis(max, units);
@@ -368,19 +455,30 @@ export function MonthlyChart({ months, units }: { months: MonthBar[]; units: Uni
   const shown = active === null ? null : months[active]!;
   const onKey = (e: KeyboardEvent) => {
     const at = active ?? months.length - 1;
-    if (e.key === 'ArrowLeft') setActive(Math.max(0, at - 1));
-    else if (e.key === 'ArrowRight') setActive(Math.min(months.length - 1, at + 1));
-    else return;
+    if (e.key === 'ArrowLeft') pick(Math.max(0, at - 1));
+    else if (e.key === 'ArrowRight') pick(Math.min(months.length - 1, at + 1));
+    else if (e.key === 'Escape' && picked) {
+      clear();
+      e.stopPropagation();
+    } else return;
     e.preventDefault();
   };
+  const runsText = (n: number) => `${n.toLocaleString()} run${n === 1 ? '' : 's'} with loops`;
   const indexAt = (clientX: number, rect: DOMRect) =>
     Math.max(0, Math.min(months.length - 1, Math.floor((clientX - rect.left - PAD_LEFT) / slot)));
 
   return (
     <ChartFrame
+      frame={frame}
       title="New ground by month"
       subtitle={`${axis.unit}, last ${months.length} months`}
-      table={
+      reading={
+        picked && shown
+          ? `${monthName(shown.t, true)}: ${areaText(shown.gainedM2, units)} of new ground, ${runsText(shown.runs)}.`
+          : ''
+      }
+      onLeave={clear}
+      table={() => (
         <table>
           <thead>
             <tr>
@@ -402,7 +500,7 @@ export function MonthlyChart({ months, units }: { months: MonthBar[]; units: Uni
               ))}
           </tbody>
         </table>
-      }
+      )}
     >
       <div className="chart-plot" ref={ref}>
         {width > 0 && (
@@ -413,11 +511,12 @@ export function MonthlyChart({ months, units }: { months: MonthBar[]; units: Uni
             aria-label={`New ground by month. Best month: ${monthName(months[best]!.t, true)} with ${areaText(months[best]!.gainedM2, units)}. Use the arrow keys to step through months.`}
             tabIndex={0}
             onKeyDown={onKey}
-            onBlur={() => setActive(null)}
-            onPointerMove={(e) =>
-              setActive(indexAt(e.clientX, e.currentTarget.getBoundingClientRect()))
-            }
-            onPointerLeave={() => setActive(null)}
+            onPointerMove={(e) => {
+              if (e.pointerType === 'mouse')
+                hover(indexAt(e.clientX, e.currentTarget.getBoundingClientRect()));
+            }}
+            onPointerLeave={() => hover(null)}
+            onClick={(e) => pick(indexAt(e.clientX, e.currentTarget.getBoundingClientRect()))}
           >
             {yTicks.map((v) => (
               <g key={v}>
@@ -453,9 +552,7 @@ export function MonthlyChart({ months, units }: { months: MonthBar[]; units: Uni
           <Tooltip x={PAD_LEFT + active! * slot + slot / 2} width={width}>
             <strong>{areaText(shown.gainedM2, units)}</strong>
             <span>{monthName(shown.t, true)}</span>
-            <span>
-              {shown.runs} run{shown.runs === 1 ? '' : 's'} with loops
-            </span>
+            <span>{runsText(shown.runs)}</span>
           </Tooltip>
         )}
       </div>

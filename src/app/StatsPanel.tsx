@@ -75,7 +75,7 @@ export function StatsPanel() {
   const picture = comparisonText(territory.areaM2);
 
   return (
-    <Sheet title="Statistics">
+    <Sheet title="Statistics" panel="stats">
       {points.length === 0 ? (
         <p className="empty">
           No territory yet. It starts with the first run that goes all the way round something: a

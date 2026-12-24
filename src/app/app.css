@@ -21,6 +21,9 @@
   --edge: 10px;
   --dock-h: 62px;
   --mapctl-w: 46px;
+  /* How far down the map buttons reach from their top edge: two groups on a touch screen
+     (90 + 8 + 134). A run's card on a phone stops below them. Change it with the buttons. */
+  --mapctl-h: 232px;
   --font:
     'Archivo Variable', system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', sans-serif;
 }
@@ -181,6 +184,23 @@ code {
   justify-content: flex-end;
   gap: 8px;
   pointer-events: none;
+}
+
+/* On a phone a run's card (with any banner above it) never reaches up beside the map buttons:
+   the card's own buttons would end up underneath them, and the run the card is about needs some
+   map left to be seen on. What does not fit scrolls inside the card. */
+@media (max-width: 699px) {
+  .card-open .column-body {
+    margin-top: auto;
+    max-height: calc(
+      100vh - (env(safe-area-inset-top) + var(--edge) + var(--mapctl-h) + 8px) -
+        (env(safe-area-inset-bottom) + var(--edge) + var(--dock-h) + 8px)
+    );
+    max-height: calc(
+      100dvh - (env(safe-area-inset-top) + var(--edge) + var(--mapctl-h) + 8px) -
+        (env(safe-area-inset-bottom) + var(--edge) + var(--dock-h) + 8px)
+    );
+  }
 }
 
 /* From 700px (tablets, phones held sideways, computers) the column sits at the side of the map.
@@ -439,15 +459,86 @@ code {
 }
 
 @media (hover: hover) and (pointer: fine) {
+  :root {
+    /* With the zoom buttons: one more group of 90, and its gap. */
+    --mapctl-h: 330px;
+  }
   .zoom-buttons {
     display: flex;
   }
 }
 
-/* On a phone an open sheet reaches up past the lower buttons, so they step aside while it is open. */
+/* The group of switches for what the map shows; the key to the shading hangs beside it. */
+.mapctl-layers {
+  position: relative;
+}
+
+.heat-key {
+  position: absolute;
+  top: 0;
+  right: calc(100% + 8px);
+  padding: 8px 12px 9px 10px;
+  border-radius: 12px;
+  font-size: 12.5px;
+  line-height: 1.2;
+  color: var(--text-2);
+  white-space: nowrap;
+}
+
+.heat-key-title {
+  display: block;
+  margin-bottom: 6px;
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.heat-key ul {
+  display: grid;
+  gap: 5px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.heat-key li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text);
+}
+
+.heat-swatch {
+  flex: none;
+  width: 18px;
+  height: 14px;
+  border-radius: 4px;
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+
 @media (max-width: 699px) {
+  /* On a phone an open sheet reaches up past the lower buttons, so they step aside while it is
+     open. */
   .sheet-open .mapctl-layers,
   .sheet-open .zoom-buttons {
+    display: none;
+  }
+
+  /* With a run's card open the little map that is left belongs to that run. */
+  .card-open .heat-key {
+    display: none;
+  }
+}
+
+/* A phone held sideways has no room for a card below all the buttons: there the lower ones step
+   aside for a card as they do for a sheet, and the card stops below the two that stay. */
+@media (max-width: 699px) and (max-height: 520px) {
+  .card-open {
+    --mapctl-h: 90px;
+  }
+  .card-open .mapctl-layers,
+  .card-open .zoom-buttons {
     display: none;
   }
 }
@@ -493,6 +584,12 @@ code {
   line-height: 1.2;
   padding-top: 5px;
   overflow-wrap: anywhere;
+}
+
+/* The heading takes the keyboard when a sheet opens, so that reading starts there. It is not a
+   control, so it shows no ring. */
+.sheet-head h2:focus {
+  outline: none;
 }
 
 .sheet-actions {
@@ -672,6 +769,11 @@ details.more {
   font-size: 14px;
 }
 
+/* The how-to at the top of the Files card, above the button it leads to. */
+details.recipe {
+  margin: 0 0 12px;
+}
+
 details.more > summary {
   cursor: pointer;
   color: var(--text-2);
@@ -760,6 +862,8 @@ details.more[open] > summary {
   padding: 9px 8px;
   border-radius: 11px;
   text-align: left;
+  /* When a row is scrolled into view it must clear the month heading that sticks to the top. */
+  scroll-margin-top: 40px;
 }
 
 .run-row:hover {
@@ -808,8 +912,22 @@ details.more[open] > summary {
   min-width: 0;
 }
 
+/* A run's name can be a whole paragraph. Shown cut to a few lines, so it cannot push the verdict
+   and the buttons off the card; the full text is still there for screen readers. */
 .runcard-title h2 {
   padding-top: 2px;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  line-clamp: 3;
+  overflow: hidden;
+}
+
+@media (max-height: 700px) {
+  .runcard-title h2 {
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+  }
 }
 
 .verdict {
@@ -964,6 +1082,12 @@ details.more[open] > summary {
   border-radius: 6px;
 }
 
+/* A tap or click on a chart picks a point; that needs no ring around the whole chart. The ring
+   stays for the keyboard, where it says which chart the arrow keys will walk along. */
+.chart-plot svg:focus:not(:focus-visible) {
+  outline: none;
+}
+
 .chart .grid {
   stroke: var(--line);
   stroke-width: 1;
@@ -1033,6 +1157,33 @@ details.more[open] > summary {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* Under the plot: the run a picked point stands for, and the way to open it. */
+.chart-pick {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 34px;
+  margin-top: 6px;
+  font-size: 13px;
+}
+
+.chart-pick-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 620;
+}
+
+.chart-pick-hint {
+  color: var(--text-2);
+}
+
+.chart-pick .btn {
+  flex: none;
 }
 
 .chart-table {
@@ -1353,8 +1504,22 @@ details.more[open] > summary {
   font-weight: 800;
 }
 
-.gain-sub {
-  opacity: 0.75;
+.gain-text {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  min-width: 0;
+}
+
+/* Full-strength ink on the territory colour: faded text on a bright colour is hard to read
+   outdoors. */
+.gain-show {
+  padding: 3px 0;
+  color: inherit;
+  font-weight: 750;
+  text-decoration: underline;
+  text-underline-offset: 3px;
 }
 
 .gain .icon-btn {

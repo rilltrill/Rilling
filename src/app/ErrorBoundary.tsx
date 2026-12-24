@@ -1,4 +1,5 @@
-import { Component, type ErrorInfo, type ReactNode } from 'react';
+import { Component, useState, type ErrorInfo, type ReactNode } from 'react';
+import { reloadToNewest } from '../data/offline';
 
 interface Props {
   children: ReactNode;
@@ -26,8 +27,15 @@ export class ErrorBoundary extends Component<Props, { error: Error | null }> {
   }
 }
 
-/** Full-screen last resort, for a crash outside the map. */
+/**
+ * Full-screen last resort, for a crash outside the map.
+ *
+ * Its Reload looks for a newer version of the app before reloading: if the fault is in the version
+ * kept on this device, reloading that same version would only crash again, and nothing else on
+ * this screen offers the update that fixes it.
+ */
 export function Crashed({ error }: { error: Error }) {
+  const [looking, setLooking] = useState(false);
   return (
     <main className="stranded">
       <div className="stranded-card glass">
@@ -37,10 +45,21 @@ export function Crashed({ error }: { error: Error }) {
           and are not affected.
         </p>
         <div className="row">
-          <button className="btn primary" onClick={() => location.reload()}>
-            Reload
+          <button
+            className="btn primary"
+            disabled={looking}
+            onClick={() => {
+              setLooking(true);
+              void reloadToNewest();
+            }}
+          >
+            {looking ? 'Looking for a newer version…' : 'Reload'}
           </button>
         </div>
+        <p className="fineprint">
+          Reload first looks for a newer version of Rilling, in case this has been fixed. If the
+          error keeps coming back, try again later while connected to the internet.
+        </p>
         <p className="fineprint">{error.message}</p>
       </div>
     </main>

@@ -205,7 +205,7 @@ export function SettingsPanel() {
         <h3>What counts as a loop</h3>
         <Slider
           label="Start and finish"
-          hint="Finish within this distance of where you started and the loop is closed for you with a straight line."
+          hint="Finish within this distance of where you started and the loop is closed for you with a straight line, unless that line would only cut a corner (the route already leads from one to the other by a short way). Then the last stretch to ground you had already covered is joined instead, up to half this distance."
           min={0}
           max={300}
           step={10}
@@ -215,7 +215,7 @@ export function SettingsPanel() {
         />
         <Slider
           label="Near misses"
-          hint="Two parts of a route passing this close count as touching: the other pavement, a corner cut, GPS wobble. Neighbouring loops this close are joined into one patch, street included. The price: a loop narrower than this claims nothing, so keep it below the width of your narrowest block."
+          hint={`Two parts of a route passing this close count as touching: the other pavement, a corner cut, GPS wobble. Neighbouring loops this close are joined into one patch, street included. The price: a loop has to be a little wider than this, and never less than about ${shortLengthText(21, settings.units)}, to claim anything. So keep it below the width of your narrowest block.`}
           min={5}
           max={MAX_GAP_M}
           step={1}
@@ -225,7 +225,7 @@ export function SettingsPanel() {
         />
         <Slider
           label="Smallest loop"
-          hint="Loops around less ground than this are ignored (laps of a traffic island, GPS scribbles at a red light)."
+          hint="Loops around less ground than this are ignored (laps of a traffic island, GPS scribbles at a red light). Raising it also clears away thin slivers along a street you ran out and back on with poor GPS."
           min={0}
           max={MIN_AREAS.length - 1}
           step={1}

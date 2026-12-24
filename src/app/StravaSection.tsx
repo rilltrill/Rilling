@@ -116,7 +116,8 @@ function Setup({ onDone }: { onDone: () => void }) {
           <CopyField label="Authorization Callback Domain" value={info.callbackDomain} />
         </li>
         <li>
-          Copy the two keys from the page Strava shows next:
+          If Strava asks for an app icon, any picture will do. Then copy the two keys from the page
+          Strava shows:
           <label className="field">
             <span>Client ID</span>
             <input
@@ -248,7 +249,8 @@ export function StravaSection() {
             minutes), and when you press Sync now. Strava&rsquo;s rules let data fetched this way be
             kept for seven days, so synced runs are re-fetched at every sync and cleared after a
             week without one, or when you disconnect. Runs imported from files are kept for good and
-            replace their synced copies.
+            replace their synced copies. A run you delete is not fetched again; importing its file
+            again, or disconnecting and connecting again, brings it back.
           </p>
           <Advanced />
         </>

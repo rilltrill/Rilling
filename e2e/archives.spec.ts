@@ -3,6 +3,7 @@ import { gzipSync, strToU8, zipSync } from 'fflate';
 import {
   gpxFile,
   importFiles,
+  importReport,
   openApp,
   openSection,
   routePoints,
@@ -77,9 +78,9 @@ test('a Strava account export is read as it comes: names from the list, routes f
 
   await expect(subline(page)).toHaveText('2 loops from 2 runs');
   expect(await territoryHa(page)).toBeCloseTo(50, 0);
-  await expect(page.locator('.card', { hasText: '2 runs added' })).toContainText(
-    '1 without a GPS route',
-  );
+  const report = await importReport(page);
+  await expect(report).toContainText('2 runs added');
+  await expect(report).toContainText('1 without a GPS route');
 
   await openSection(page, 'Runs');
   await expect(page.getByRole('button', { name: /Block, clockwise/ })).toBeVisible();
@@ -137,7 +138,7 @@ test('an Apple Health export is read: workouts from the big file, routes from th
 
   await expect(subline(page)).toHaveText('1 loop from 1 run');
   expect(await territoryHa(page)).toBeCloseTo(25, 0);
-  await expect(page.locator('.card', { hasText: '1 run added' })).toBeVisible();
+  await expect(await importReport(page)).toContainText('1 run added');
 
   // The same workout arriving again, this time as a plain file, is recognised as the same run.
   await importFiles(page, [

@@ -298,29 +298,47 @@ describe('inkOn', () => {
     const other = ink === DARK_INK ? LIGHT_INK : DARK_INK;
     // Labels on the accent colour are short and bold: APCA 45 is the floor for that kind of text.
     expect(apca(ink, hex)).toBeGreaterThan(45);
-    // And the ink not chosen is not clearly the better one on both yardsticks at once.
-    const bothPreferOther =
-      contrast(other, hex) > contrast(ink, hex) && apca(other, hex) > apca(ink, hex) + 10;
-    expect(bothPreferOther).toBe(false);
+    // The six offered colours are all bright: each takes the dark ink, at a ratio fit for body
+    // text. (White on the pink, the orange and the violet would be under 3:1.)
+    expect(ink).toBe(DARK_INK);
+    expect(contrast(ink, hex)).toBeGreaterThan(6.5);
+    expect(contrast(ink, hex)).toBeGreaterThan(contrast(other, hex));
   });
 
-  it('keeps short bold labels legible on any background colour at all', () => {
+  it('always takes the ink with the higher contrast ratio, on any background colour at all', () => {
     const r = rng(5);
     let worst = Infinity;
     for (let i = 0; i < 4000; i++) {
       const hex = i < 256 ? `#${i.toString(16).padStart(2, '0').repeat(3)}` : randomHex(r);
       const ink = inkOn(hex);
-      const score = apca(ink, hex);
-      worst = Math.min(worst, score);
-      expect(score, `${ink} on ${hex}`).toBeGreaterThan(45);
-      // Never the ink that both yardsticks agree is far worse.
       const other = ink === DARK_INK ? LIGHT_INK : DARK_INK;
-      expect(
-        contrast(other, hex) > 2 * contrast(ink, hex) && apca(other, hex) > apca(ink, hex) + 10,
-        `${ink} on ${hex}`,
-      ).toBe(false);
+      const ratio = contrast(ink, hex);
+      worst = Math.min(worst, ratio);
+      expect(ratio, `${ink} on ${hex}`).toBeGreaterThanOrEqual(contrast(other, hex));
+      // The hardest background is the mid-tone where both inks do equally well: about 4.4:1,
+      // comfortably above the 3:1 asked of large or bold text.
+      expect(ratio, `${ink} on ${hex}`).toBeGreaterThan(4.3);
+      // The newer yardstick may prefer the other ink on a mid-tone, but never calls the chosen
+      // one unreadable for a short bold label.
+      expect(apca(ink, hex), `${ink} on ${hex}`).toBeGreaterThan(30);
     }
-    expect(worst).toBeLessThan(60); // the yardstick does bite: mid-tones are the hard case
+    expect(worst).toBeLessThan(5); // the yardstick does bite: mid-tones are the hard case
+  });
+
+  it('reads the short form of a colour as the browser does', () => {
+    expect(inkOn('#fff')).toBe(DARK_INK);
+    expect(inkOn('#FFF')).toBe(DARK_INK);
+    expect(inkOn('#ff0')).toBe(inkOn('#ffff00'));
+    expect(inkOn('#000')).toBe(LIGHT_INK);
+    expect(inkOn('#00f')).toBe(inkOn('#0000ff'));
+    const r = rng(7);
+    for (let i = 0; i < 300; i++) {
+      const short = Math.floor(r() * 0x1000)
+        .toString(16)
+        .padStart(3, '0');
+      const long = short.replace(/./g, '$&$&');
+      expect(inkOn(`#${short}`), short).toBe(inkOn(`#${long}`));
+    }
   });
 
   it('reads upper-case hex the same as lower-case', () => {
