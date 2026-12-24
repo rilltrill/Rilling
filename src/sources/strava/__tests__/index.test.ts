@@ -36,9 +36,19 @@ const app = vi.hoisted(() => ({
   state: {
     activities: [] as { id: string; source: string; cachedAt?: number }[],
     strava: null as Record<string, unknown> | null,
+    /** How much ground the map shows; tests set it to tell "before the clear-out" from after. */
+    territory: { areaM2: 0 },
   },
   toasts: [] as { text: string; kind: string }[],
   ingested: [] as { sourceId?: string }[][],
+  /** What each sync told the engine about runs that were only cleared for a while (or null). */
+  heldBefore: [] as ({ ids: string[]; areaM2: number } | null)[],
+  /** How often the app was told to forget which runs the user deleted. */
+  forgotDeleted: 0,
+  /** Runs the engine takes for ones the app already has (deleted here, say): not added. */
+  refused: [] as string[],
+  /** The engine gives up on the batch (it tells the user itself) and reports nothing. */
+  engineFails: false,
   removed: [] as string[][],
   /** Runs cleared for being older than Strava's seven days, one entry per clear-out. */
   purged: [] as string[][],
@@ -87,20 +97,35 @@ vi.mock('../../../data/actions', () => ({
   ingestParsed: async (
     items: { sourceId?: string }[],
     source: string,
-    options: { cachedAt?: number },
+    options: { cachedAt?: number; heldBefore?: { ids: ReadonlySet<string>; areaM2: number } },
   ) => {
     app.ingested.push(items);
+    app.heldBefore.push(
+      options.heldBefore
+        ? { ids: [...options.heldBefore.ids].sort(), areaM2: options.heldBefore.areaM2 }
+        : null,
+    );
+    if (app.engineFails) return null;
+    let added = 0;
+    let duplicates = 0;
     for (const item of items) {
       const id = `${source}:${item.sourceId}`;
+      if (app.refused.includes(id)) {
+        duplicates++;
+        continue;
+      }
+      // A run the app already holds is refreshed in place, which is not an addition.
+      if (app.state.activities.some((a) => a.id === id)) duplicates++;
+      else added++;
       app.state.activities = app.state.activities.filter((a) => a.id !== id);
       const run: { id: string; source: string; cachedAt?: number } = { id, source };
       if (options.cachedAt !== undefined) run.cachedAt = options.cachedAt;
       app.state.activities.push(run);
     }
     return {
-      added: items.length,
+      added,
       replaced: 0,
-      duplicates: 0,
+      duplicates,
       skipped: [],
       skippedCount: 0,
       withoutRoute: 0,
@@ -110,6 +135,9 @@ vi.mock('../../../data/actions', () => ({
   removeActivities: async (ids: readonly string[]) => {
     app.removed.push([...ids]);
     app.state.activities = app.state.activities.filter((a) => !ids.includes(a.id));
+  },
+  forgetDeletedRuns: () => {
+    app.forgotDeleted++;
   },
 }));
 
@@ -366,8 +394,13 @@ beforeEach(() => {
   app.settled = Promise.resolve();
   app.state.activities = [];
   app.state.strava = null;
+  app.state.territory = { areaM2: 0 };
   app.toasts.length = 0;
   app.ingested.length = 0;
+  app.heldBefore.length = 0;
+  app.forgotDeleted = 0;
+  app.refused.length = 0;
+  app.engineFails = false;
   app.removed.length = 0;
   vi.stubGlobal('localStorage', storage);
   vi.stubGlobal('navigator', { onLine: true });
@@ -1150,6 +1183,345 @@ describe('a sync', () => {
       await new Promise<void>((resolve) => setTimeout(resolve, 30));
       expect(app.purged).toEqual([['strava:5']]);
     });
+
+    describe('and cleared because the sync on opening could not run', () => {
+      const settle = () => new Promise<void>((resolve) => setTimeout(resolve, 30));
+      const report = () =>
+        (app.state as unknown as { importReport?: { summary: { added: number } } }).importReport;
+
+      /** Back after eight days while Strava has an outage: the two synced runs are cleared. */
+      async function clearedOnOpening() {
+        strava.connected({ lastSyncAt: T0 - WEEK - 3_600_000 });
+        app.state.activities = [stale(9_000_000_001), stale(9_000_000_002)];
+        app.state.territory = { areaM2: 420_000 };
+        strava.listReply = () => new Response('', { status: 503 });
+        const plugin = await loadApp();
+        await plugin.initStrava();
+        expect(app.purged).toEqual([['strava:9000000001', 'strava:9000000002']]);
+        // What the map shows once they are gone.
+        app.state.territory = { areaM2: 0 };
+        app.toasts.length = 0;
+        strava.listReply = null;
+        return plugin;
+      }
+
+      it('remembers which runs went and how much ground the map showed', async () => {
+        await clearedOnOpening();
+        expect(loadSession()?.cleared).toEqual({
+          ids: ['strava:9000000001', 'strava:9000000002'],
+          areaM2: 420_000,
+        });
+      });
+
+      it('does not report them as added when the next sync fetches them again', async () => {
+        await clearedOnOpening();
+        strava.activities = [stravaRun(9_000_000_001), stravaRun(9_000_000_002)];
+        vi.setSystemTime(T0 + 20 * 60_000);
+        fire('visibilitychange');
+        await settle();
+        // The engine is told what was there before, so that it does not announce new ground.
+        expect(app.heldBefore).toEqual([
+          { ids: ['strava:9000000001', 'strava:9000000002'], areaM2: 420_000 },
+        ]);
+        expect(app.toasts).toEqual([{ text: 'Strava: 2 runs fetched again.', kind: 'success' }]);
+        expect(report()?.summary.added).toBe(0);
+        // Done with: a later sync is an ordinary one again.
+        expect(loadSession()?.cleared).toBeUndefined();
+      });
+
+      it('says "1 run fetched again" for one', async () => {
+        await clearedOnOpening();
+        strava.activities = [stravaRun(9_000_000_002)];
+        vi.setSystemTime(T0 + 20 * 60_000);
+        fire('visibilitychange');
+        await settle();
+        expect(app.toasts).toEqual([{ text: 'Strava: 1 run fetched again.', kind: 'success' }]);
+      });
+
+      it('still counts a run that is new among them as added, and only that one', async () => {
+        await clearedOnOpening();
+        strava.activities = [
+          stravaRun(9_000_000_003),
+          stravaRun(9_000_000_001),
+          stravaRun(9_000_000_002),
+        ];
+        vi.setSystemTime(T0 + 20 * 60_000);
+        fire('visibilitychange');
+        await settle();
+        expect(report()?.summary.added).toBe(1);
+        expect(app.toasts).toEqual([{ text: 'Strava: summary', kind: 'success' }]);
+      });
+
+      it('"Sync now" answers the same way, and a sync after that is an ordinary one', async () => {
+        const plugin = await clearedOnOpening();
+        strava.activities = [stravaRun(9_000_000_001), stravaRun(9_000_000_002)];
+        await plugin.syncStrava();
+        await idle();
+        expect(report()?.summary.added).toBe(0);
+        // Not "already up to date": the map was empty a moment ago and has just been filled.
+        expect(app.toasts.map((t) => t.text)).toEqual(['Strava: 2 runs fetched again.']);
+        app.toasts.length = 0;
+
+        strava.activities = [...strava.activities, stravaRun(9_000_000_004)];
+        await plugin.syncStrava();
+        await idle();
+        expect(app.heldBefore).toEqual([
+          { ids: ['strava:9000000001', 'strava:9000000002'], areaM2: 420_000 },
+          null,
+        ]);
+        expect(report()?.summary.added).toBe(1);
+
+        // And with nothing cleared and nothing new, "Sync now" says so.
+        app.toasts.length = 0;
+        await plugin.syncStrava();
+        await idle();
+        expect(app.toasts.map((t) => t.text)).toEqual(['Strava: already up to date.']);
+      });
+
+      it('keeps the note through a reload and a second clear-out', async () => {
+        await clearedOnOpening();
+        // A later visit, still without Strava: another run has aged out in the meantime.
+        strava.listReply = () => new Response('', { status: 503 });
+        vi.setSystemTime(T0 + 2 * 86_400_000);
+        app.state.activities = [
+          { id: 'strava:9000000005', source: 'strava', cachedAt: T0 - 6 * 86_400_000 },
+        ];
+        app.state.territory = { areaM2: 90_000 };
+        await (await loadApp()).initStrava();
+        expect(loadSession()?.cleared).toEqual({
+          ids: ['strava:9000000001', 'strava:9000000002', 'strava:9000000005'],
+          // The most the map showed before any of them went.
+          areaM2: 420_000,
+        });
+      });
+
+      it('copes with a note that does not read right', async () => {
+        await clearedOnOpening();
+        patchSession({ cleared: { ids: 'strava:9000000001', areaM2: 'much' } as never });
+        strava.activities = [stravaRun(9_000_000_001)];
+        vi.setSystemTime(T0 + 20 * 60_000);
+        fire('visibilitychange');
+        await settle();
+        expect(app.heldBefore).toEqual([null]);
+        expect(loadSession()?.lastSyncAt).toBe(T0 + 20 * 60_000);
+      });
+    });
+  });
+
+  describe('after an automatic sync that failed', () => {
+    const settle = () => new Promise<void>((resolve) => setTimeout(resolve, 30));
+    const refusal = (status: number, message: string) => () =>
+      new Response(JSON.stringify({ message, errors: [] }), {
+        status,
+        headers: { 'content-type': 'application/json' },
+      });
+    /** How often Strava was asked for the list since the last look. */
+    function asked(): number {
+      const count = strava.listCalls().length;
+      strava.calls.length = 0;
+      return count;
+    }
+    const errors = () => app.toasts.filter((t) => t.kind === 'error');
+
+    /** The app is opened while Strava turns the request away. */
+    async function openedToRefusal(status = 403, message = 'Forbidden') {
+      strava.connected({ lastSyncAt: T0 - 3_600_000 });
+      strava.listReply = refusal(status, message);
+      const plugin = await loadApp();
+      await plugin.initStrava();
+      expect(asked()).toBe(1);
+      expect(errors()).toHaveLength(1);
+      return plugin;
+    }
+
+    it('waits a quarter of an hour before it tries by itself again', async () => {
+      await openedToRefusal();
+      // Put away and brought back a few times, as a phone app is.
+      for (const minute of [1, 2, 5, 14]) {
+        vi.setSystemTime(T0 + minute * 60_000);
+        fire('visibilitychange');
+        fire('pageshow', { persisted: true });
+        fire('online');
+        await settle();
+      }
+      expect(asked()).toBe(0);
+      expect(errors()).toHaveLength(1);
+
+      vi.setSystemTime(T0 + 16 * 60_000);
+      fire('visibilitychange');
+      await settle();
+      expect(asked()).toBe(1);
+    });
+
+    it('does not repeat a notice that says the same as the last one', async () => {
+      await openedToRefusal();
+      for (const minute of [16, 32, 48]) {
+        vi.setSystemTime(T0 + minute * 60_000);
+        fire('visibilitychange');
+        await settle();
+      }
+      expect(asked()).toBe(3);
+      expect(errors()).toHaveLength(1);
+      // The card keeps showing what is wrong all the while.
+      expect(status().error).toBe(errors()[0]!.text);
+    });
+
+    it('does announce a failure of a different kind', async () => {
+      await openedToRefusal(403, 'Forbidden');
+      strava.listReply = refusal(429, 'Rate Limit Exceeded');
+      vi.setSystemTime(T0 + 16 * 60_000);
+      fire('visibilitychange');
+      await settle();
+      expect(asked()).toBe(1);
+      expect(errors()).toHaveLength(2);
+      expect(errors()[1]!.text).not.toBe(errors()[0]!.text);
+    });
+
+    it('lets "Sync now" through at once, and has it answer every time', async () => {
+      const plugin = await openedToRefusal();
+      vi.setSystemTime(T0 + 60_000);
+      await plugin.syncStrava();
+      await idle();
+      expect(asked()).toBe(1);
+      expect(errors()).toHaveLength(2);
+      await plugin.syncStrava();
+      await idle();
+      expect(asked()).toBe(1);
+      expect(errors()).toHaveLength(3);
+    });
+
+    it('starts afresh after a sync that worked', async () => {
+      const plugin = await openedToRefusal();
+      strava.listReply = null;
+      strava.activities = [stravaRun(9_000_000_001)];
+      vi.setSystemTime(T0 + 60_000);
+      await plugin.syncStrava();
+      await idle();
+      expect(loadSession()?.autoHold).toBeUndefined();
+      expect(loadSession()?.lastSyncAt).toBe(T0 + 60_000);
+
+      // The same failure a while later is news again.
+      asked();
+      strava.listReply = refusal(403, 'Forbidden');
+      vi.setSystemTime(T0 + 20 * 60_000);
+      fire('visibilitychange');
+      await settle();
+      expect(asked()).toBe(1);
+      expect(errors()).toHaveLength(2);
+    });
+
+    it('waits just the same when Strava answered but its runs could not be taken in', async () => {
+      // The app itself gave up on what Strava sent (and said so). Asking Strava for the same
+      // list at every return to the app would end the same way, with the same notice.
+      strava.connected({ lastSyncAt: T0 - 3_600_000 });
+      strava.activities = [stravaRun(9_000_000_001)];
+      app.engineFails = true;
+      const plugin = await loadApp();
+      await plugin.initStrava();
+      expect(asked()).toBeGreaterThan(0);
+      expect(app.ingested).toHaveLength(1);
+      expect(app.state.strava?.error).toBe('The sync did not finish.');
+      for (const minute of [1, 5, 14]) {
+        vi.setSystemTime(T0 + minute * 60_000);
+        fire('visibilitychange');
+        await settle();
+      }
+      expect(asked()).toBe(0);
+      expect(app.ingested).toHaveLength(1);
+
+      // "Sync now" is not held back, and the wait ends after a quarter of an hour.
+      await plugin.syncStrava();
+      await idle();
+      expect(app.ingested).toHaveLength(2);
+      vi.setSystemTime(T0 + 30 * 60_000);
+      app.engineFails = false;
+      fire('visibilitychange');
+      await settle();
+      expect(app.ingested).toHaveLength(3);
+      expect(loadSession()?.autoHold).toBeUndefined();
+    });
+
+    it('keeps waiting through a reload of the app', async () => {
+      await openedToRefusal();
+      vi.setSystemTime(T0 + 5 * 60_000);
+      await (await loadApp()).initStrava();
+      await settle();
+      expect(asked()).toBe(0);
+      vi.setSystemTime(T0 + 16 * 60_000);
+      await (await loadApp()).initStrava();
+      await settle();
+      expect(asked()).toBe(1);
+    });
+
+    it('is not held up for good by a wait that ends impossibly far ahead', async () => {
+      // The clock was ahead when the sync failed and has been set right since.
+      for (const until of [T0 + 3 * 86_400_000, Number.NaN, 'later' as unknown as number]) {
+        strava.connected({ lastSyncAt: T0 - 3_600_000, autoHold: { until, reached: true } });
+        await (await loadApp()).initStrava();
+        await settle();
+        expect(asked(), String(until)).toBe(1);
+      }
+    });
+
+    describe('because Strava could not be reached', () => {
+      async function openedWithoutSignal() {
+        strava.connected({ lastSyncAt: T0 - 3_600_000 });
+        strava.reachable = false;
+        await (await loadApp()).initStrava();
+        expect(asked()).toBeGreaterThan(0);
+        // Nobody is interrupted for a background sync that could not get out.
+        expect(app.toasts).toEqual([]);
+        expect(status().errorKind).toBe('network');
+      }
+
+      it('waits the quarter of an hour all the same: a refusal can look like this to a page', async () => {
+        await openedWithoutSignal();
+        strava.reachable = true;
+        for (const minute of [1, 5, 14]) {
+          vi.setSystemTime(T0 + minute * 60_000);
+          fire('visibilitychange');
+          fire('pageshow', { persisted: true });
+          await settle();
+        }
+        expect(asked()).toBe(0);
+
+        vi.setSystemTime(T0 + 16 * 60_000);
+        fire('visibilitychange');
+        await settle();
+        expect(asked()).toBeGreaterThan(0);
+        expect(loadSession()?.lastSyncAt).toBe(T0 + 16 * 60_000);
+        expect(status().error).toBeNull();
+      });
+
+      it('tries again at once when the device comes back online', async () => {
+        await openedWithoutSignal();
+        strava.reachable = true;
+        vi.setSystemTime(T0 + 5_000);
+        fire('online');
+        await settle();
+        expect(asked()).toBeGreaterThan(0);
+        expect(loadSession()?.lastSyncAt).toBe(T0 + 5_000);
+      });
+
+      it('never raises a notice for it, however often it happens', async () => {
+        await openedWithoutSignal();
+        for (const minute of [16, 32, 48]) {
+          vi.setSystemTime(T0 + minute * 60_000);
+          fire('visibilitychange');
+          await settle();
+        }
+        expect(asked()).toBeGreaterThan(0);
+        expect(app.toasts).toEqual([]);
+      });
+    });
+
+    it('does not take "back online" as a reason to ask again after a refusal', async () => {
+      await openedToRefusal(429, 'Rate Limit Exceeded');
+      vi.setSystemTime(T0 + 2 * 60_000);
+      fire('online');
+      await settle();
+      expect(asked()).toBe(0);
+    });
   });
 
   it('does not start by itself while the device is offline', async () => {
@@ -1223,6 +1595,23 @@ describe('an API address typed in under Advanced', () => {
     for (const call of strava.calls) expect(call.url.hostname).toBe('www.strava.com');
     expect(app.ingested.flat().map((r) => r.sourceId)).toEqual(['9000000100']);
   });
+
+  it("does not show such an address in the box either, and does show one of Strava's", async () => {
+    strava.connected({ customApiBase: 'https://proxy.example/strava' });
+    const plugin = await loadApp();
+    // It is never used, so showing it would only suggest that it is.
+    expect(plugin.storedCredentials()).toEqual({
+      clientId: CLIENT_ID,
+      clientSecret: CLIENT_SECRET,
+      customApiBase: '',
+    });
+    for (const odd of [42, null, { href: 'https://www.strava.com/api/v3' }]) {
+      patchSession({ customApiBase: odd as never });
+      expect(plugin.storedCredentials().customApiBase).toBe('');
+    }
+    expect(plugin.setCustomApiBase('https://www.strava.com/api/v3')).toBeNull();
+    expect(plugin.storedCredentials().customApiBase).toBe('https://www.strava.com/api/v3');
+  });
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -1242,12 +1631,17 @@ describe('disconnecting', () => {
     const session = strava.connected({
       lastSyncAt: T0,
       customApiBase: 'https://proxy.example/strava',
+      // Left by a failed sync and by a clear-out: both belong to the connection that ends here.
+      autoHold: { until: T0 + 600_000, reached: true },
+      cleared: { ids: ['strava:9000000007'], areaM2: 1000 },
     });
     savePending({ state: 'rl-left-over', startedAt: T0 });
     const plugin = await loadApp();
     await plugin.disconnectStrava();
 
     expect(loadSession()).toEqual({ ...KEYS, customApiBase: 'https://proxy.example/strava' });
+    // Connecting again starts from scratch, runs deleted here included.
+    expect(app.forgotDeleted).toBe(1);
     expect(loadPending()).toBeNull();
     expect(app.removed.flat().sort()).toEqual(['strava:9000000001', 'strava:9000000002']);
     expect(app.state.activities).toEqual([{ id: 'file:morning.gpx', source: 'file' }]);

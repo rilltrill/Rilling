@@ -38,9 +38,16 @@ export type Converted = { parsed: ParsedActivity; id: string } | { skip: SkipRea
  * absurdly far) they are stitched back on, so a loop that was closed on the road is closed on the
  * map. One end alone is left as it is: a single straight stitch can cut a corner and, with the
  * way back, enclose ground nobody ran around.
+ *
+ * The same goes for two ends cut by very different amounts (600 m missing at the start, 25 m at
+ * the finish): that is one long stitch in all but name. Strava's hiding takes about as much off
+ * both ends (a circle round an address, or the same distance at either end), so the two gaps
+ * must be of similar size: the longer at most twice the shorter, or no more than SIMILAR_GAP_M
+ * apart.
  */
 const MIN_REPAIR_M = 20;
 const MAX_REPAIR_M = 1800;
+const SIMILAR_GAP_M = 150;
 
 function point(latlng: number[] | null | undefined): LngLat | null {
   if (!Array.isArray(latlng) || latlng.length < 2) return null;
@@ -74,9 +81,12 @@ export function convertStravaActivity(a: StravaActivity): Converted {
   const end = point(a.end_latlng);
   if (start && end) {
     const repairable = (gap: number) => gap >= MIN_REPAIR_M && gap <= MAX_REPAIR_M;
-    const first = line[0]!;
-    const last = line[line.length - 1]!;
-    if (repairable(haversineM(start, first)) && repairable(haversineM(end, last))) {
+    const startGap = haversineM(start, line[0]!);
+    const endGap = haversineM(end, line[line.length - 1]!);
+    const similar =
+      Math.max(startGap, endGap) <= 2 * Math.min(startGap, endGap) ||
+      Math.abs(startGap - endGap) <= SIMILAR_GAP_M;
+    if (repairable(startGap) && repairable(endGap) && similar) {
       line.unshift(start);
       line.push(end);
     }

@@ -26,6 +26,18 @@ export interface StravaSession {
    * next time instead of letting Strava wave the same grant through.
    */
   askAgain?: boolean;
+  /**
+   * A sync failed: no automatic sync is started before `until` (epoch ms). `reached` says whether
+   * Strava answered (a refusal or an outage: asking again at once changes nothing) or could not
+   * be reached at all (then coming back online is reason enough to try again).
+   */
+  autoHold?: { until: number; reached: boolean };
+  /**
+   * Synced runs were cleared for being a week old and have not been fetched again yet: which
+   * ones, and how much ground the map showed before. When the next sync brings them back, that
+   * is not new ground and is not announced as such.
+   */
+  cleared?: { ids: string[]; areaM2: number };
 }
 
 const KEY = 'rilling.strava.v1';

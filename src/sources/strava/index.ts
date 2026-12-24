@@ -2,6 +2,7 @@ import {
   abandonJob,
   beginJob,
   endJob,
+  forgetDeletedRuns,
   ingestParsed,
   isBusy,
   purgeExpiredStrava,
@@ -55,6 +56,13 @@ let transient: Pick<StravaStatus, 'syncing' | 'error' | 'errorKind' | 'strandedC
 
 const NO_ERROR = { error: null, errorKind: null } as const;
 
+/**
+ * The failure the last notice was about. An automatic sync that fails in the same way again says
+ * nothing: the card shows the error, and the same notice every time the app comes back to the
+ * front helps nobody.
+ */
+let announced: string | null = null;
+
 function failure(err: unknown): Pick<StravaStatus, 'error' | 'errorKind'> {
   return { error: text(err), errorKind: err instanceof StravaError ? err.kind : null };
 }
@@ -89,10 +97,13 @@ export function storedCredentials(): {
   customApiBase: string;
 } {
   const s = loadSession();
+  // An address stored by an earlier version that is not one of Strava's is never used (see
+  // api.ts), so it is not shown either.
+  const custom = s?.customApiBase;
   return {
     clientId: s?.clientId ?? '',
     clientSecret: s?.clientSecret ?? '',
-    customApiBase: s?.customApiBase ?? '',
+    customApiBase: typeof custom === 'string' && isStravaAddress(custom) ? custom : '',
   };
 }
 
@@ -114,9 +125,9 @@ export async function initStrava(): Promise<void> {
   window.addEventListener('pageshow', (e) => {
     if (e.persisted) void autoSync();
   });
-  window.addEventListener('online', () => void autoSync());
+  window.addEventListener('online', () => void autoSync(true));
   if (handled) {
-    await purgeExpiredStrava();
+    await clearExpired();
     return;
   }
   // The stored runs may still be having their loops worked out (after an update that changes how
@@ -128,11 +139,38 @@ export async function initStrava(): Promise<void> {
 let autoSyncing = false;
 
 /**
+ * Whether an automatic sync is due: the last sync is a while ago, and no failed attempt asks for
+ * patience. `backOnline` is set when the device has just regained its connection, which lifts
+ * the wait after an attempt that could not reach Strava at all.
+ */
+function autoSyncDue(session: ReturnType<typeof loadSession>, backOnline: boolean): boolean {
+  const now = Date.now();
+  // A time in the future means the clock was set back since: it says nothing, so it is ignored
+  // rather than obeyed for as long as the clock was ahead.
+  const lastSyncAt = session?.lastSyncAt ?? 0;
+  if (lastSyncAt <= now && now - lastSyncAt <= AUTO_SYNC_AFTER_MS) return false;
+  const hold = session?.autoHold;
+  // The same goes for a wait that ends further ahead than any wait this app sets.
+  if (!hold || !(hold.until > now) || hold.until > now + AUTO_SYNC_AFTER_MS) return true;
+  return backOnline && hold.reached === false;
+}
+
+/** What the session remembers of the last clear-out, or null (also when it does not read right). */
+function clearedBefore(): { ids: string[]; areaM2: number } | null {
+  const cleared = loadSession()?.cleared;
+  if (!cleared || !Array.isArray(cleared.ids)) return null;
+  return {
+    ids: cleared.ids.filter((id) => typeof id === 'string'),
+    areaM2: Number.isFinite(cleared.areaM2) ? cleared.areaM2 : 0,
+  };
+}
+
+/**
  * Fetch what is new when the last sync is a while ago, then clear whatever is older than Strava's
  * rules allow. In that order: the sync renews the runs Strava still lists, so a week away does
  * not empty the map first and fill it again a moment later.
  */
-async function autoSync(): Promise<void> {
+async function autoSync(backOnline = false): Promise<void> {
   if (autoSyncing) return;
   autoSyncing = true;
   try {
@@ -142,14 +180,32 @@ async function autoSync(): Promise<void> {
       navigator.onLine !== false &&
       !transient.syncing &&
       !isBusy() &&
-      Date.now() - (session?.lastSyncAt ?? 0) > AUTO_SYNC_AFTER_MS
+      autoSyncDue(session, backOnline)
     ) {
       await syncStrava({ quiet: true });
     }
-    await purgeExpiredStrava();
+    await clearExpired();
   } finally {
     autoSyncing = false;
   }
+}
+
+/**
+ * Clear the synced runs that are older than Strava's rules allow, and remember which they were
+ * and how much ground there was: the sync that brings them back has found nothing new.
+ */
+async function clearExpired(): Promise<void> {
+  const before = cachedStravaIds();
+  const areaM2 = getState().territory?.areaM2 ?? 0;
+  if (!(await purgeExpiredStrava())) return;
+  const left = new Set(cachedStravaIds());
+  const earlier = clearedBefore();
+  patchSession({
+    cleared: {
+      ids: [...new Set([...(earlier?.ids ?? []), ...before.filter((id) => !left.has(id))])],
+      areaM2: Math.max(earlier?.areaM2 ?? 0, areaM2),
+    },
+  });
 }
 
 /** Returns true when this page load was Strava sending the browser back to us. */
@@ -353,16 +409,25 @@ export async function syncStrava(options: { quiet?: boolean } = {}): Promise<voi
       listedIds.add(`strava:${converted.id}`);
     }
 
+    // Runs cleared for being a week old come back with this sync. That is not new ground.
+    const cleared = clearedBefore();
+    const clearedIds = new Set(cleared?.ids ?? []);
+    const hereBefore = new Set(getState().activities.map((a) => a.id));
     const summary = await ingestParsed(items, 'strava', {
       title: 'Strava sync',
       label: 'Finding loops',
       ownsJob: true,
       cachedAt: now,
+      ...(cleared ? { heldBefore: { ids: clearedIds, areaM2: cleared.areaM2 } } : {}),
     });
     if (!summary) {
       // Signed out in the meantime: there is nothing left to report an error on.
       if (isConnected(loadSession())) {
         publish({ syncing: false, error: 'The sync did not finish.', errorKind: null });
+        // Strava answered, but its runs could not be taken in (the user has been told why, or
+        // threw the job away with "Delete all runs"). Fetching the same list again at every
+        // return to the app would end the same way: wait as after any other failed sync.
+        patchSession({ autoHold: { until: Date.now() + AUTO_SYNC_AFTER_MS, reached: true } });
       } else {
         publish({ syncing: false });
       }
@@ -380,20 +445,34 @@ export async function syncStrava(options: { quiet?: boolean } = {}): Promise<voi
       )
       .map((a) => a.id);
     await removeActivities(vanished, false);
-    patchSession({ lastSyncAt: now });
+    patchSession({ lastSyncAt: now, autoHold: undefined, cleared: undefined });
+    announced = null;
 
+    // Of the runs that were "added", those that had merely been cleared are reported as what
+    // they are: fetched again.
+    const again = Math.min(
+      summary.added,
+      getState().activities.filter((a) => clearedIds.has(a.id) && !hereBefore.has(a.id)).length,
+    );
+    summary.added -= again;
     summary.withoutRoute += withoutRoute;
     setState({ importReport: { title: 'Strava sync', at: now, summary: { ...summary } } });
     publish({ syncing: false });
     const changed = summary.added + summary.replaced + vanished.length > 0;
-    if (!quiet || changed) {
+    if (changed) {
       const removed = vanished.length
         ? ` · ${vanished.length.toLocaleString()} removed (gone from Strava)`
         : '';
+      toast(`Strava: ${summaryText(summary)}${removed}`, 'success');
+    } else if (again) {
+      // The notice that they were cleared said that syncing brings them back: say that it has,
+      // also after "Sync now" ("already up to date" would be odd for a map that was just filled).
       toast(
-        changed ? `Strava: ${summaryText(summary)}${removed}` : 'Strava: already up to date.',
+        `Strava: ${again.toLocaleString()} run${again === 1 ? '' : 's'} fetched again.`,
         'success',
       );
+    } else if (!quiet) {
+      toast('Strava: already up to date.', 'success');
     }
   } catch (err) {
     if (err instanceof StravaError && err.kind === 'cancelled') {
@@ -402,9 +481,22 @@ export async function syncStrava(options: { quiet?: boolean } = {}): Promise<voi
     }
     console.error('Strava sync failed', err);
     publish({ syncing: false, ...failure(err) });
-    // A background sync that merely could not get online is not worth interrupting anyone for.
-    const silent = quiet && err instanceof StravaError && err.kind === 'network';
-    if (!silent) toast(text(err), 'error', 14_000);
+    // Asking again at once would get the same answer (and, with the request limit used up, cost
+    // another request each time): the app does not try by itself again for a while. That goes
+    // for "could not reach Strava" too, which is also what a refusal can look like from a page.
+    // Only the device coming back online ends that wait early (see `autoSyncDue`). "Sync now"
+    // is not held back by any of this.
+    const unreachable = err instanceof StravaError && err.kind === 'network';
+    patchSession({
+      autoHold: { until: Date.now() + AUTO_SYNC_AFTER_MS, reached: !unreachable },
+    });
+    // A background sync that merely could not get online is not worth interrupting anyone for,
+    // and neither is one that fails the way the last one was already reported to.
+    const silent = quiet && (unreachable || text(err) === announced);
+    if (!silent) {
+      announced = text(err);
+      toast(text(err), 'error', 14_000);
+    }
   } finally {
     endJob();
   }
@@ -444,10 +536,16 @@ async function signOut(forgetKeys: boolean): Promise<void> {
     lastSyncAt: undefined,
     apiBase: undefined,
     askAgain: undefined,
+    autoHold: undefined,
+    cleared: undefined,
   });
+  announced = null;
   savePending(null);
   const ids = cachedStravaIds();
   await removeActivities(ids, false);
+  // Connecting again starts from scratch: every run Strava lists comes in, also those that were
+  // deleted here before.
+  forgetDeletedRuns();
   publish({ ...NO_ERROR, syncing: false });
   // This device has forgotten the sign-in. Whether Strava has too cannot always be told from a
   // page, so say so unless Strava confirmed it. The keys are needed for the asking, which is why

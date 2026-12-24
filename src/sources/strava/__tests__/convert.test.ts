@@ -521,14 +521,15 @@ describe('start and end repair', () => {
     let mended = 0;
     for (let round = 0; round < 400; round++) {
       // Strava hides up to a mile (1,609 m) around a chosen address; the typical gap is ~100 m.
-      const zoneGap = () => 60 + random() * 1540;
+      // Both ends lose about as much: here the finish gap is within a fifth of the start gap.
       const absurdGap = () => 10_000 + random() * 500_000;
       const startInZone = random() < 0.7;
       const endInZone = random() < 0.7;
       const startBearing = random() * 2 * Math.PI;
       const endBearing = random() * 2 * Math.PI;
-      const startGap = startInZone ? zoneGap() : absurdGap();
-      const endGap = endInZone ? zoneGap() : absurdGap();
+      const zoneGap = 80 + random() * 1300;
+      const startGap = startInZone ? zoneGap : absurdGap();
+      const endGap = endInZone ? zoneGap * (0.8 + random() * 0.4) : absurdGap();
       const start = offset(
         STRAIGHT[0]!,
         Math.cos(startBearing) * startGap,
@@ -557,6 +558,82 @@ describe('start and end repair', () => {
     }
     expect(mended).toBeGreaterThan(100);
     expect(mended).toBeLessThan(300);
+  });
+
+  describe('ends cut by different amounts', () => {
+    // An out-and-back along a road with a corner in it: 300 m north from home, then east for two
+    // kilometres, and the same way back. It encloses nothing. If the line starts 300 m past the
+    // corner (600 m of road hidden) but ends at the front door, a straight stitch from home to
+    // the start of the line cuts the corner and fences in a triangle of 45,000 m² that nobody
+    // ran around.
+    const home = MUNICH;
+    const corner = offset(home, 300, 0);
+    const along = (fromEast: number, toEast: number): LatLng[] => {
+      const steps = Math.round(Math.abs(toEast - fromEast) / 50);
+      return Array.from({ length: steps + 1 }, (_, i) =>
+        offset(home, 300, fromEast + ((toEast - fromEast) * i) / steps),
+      );
+    };
+    /** The line as Strava draws it: from 300 m past the corner out, back, and down towards home. */
+    const lineEndingShortOfHomeBy = (metres: number): LatLng[] => [
+      ...along(300, 2300),
+      ...along(2250, 0),
+      corner,
+      ...(metres < 300 ? [offset(home, metres, 0)] : []),
+    ];
+    const convertWithHomeAtBothEnds = (line: LatLng[]) =>
+      trackOf(
+        convertStravaActivity(
+          run({
+            map: { summary_polyline: encode5(line) },
+            start_latlng: [...home],
+            end_latlng: [...home],
+          }),
+        ),
+      );
+
+    for (const short of [25, 60, 200]) {
+      it(`leaves the line alone when the start is 420 m from home and the finish ${short} m`, () => {
+        const line = lineEndingShortOfHomeBy(short);
+        expect(distanceM(home, line[0]!)).toBeGreaterThan(400);
+        expect(distanceM(home, line[line.length - 1]!)).toBeLessThan(short + 5);
+        const track = convertWithHomeAtBothEnds(line);
+        expect(track).toHaveLength(line.length);
+        expectSamePoint(track[0], line[0]!);
+        expectSamePoint(track[track.length - 1], line[line.length - 1]!);
+      });
+    }
+
+    it('still stitches when both ends are cut at the same place (a privacy circle round home)', () => {
+      // Out and back along the same road: the line begins and ends where the road leaves the
+      // circle. Both gaps are the same, the two stitches lie on top of each other, no ground.
+      const line = [...along(300, 2300), ...along(2250, 300)];
+      const track = convertWithHomeAtBothEnds(line);
+      expect(track).toHaveLength(line.length + 2);
+      expectSamePoint(track[0], home);
+      expectSamePoint(track[track.length - 1], home);
+    });
+
+    it('still stitches short gaps that differ by a street or two', () => {
+      // Hidden stretches are measured along the road, so the straight gaps they leave differ.
+      const loop = squareLoop(home, 1000, 50);
+      // 150 m missing at the start, 50 m at the finish: three times as much, but only 100 m more.
+      const line = loop.slice(3, -1);
+      const track = convertWithHomeAtBothEnds(line);
+      expect(track).toHaveLength(line.length + 2);
+      expectSamePoint(track[0], home);
+      expectSamePoint(track[track.length - 1], home);
+    });
+
+    it('still stitches long gaps when one is up to twice the other', () => {
+      const loop = squareLoop(home, 2000, 50);
+      // 800 m missing at the start, 400 m at the finish.
+      const line = loop.slice(16, -8);
+      expect(convertWithHomeAtBothEnds(line)).toHaveLength(line.length + 2);
+      // 800 m against 300 m is lopsided: left as Strava drew it.
+      const lopsided = loop.slice(16, -6);
+      expect(convertWithHomeAtBothEnds(lopsided)).toHaveLength(lopsided.length);
+    });
   });
 
   it('measures the gap on the globe, so it also works across the date line', () => {

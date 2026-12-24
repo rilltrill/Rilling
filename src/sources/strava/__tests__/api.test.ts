@@ -1552,8 +1552,6 @@ describe('the API address', () => {
     ['stops resolving', 'unreachable'],
     ['answers 404', { status: 404, body: '{"message":"Record Not Found","errors":[]}' }],
     ['answers 410 Gone', { status: 410, body: '' }],
-    ['answers 500', { status: 500, body: '' }],
-    ['answers 503 with an HTML page', { status: 503, body: '<html>Service Unavailable</html>' }],
   ];
   for (const [label, behaviour] of retired) {
     it(`moves on when the old address ${label}, and remembers where it found the API`, async () => {
@@ -1605,12 +1603,104 @@ describe('the API address', () => {
     expect(loadSession()?.apiBase).toBeUndefined();
   });
 
-  it('gives up with "server" when every address answers with a server error', async () => {
-    for (const base of DEFAULT_API_BASES) strava.hosts.set(base, { status: 503 });
-    strava.connect();
+  // A server error is Strava having a bad moment, not the address having moved. The spare
+  // addresses are not asked: at best they fail too, and what a host that may not serve this app
+  // yet makes of the token must never be taken for Strava's word on the sign-in.
+  const outages: [string, HostBehaviour][] = [
+    ['500', { status: 500, body: '' }],
+    ['502', { status: 502, body: '<html>Bad Gateway</html>' }],
+    ['503 with an HTML page', { status: 503, body: '<html>Service Unavailable</html>' }],
+    ['504', { status: 504, body: '' }],
+  ];
+  for (const [label, behaviour] of outages) {
+    it(`reports ${label} from the usual address as an outage, without asking the spare addresses`, async () => {
+      strava.hosts.set(WWW_API, behaviour);
+      strava.hosts.set(NEW_API, 'up');
+      strava.hosts.set(NEW_API_WWW, 'up');
+      const session = strava.connect();
+      const failure = list();
+      expect(await kindOf(failure)).toBe('server');
+      expect(await messageOf(failure)).toMatch(/having trouble/);
+      expect(strava.callsOf('api').map((c) => c.base)).toEqual([WWW_API]);
+      expect(strava.callsOf('token')).toHaveLength(0);
+      // Nothing about the connection changed: same tokens, and no "address that works" noted.
+      expect(loadSession()).toEqual({ ...session });
+    });
+  }
+
+  it('reports an outage of the remembered address the same way', async () => {
+    strava.hosts.set(NEW_API, { status: 503 });
+    const session = strava.connect({ apiBase: NEW_API });
     expect(await kindOf(list())).toBe('server');
-    expect(strava.callsOf('api')).toHaveLength(DEFAULT_API_BASES.length);
-    expect(isConnected(loadSession())).toBe(true);
+    expect(strava.callsOf('api').map((c) => c.base)).toEqual([NEW_API]);
+    expect(loadSession()).toEqual({ ...session });
+  });
+
+  describe('a spare address that turns the token away', () => {
+    // The spare names are where Strava has said the API will live from 2027. Until they are known
+    // to work for this app, a "401" from one of them says nothing about the sign-in: it must not
+    // sign the athlete out (and have the synced runs cleared a week later).
+    const usual: [string, HostBehaviour, string][] = [
+      ['answers 404', { status: 404, body: '' }, 'server'],
+      ['answers 410 Gone', { status: 410, body: '' }, 'server'],
+      ['cannot be reached', 'unreachable', 'network'],
+    ];
+    for (const [label, behaviour, kind] of usual) {
+      it(`does not end the sign-in when the usual address ${label}`, async () => {
+        strava.hosts.set(WWW_API, behaviour);
+        strava.hosts.set(NEW_API, 'up');
+        strava.hosts.set(NEW_API_WWW, 'up');
+        strava.connect({ lastSyncAt: 5 });
+        strava.interfere = (call) =>
+          call.kind === 'api' && call.base !== WWW_API ? REPLY.badAccessToken() : undefined;
+        expect(await kindOf(list())).toBe(kind);
+        const session = loadSession();
+        expect(isConnected(session)).toBe(true);
+        expect(session?.accessToken).toBeTruthy();
+        expect(session?.refreshToken).toBe(strava.currentRefreshToken);
+        expect(session?.askAgain).toBeUndefined();
+        expect(session?.apiBase).toBeUndefined();
+        // One fresh token is tried at most; nobody is asked over and over.
+        expect(strava.callsOf('token').length).toBeLessThanOrEqual(1);
+        expect(strava.callsOf('api').length).toBeLessThanOrEqual(DEFAULT_API_BASES.length + 1);
+      });
+    }
+
+    it('does not take its "no permission for activities" for a verdict either', async () => {
+      strava.hosts.set(WWW_API, { status: 404 });
+      strava.hosts.set(NEW_API, 'up');
+      strava.connect();
+      for (const reply of [REPLY.missingScope, () => json(403, { errors: [{ field: 'scope' }] })]) {
+        strava.calls.length = 0;
+        strava.interfere = (call) =>
+          call.kind === 'api' && call.base !== WWW_API ? reply() : undefined;
+        expect(await kindOf(list())).toBe('server');
+        expect(isConnected(loadSession())).toBe(true);
+        expect(loadSession()?.askAgain).toBeUndefined();
+      }
+    });
+
+    it('still gets a fresh token there when the one in hand has run out early', async () => {
+      // The first sync after the move, on a device whose clock is seven hours slow: the usual
+      // address is gone, the new one says 401 to a token Strava considers expired.
+      strava.hosts.set(WWW_API, { status: 404 });
+      strava.hosts.set(NEW_API, 'up');
+      strava.connect();
+      strava.clockAheadS = 7 * 3600;
+      expect((await list()).ids).toHaveLength(250);
+      expect(strava.refreshCalls()).toHaveLength(1);
+      expect(loadSession()?.apiBase).toBe(NEW_API);
+      expect(loadSession()?.refreshToken).toBe(strava.currentRefreshToken);
+    });
+
+    it('is believed once it is the address that works: then a dead sign-in is a dead sign-in', async () => {
+      strava.hosts.set(NEW_API, 'up');
+      strava.connect({ apiBase: NEW_API });
+      strava.interfere = (call) => (call.kind === 'api' ? REPLY.badAccessToken() : undefined);
+      expect(await kindOf(list())).toBe('expired');
+      expect(isConnected(loadSession())).toBe(false);
+      expect(strava.callsOf('api').map((c) => c.base)).toEqual([NEW_API, NEW_API]);
+    });
   });
 
   // Once a bug, since fixed (api.ts, apiGet, `lastError`): the error reported after trying every
@@ -1622,6 +1712,39 @@ describe('the API address', () => {
     strava.hosts.set(WWW_API, { status: 503, body: '<html>Service Unavailable</html>' });
     strava.connect();
     expect(await kindOf(list())).toBe('server');
+  });
+
+  describe('when no address gives an answer the page may read', () => {
+    beforeEach(() => {
+      for (const base of DEFAULT_API_BASES) strava.hosts.set(base, 'unreachable');
+      strava.connect();
+    });
+
+    // Strava's own refusals (request limit used up, application inactive) may come without the
+    // permission a browser needs to show them to a page. They then look like no answer at all,
+    // and "check your connection" alone would send the athlete looking in the wrong place.
+    it('says, on a device that is online, that Strava may have refused, and where to look', async () => {
+      const message = await messageOf(list());
+      expect(message).toMatch(/^Could not reach Strava/);
+      expect(message).toMatch(/connection/i);
+      expect(message).toMatch(/request limit/i);
+      expect(message).toMatch(/inactive/i);
+      expect(message).toMatch(/strava\.com\/settings\/api/);
+      expect(message).toMatch(/blocker/i);
+    });
+
+    it('says the same when the browser does not say whether it is online', async () => {
+      vi.stubGlobal('navigator', { locks });
+      expect(await messageOf(list())).toMatch(/request limit/i);
+    });
+
+    it('keeps it short on a device that is offline', async () => {
+      vi.stubGlobal('navigator', { locks, onLine: false });
+      const message = await messageOf(list());
+      expect(message).toMatch(/^Could not reach Strava/);
+      expect(message).toMatch(/offline/i);
+      expect(message).not.toMatch(/request limit|inactive|blocker/i);
+    });
   });
 
   describe('typed in by the user (Advanced)', () => {

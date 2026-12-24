@@ -19,7 +19,8 @@ const REVOKE_URL = 'https://www.strava.com/oauth/revoke';
 
 /**
  * Strava has announced that the API moves to a new host during 2027. Until the old one is retired
- * it stays first; if it stops answering, the others are tried and the one that works is remembered.
+ * it stays first; once it is gone (it cannot be reached, or answers "not found" or "gone"), the
+ * others are tried and the one that works is remembered.
  */
 export const DEFAULT_API_BASES = [
   'https://www.strava.com/api/v3',
@@ -70,9 +71,16 @@ export class StravaError extends Error {
   }
 }
 
+/**
+ * A request that failed without an answer the page may read. With the device online that is not
+ * always the connection: Strava's refusals (request limit used up, application inactive) may
+ * arrive in a form browsers withhold from a page, and then look exactly like no answer at all.
+ */
+const UNREACHABLE_ONLINE =
+  'Could not reach Strava. Check your connection. If it is working, Strava may have refused the request: the request limit of your API application may be used up, or the application may be inactive (see strava.com/settings/api). An ad or tracker blocker can also stop requests to strava.com.';
+
 const MESSAGES: Record<StravaErrorKind, string> = {
-  network:
-    'Could not reach Strava. Check your connection; if it keeps happening, an ad or tracker blocker may be stopping requests to strava.com.',
+  network: 'Could not reach Strava: this device is offline. Try again when it has a connection.',
   credentials:
     'Strava did not accept the Client ID and Client Secret. Check both against strava.com/settings/api.',
   expired: 'The Strava sign-in is no longer valid. Connect again.',
@@ -89,7 +97,10 @@ const MESSAGES: Record<StravaErrorKind, string> = {
 };
 
 function fail(kind: StravaErrorKind, detail?: string): StravaError {
-  return new StravaError(kind, detail ? `${MESSAGES[kind]} (${detail})` : MESSAGES[kind]);
+  // Only a browser that says outright that it is offline is taken at its word.
+  const online = typeof navigator === 'undefined' || navigator.onLine !== false;
+  const message = kind === 'network' && online ? UNREACHABLE_ONLINE : MESSAGES[kind];
+  return new StravaError(kind, detail ? `${message} (${detail})` : message);
 }
 
 interface StravaFault {
@@ -334,6 +345,10 @@ async function apiGet<T>(
   let answered: StravaError | null = null;
   for (let i = 0; i < bases.length; i++) {
     const base = bases[i]!;
+    // Only the address that is asked first (the one that normally works) is believed when it
+    // says the sign-in is no good. The spare addresses are guesses at where the API will live
+    // from 2027; what one of them makes of today's token says nothing about the sign-in.
+    const first = i === 0;
     let res: Response;
     try {
       res = await fetch(`${base}${path}?${new URLSearchParams(query)}`, {
@@ -350,14 +365,17 @@ async function apiGet<T>(
       // A token that is good but may not read activities gets this answer too; a new token
       // would not change it.
       if (has(await faults(res), /permission|scope/i)) {
+        if (!first) continue;
         dropTokens(token, { askAgain: true });
         throw fail('scope');
       }
       if (reauthorised) {
+        if (!first) continue;
         dropTokens(token);
         throw fail('expired');
       }
       // The token was revoked or expired early: get a new one and ask this address once more.
+      // (A sign-in that Strava has really ended is found out here: the token address refuses.)
       reauthorised = true;
       token = await accessToken(token);
       i--;
@@ -370,7 +388,7 @@ async function apiGet<T>(
       } catch {
         if (signal?.aborted) throw fail('cancelled');
         // A page from a proxy or a Wi-Fi sign-in wall, not Strava's answer.
-        answered = fail('server', 'unreadable reply');
+        answered ??= fail('server', 'unreadable reply');
         continue;
       }
       // Remember which of Strava's addresses answered (never one typed in by hand: that one is
@@ -385,15 +403,19 @@ async function apiGet<T>(
       const list = await faults(res);
       if (has(list, /inactive|status/i)) throw fail('inactive');
       if (has(list, /permission|scope/i)) {
+        if (!first) continue;
         dropTokens(token, { askAgain: true });
         throw fail('scope');
       }
       throw fail('refused', 'HTTP 403');
     }
-    // A retired address answers "not found" or "gone": move on to the next one.
-    answered = fail('server', `HTTP ${res.status}`);
-    if (res.status === 404 || res.status === 410 || res.status >= 500) continue;
-    throw answered;
+    const fault = fail('server', `HTTP ${res.status}`);
+    // A retired address answers "not found" or "gone": move on to the next one. Anything else
+    // (a server error above all) is Strava having trouble, and is reported as that: asking the
+    // spare addresses instead would at best fail too, and at worst mistake their answer for
+    // Strava's verdict on the sign-in.
+    if (res.status !== 404 && res.status !== 410) throw fault;
+    answered ??= fault;
   }
   throw answered ?? fail('network');
 }
