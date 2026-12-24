@@ -1,0 +1,453 @@
+import { expect, test, type Page } from '@playwright/test';
+import { importFiles, isPhoneLayout, openApp, openSection, settled, subline } from './helpers';
+
+/*
+ * What can be seen of a selected run: the run itself next to its card, on small and odd screens
+ * and after the screen changes shape, and the dashed line that closes a loop.
+ */
+
+test.use({ locale: 'en-GB', timezoneId: 'Europe/London' });
+
+/** Metres per degree of latitude; good enough for laying out test routes. */
+const M_PER_DEG = 111_320;
+
+/** A run through the given corners ([metres east, metres north] of a place in London). */
+function shapeFile(
+  name: string,
+  corners: [number, number][],
+  start: string,
+): { name: string; mimeType: string; buffer: Buffer } {
+  const lat0 = 51.5;
+  const lon0 = -0.12;
+  const at = ([east, north]: [number, number]): [number, number] => [
+    lat0 + north / M_PER_DEG,
+    lon0 + east / (M_PER_DEG * Math.cos((lat0 * Math.PI) / 180)),
+  ];
+  const points: [number, number][] = [at(corners[0]!)];
+  for (let c = 1; c < corners.length; c++) {
+    const [aE, aN] = corners[c - 1]!;
+    const [bE, bN] = corners[c]!;
+    const steps = Math.max(1, Math.round(Math.hypot(bE - aE, bN - aN) / 10));
+    for (let i = 1; i <= steps; i++) {
+      points.push(at([aE + ((bE - aE) * i) / steps, aN + ((bN - aN) * i) / steps]));
+    }
+  }
+  const t0 = Date.parse(start);
+  const text = `<?xml version="1.0" encoding="UTF-8"?>
+<gpx version="1.1" creator="e2e" xmlns="http://www.topografix.com/GPX/1/1">
+<metadata><time>${start}</time></metadata>
+<trk><name>${name}</name><type>running</type><trkseg>
+${points
+  .map(
+    ([lat, lon], i) =>
+      `<trkpt lat="${lat.toFixed(6)}" lon="${lon.toFixed(6)}"><ele>12</ele><time>${new Date(t0 + i * 3300).toISOString()}</time></trkpt>`,
+  )
+  .join('\n')}
+</trkseg></trk></gpx>`;
+  return {
+    name: `${name.toLowerCase().replace(/\W+/g, '-')}.gpx`,
+    mimeType: 'application/gpx+xml',
+    buffer: Buffer.from(text),
+  };
+}
+
+/** Three kilometres along a canal and back on the other bank: a loop 60 m across. */
+const CANAL = shapeFile(
+  'Canal',
+  [
+    [0, 0],
+    [3000, 0],
+    [3000, 60],
+    [0, 60],
+    [0, 0],
+  ],
+  '2026-04-01T07:00:00Z',
+);
+/** The same turned on its end. */
+const RIVER = shapeFile(
+  'River north',
+  [
+    [0, 0],
+    [0, 3000],
+    [60, 3000],
+    [60, 0],
+    [0, 0],
+  ],
+  '2026-04-04T07:00:00Z',
+);
+
+/**
+ * Where the selected run is drawn, and how much of it can really be seen. Null while the map is
+ * still moving or has not drawn the run yet.
+ */
+async function selectedRun(page: Page) {
+  return page.evaluate(() => {
+    interface MapLike {
+      isMoving(): boolean;
+      getSource(id: string):
+        | {
+            serialize(): {
+              data: {
+                features: {
+                  properties: { kind: string };
+                  geometry: { coordinates: unknown };
+                }[];
+              };
+            };
+          }
+        | undefined;
+      project(at: [number, number]): { x: number; y: number };
+    }
+    const map = (window as unknown as { __rillingMap?: MapLike }).__rillingMap;
+    const card = document.querySelector('.runcard');
+    if (!map || !card || map.isMoving()) return null;
+    const features = map.getSource('rl-selected')?.serialize().data.features ?? [];
+    if (!features.length) return null;
+    const run = { left: Infinity, top: Infinity, right: -Infinity, bottom: -Infinity };
+    let points = 0;
+    let hidden = 0;
+    // Seen: on the screen, with nothing but the map there to be touched.
+    const seen = (x: number, y: number): boolean =>
+      x >= 0 &&
+      y >= 0 &&
+      x <= window.innerWidth &&
+      y <= window.innerHeight &&
+      document.elementFromPoint(x, y)?.closest('.map') != null;
+    const walk = (c: unknown, reach: number): void => {
+      if (!Array.isArray(c)) return;
+      if (typeof c[0] !== 'number') return c.forEach((part) => walk(part, reach));
+      const p = map.project(c as [number, number]);
+      run.left = Math.min(run.left, p.x - reach);
+      run.right = Math.max(run.right, p.x + reach);
+      run.top = Math.min(run.top, p.y - reach);
+      run.bottom = Math.max(run.bottom, p.y + reach);
+      points++;
+      const corners: [number, number][] = [
+        [-reach, -reach],
+        [reach, -reach],
+        [-reach, reach],
+        [reach, reach],
+      ];
+      if (!corners.every(([dx, dy]) => seen(p.x + dx, p.y + dy))) hidden++;
+    };
+    for (const f of features) {
+      const kind = f.properties.kind;
+      // The filled ground lies under the route; the line and the dots are what must be seen.
+      if (kind === 'loops') continue;
+      // The dots are up to 8.5 px to their rim, the line 2 px to its edge.
+      walk(f.geometry.coordinates, kind === 'start' || kind === 'finish' ? 8.5 : 2);
+    }
+    const cardBox = card.getBoundingClientRect();
+    const mapBox = document.querySelector('.map')!;
+    const canvas = mapBox.querySelector('canvas')!;
+    return {
+      run,
+      points,
+      hidden,
+      // The map has taken on the size of the place it is shown in.
+      mapSized:
+        canvas.clientWidth === mapBox.clientWidth && canvas.clientHeight === mapBox.clientHeight,
+      card: { left: cardBox.left, top: cardBox.top, right: cardBox.right, bottom: cardBox.bottom },
+      page: { width: window.innerWidth, height: window.innerHeight },
+    };
+  });
+}
+
+/** Wait until the selected run has come to rest wholly in view, and say where. */
+async function runInView(page: Page, what: string) {
+  let seen: NonNullable<Awaited<ReturnType<typeof selectedRun>>> | null = null;
+  let before = '';
+  await expect
+    .poll(
+      async () => {
+        const now = await selectedRun(page);
+        const where = now ? JSON.stringify(now.run) : '';
+        // At rest: drawn where it was a moment ago.
+        const still = where === before;
+        before = where;
+        if (!now) return 'not drawn yet';
+        // A layout of another size is still on its way while the page, or the map on it, is not
+        // the size asked for.
+        const size = page.viewportSize()!;
+        if (now.page.width !== size.width || now.page.height !== size.height || !now.mapSized) {
+          return 'not resized yet';
+        }
+        if (now.hidden > 0) {
+          return `${now.hidden} of ${now.points} points hidden, run ${where}, card ${JSON.stringify(now.card)}`;
+        }
+        seen = now;
+        return still ? 'in view' : 'still settling';
+      },
+      { message: what, timeout: 10_000, intervals: [250] },
+    )
+    .toBe('in view');
+  return seen!;
+}
+
+async function openRun(page: Page, name: string): Promise<void> {
+  const card = page.locator('.runcard');
+  if (await card.count()) await card.getByRole('button', { name: 'Close', exact: true }).click();
+  await openSection(page, 'Runs');
+  const row = page.locator('.run-row', { hasText: name }).first();
+  await row.scrollIntoViewIfNeeded();
+  await row.click();
+  await expect(page.getByRole('region', { name: `Run: ${name}` })).toBeVisible();
+}
+
+// ------------------------------------------------------------------ a long thin run
+
+for (const size of [
+  // Between the map buttons and the card there is a strip some 50 px high on these two.
+  { width: 375, height: 667 },
+  { width: 390, height: 664 },
+  { width: 390, height: 844 },
+  { width: 320, height: 568 },
+]) {
+  test(`on a ${size.width}x${size.height} phone a long thin run is shown above its card, whichever way it lies`, async ({
+    page,
+  }) => {
+    test.skip(!isPhoneLayout(page), 'This is about the phone layout');
+    await page.setViewportSize(size);
+    await openApp(page);
+    await importFiles(page, [CANAL, RIVER]);
+    await expect(subline(page)).toHaveText('2 loops from 2 runs');
+    await settled(page);
+
+    for (const name of ['Canal', 'River north']) {
+      await openRun(page, name);
+      const seen = await runInView(page, `${name} at ${size.width}x${size.height}`);
+      // All of it above the card, on the screen, and big enough to make out.
+      expect(seen.run.bottom, name).toBeLessThan(seen.card.top);
+      expect(seen.run.left, name).toBeGreaterThan(0);
+      expect(seen.run.right, name).toBeLessThan(size.width);
+      expect(seen.run.top, name).toBeGreaterThan(0);
+      const long = Math.max(seen.run.right - seen.run.left, seen.run.bottom - seen.run.top);
+      expect(long, name).toBeGreaterThan(100);
+    }
+  });
+}
+
+// ------------------------------------------------------------------ the screen changes shape
+
+for (const size of [
+  { width: 390, height: 844 },
+  { width: 375, height: 667 },
+]) {
+  test(`a ${size.width}x${size.height} phone turned on its side and back keeps the run in view`, async ({
+    page,
+  }) => {
+    test.skip(!isPhoneLayout(page), 'This is about a phone');
+    await page.setViewportSize(size);
+    await openApp(page);
+    await page.getByRole('button', { name: 'Try it with demo runs' }).click();
+    await settled(page);
+    await openRun(page, 'Almost made it round');
+    const upright = await runInView(page, 'as opened');
+
+    await page.setViewportSize({ width: size.height, height: size.width });
+    const onItsSide = await runInView(page, 'turned on its side');
+    // Fitted again to what is free now, not merely somewhere on the screen.
+    expect(onItsSide.run.bottom - onItsSide.run.top).toBeGreaterThan(60);
+
+    await page.setViewportSize(size);
+    const back = await runInView(page, 'turned back');
+    expect(back.run.bottom).toBeLessThan(back.card.top);
+    // And as large as it was to begin with.
+    expect(back.run.bottom - back.run.top).toBeCloseTo(upright.run.bottom - upright.run.top, -1);
+
+    // A phone opened on its side works the other way round too.
+    await page.setViewportSize({ width: size.height, height: size.width });
+    await runInView(page, 'on its side again');
+  });
+}
+
+test('a window made smaller keeps the run in view', async ({ page }) => {
+  test.skip(isPhoneLayout(page), 'This is about a window on a computer');
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await openApp(page);
+  await page.getByRole('button', { name: 'Try it with demo runs' }).click();
+  await settled(page);
+  await openRun(page, 'Almost made it round');
+  const wide = await runInView(page, 'as opened');
+  for (const size of [
+    { width: 1100, height: 700 },
+    { width: 900, height: 600 },
+  ]) {
+    await page.setViewportSize(size);
+    const now = await runInView(page, `at ${size.width}x${size.height}`);
+    expect(now.run.right).toBeLessThan(size.width);
+    expect(now.run.bottom).toBeLessThan(size.height);
+  }
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const again = await runInView(page, 'wide again');
+  expect(again.run.bottom - again.run.top).toBeCloseTo(wide.run.bottom - wide.run.top, -1);
+});
+
+test('a map the user has moved is left where they put it when the window changes', async ({
+  page,
+}) => {
+  test.skip(isPhoneLayout(page), 'This is about a window on a computer');
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await openApp(page);
+  await page.getByRole('button', { name: 'Try it with demo runs' }).click();
+  await settled(page);
+  await openRun(page, 'Almost made it round');
+  await runInView(page, 'as opened');
+  /** The zoom the map has come to rest at; null while it is still moving. */
+  const zoomAtRest = () =>
+    page.evaluate(() => {
+      const map = (
+        window as unknown as { __rillingMap: { getZoom(): number; isMoving(): boolean } }
+      ).__rillingMap;
+      return map.isMoving() ? null : map.getZoom();
+    });
+  const fitted = (await zoomAtRest())!;
+  // Zoom out by hand, well away from the card.
+  await page.mouse.move(1000, 450);
+  await page.mouse.wheel(0, 600);
+  await expect.poll(async () => (await zoomAtRest()) ?? fitted).toBeLessThan(fitted - 0.2);
+  const chosen = (await zoomAtRest())!;
+  await page.setViewportSize({ width: 1100, height: 700 });
+  // Long enough for the run to have been fitted again, had the app been going to.
+  await page.waitForTimeout(900);
+  expect(await zoomAtRest()).toBeCloseTo(chosen, 5);
+});
+
+// ------------------------------------------------------------------ the line that closes a loop
+
+/**
+ * The closing line of the selected run, walked from end to end in quarter pixels: for each step
+ * whether a dot lies over it, and how bright the screen is there.
+ */
+async function closingLine(page: Page) {
+  const line = await page.evaluate(() => {
+    interface MapLike {
+      getSource(id: string): {
+        serialize(): {
+          data: {
+            features: {
+              properties: { kind: string };
+              geometry: { type: string; coordinates: unknown };
+            }[];
+          };
+        };
+      };
+      project(at: [number, number]): { x: number; y: number };
+      queryRenderedFeatures(at: [number, number], o: { layers: string[] }): unknown[];
+    }
+    const map = (window as unknown as { __rillingMap: MapLike }).__rillingMap;
+    const bridge = map
+      .getSource('rl-selected')
+      .serialize()
+      .data.features.find((f) => f.properties.kind === 'bridge');
+    if (!bridge) return null;
+    const g = bridge.geometry;
+    const coords = (
+      g.type === 'MultiLineString' ? (g.coordinates as unknown[])[0] : g.coordinates
+    ) as [number, number][];
+    const a = map.project(coords[0]!);
+    const b = map.project(coords[coords.length - 1]!);
+    const length = Math.hypot(b.x - a.x, b.y - a.y);
+    const steps: { x: number; y: number; dot: boolean }[] = [];
+    for (let d = 0; d <= length; d += 0.25) {
+      const x = a.x + ((b.x - a.x) * d) / length;
+      const y = a.y + ((b.y - a.y) * d) / length;
+      const dot =
+        map.queryRenderedFeatures([x, y], { layers: ['rl-sel-finish', 'rl-sel-start'] }).length > 0;
+      steps.push({ x, y, dot });
+    }
+    return { length, steps };
+  });
+  if (!line) return null;
+  const xs = line.steps.map((s) => s.x);
+  const ys = line.steps.map((s) => s.y);
+  const clip = {
+    x: Math.floor(Math.min(...xs)) - 2,
+    y: Math.floor(Math.min(...ys)) - 2,
+    width: Math.ceil(Math.max(...xs) - Math.min(...xs)) + 5,
+    height: Math.ceil(Math.max(...ys) - Math.min(...ys)) + 5,
+  };
+  const picture = (await page.screenshot({ clip })).toString('base64');
+  const brightness = await page.evaluate(
+    async ([png, steps, clip]) => {
+      const image = new Image();
+      image.src = `data:image/png;base64,${png}`;
+      await image.decode();
+      const canvas = document.createElement('canvas');
+      canvas.width = image.width;
+      canvas.height = image.height;
+      const ctx = canvas.getContext('2d')!;
+      ctx.drawImage(image, 0, 0);
+      const perPx = image.width / clip.width;
+      return steps.map((s) => {
+        const [r, g, b] = ctx.getImageData(
+          Math.round((s.x - clip.x) * perPx),
+          Math.round((s.y - clip.y) * perPx),
+          1,
+          1,
+        ).data;
+        return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
+      });
+    },
+    [picture, line.steps, clip] as const,
+  );
+  // One letter a step: o under a dot, # a dash, . a gap, + in between.
+  const clear = brightness.filter((_, i) => !line.steps[i]!.dot);
+  const dark = Math.min(...clear);
+  const light = Math.max(...clear);
+  const drawn = line.steps
+    .map((s, i) => {
+      if (s.dot) return 'o';
+      const level = (brightness[i]! - dark) / (light - dark || 1);
+      return level > 0.6 ? '#' : level < 0.3 ? '.' : '+';
+    })
+    .join('');
+  return {
+    length: line.length,
+    drawn,
+    /** How much of the line no dot lies on, in pixels. */
+    clear: clear.length / 4,
+    contrast: light - dark,
+    dashes: drawn.match(/#+/g)?.length ?? 0,
+    gaps: (
+      drawn
+        .replace(/^[^#]*/, '')
+        .replace(/[^#]*$/, '')
+        .match(/\.+/g) ?? []
+    ).length,
+  };
+}
+
+for (const size of [
+  { width: 390, height: 844 },
+  { width: 375, height: 667 },
+  { width: 320, height: 568 },
+  { width: 1440, height: 900 },
+  { width: 1280, height: 720 },
+]) {
+  test(`at ${size.width}x${size.height} the line the card calls dashed is seen as dashes between the dots`, async ({
+    page,
+  }) => {
+    test.skip(isPhoneLayout(page) !== size.width < 700, 'Another test covers this layout');
+    await page.setViewportSize(size);
+    await openApp(page);
+    await page.getByRole('button', { name: 'Try it with demo runs' }).click();
+    await settled(page);
+    await openRun(page, 'Almost made it round');
+    await expect(page.locator('.runcard .verdict')).toContainText('(dashed on the map)');
+    await runInView(page, 'as opened');
+    // Let the map finish drawing what it has moved to.
+    await page.waitForTimeout(600);
+
+    const line = (await closingLine(page))!;
+    const where = `${line.length.toFixed(1)} px: ${line.drawn}`;
+    // The dots leave the line to be seen: 14 px of it, or all of it where it is shorter.
+    expect(line.clear, where).toBeGreaterThanOrEqual(Math.min(line.length, 14) - 1.5);
+    // What is seen is light dashes with dark between them, not one unbroken line.
+    expect(line.contrast, where).toBeGreaterThan(80);
+    expect(line.dashes, where).toBeGreaterThanOrEqual(2);
+    expect(line.gaps, where).toBeGreaterThanOrEqual(1);
+    // The longer the line, the more of them.
+    if (line.length > 30) expect(line.dashes, where).toBeGreaterThanOrEqual(3);
+  });
+}
