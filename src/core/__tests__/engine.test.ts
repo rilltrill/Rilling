@@ -234,6 +234,27 @@ describe('computeLoops', () => {
     expect(loopCacheKey(b, DEFAULT_LOOP_PARAMS)).toBe(k);
   });
 
+  it('keeps what closing by hand is worth with the result', () => {
+    // Three sides of a 400 x 300 m block: the ends are 400 m apart and stay apart.
+    const open: XY[] = [
+      [0, 0],
+      [0, 300],
+      [400, 300],
+      [400, 0],
+    ];
+    const a = ingestActivity({ segments: [raw(densify(open, 3))] }, 'file', NOW)!;
+    const asItIs = computeLoops(a, DEFAULT_LOOP_PARAMS);
+    expect(asItIs.unjoined).toBe('far');
+    expect(asItIs.areaM2).toBe(0);
+    expect(asItIs.byHandM2! / 120000).toBeCloseTo(1, 1);
+    const byHand = computeLoops({ ...a, forceClose: true }, DEFAULT_LOOP_PARAMS);
+    expect(byHand.areaM2 / 120000).toBeCloseTo(1, 1);
+    expect(byHand.byHandM2! / byHand.areaM2).toBeCloseTo(1, 2);
+    // A closed run has no such figure.
+    const closed = computeLoops(ingestActivity(parsed(), 'file', NOW)!, DEFAULT_LOOP_PARAMS);
+    expect(closed.byHandM2).toBeUndefined();
+  });
+
   it('never throws, even on a corrupt stored track', () => {
     const a = ingestActivity(parsed(), 'file', NOW)!;
     const broken: Activity = { ...a, track: ['\u0000\u0001not a polyline', ''] };

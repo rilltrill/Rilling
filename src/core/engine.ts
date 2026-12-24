@@ -147,6 +147,7 @@ export function computeLoops(activity: Activity, params: LoopParams): ActivityLo
       ...(found.wayRoundM !== undefined ? { wayRoundM: found.wayRoundM } : {}),
       ...(found.joins ? { joins: found.joins } : {}),
       ...(found.tooSmallM2 ? { tooSmallM2: found.tooSmallM2 } : {}),
+      ...(found.byHandM2 !== undefined ? { byHandM2: found.byHandM2 } : {}),
     };
   } catch (err) {
     console.warn(`Loop detection failed for ${activity.id}`, err);

@@ -172,6 +172,17 @@ export interface ActivityLoops {
   joins?: { end: 'finish' | 'start'; line: [LngLat, LngLat]; lengthM: number }[];
   /** The largest area the route does go round that the smallest-loop setting threw out, m². */
   tooSmallM2?: number;
+  /**
+   * What closing the run by hand (a straight line from finish to start) is worth, in m². While
+   * the ends are left apart (`unjoined` is set): how much more ground the run would enclose with
+   * that line than it does now. On a run that is closed by hand: how much of its ground is there
+   * because of the line, compared with what the run would enclose left to itself. 0 in both
+   * cases when the line makes no difference worth the name: none at all, less than the smallest
+   * patch that could count as ground on its own (about 530 m² with a 25 m gap), or a line that
+   * only runs back along the route. Absent in every other case (the ends meet or touch, or the
+   * line between them was drawn without being asked for).
+   */
+  byHandM2?: number;
 }
 
 /** Per-activity contribution to the overall territory. */

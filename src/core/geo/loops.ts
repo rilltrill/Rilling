@@ -89,6 +89,17 @@ export interface LoopGeometry {
   joins?: Join[];
   /** The largest area the route does go round that the smallest-loop rule threw out, m². */
   tooSmallM2?: number;
+  /**
+   * What closing the run by hand (a straight line from finish to start) is worth, in m². While
+   * the ends are left apart (`unjoined` is set): how much more ground the run would enclose with
+   * that line than it does now. On a run that is closed by hand: how much of its ground is there
+   * because of the line, compared with what the run would enclose left to itself. 0 in both
+   * cases when the line makes no difference worth the name: none at all, less than the smallest
+   * patch that could count as ground on its own (about 530 m² with a 25 m gap), or a line that
+   * only runs back along the route. Absent in every other case (the ends meet or touch, or the
+   * line between them was drawn without being asked for).
+   */
+  byHandM2?: number;
 }
 
 /**
@@ -766,6 +777,46 @@ function settleLongitudes(shape: LngLat[], others: LngLat[][] = []): void {
   }
 }
 
+/**
+ * True when `line` lies on the route from end to end: every few metres of it are within a few
+ * metres (one or two squares of GRAPH_STEP) of somewhere the route goes.
+ */
+function runsAlong(line: Line64, route: Paths64): boolean {
+  const [from, to] = line;
+  const length = Math.hypot(to.x - from.x, to.y - from.y);
+  const steps = Math.max(1, Math.ceil(length / GRAPH_STEP));
+  const onLine = new Set<number>();
+  for (let k = 0; k <= steps; k++) {
+    onLine.add(
+      cellKey(
+        from.x + ((to.x - from.x) * k) / steps,
+        from.y + ((to.y - from.y) * k) / steps,
+        GRAPH_STEP,
+      ),
+    );
+  }
+  // Tick off the squares of the line that the route passes through or next to.
+  const tick = (x: number, y: number) => {
+    for (let dx = -1; dx <= 1 && onLine.size; dx++) {
+      for (let dy = -1; dy <= 1; dy++) {
+        onLine.delete(cellKey(x + dx * GRAPH_STEP, y + dy * GRAPH_STEP, GRAPH_STEP));
+      }
+    }
+  };
+  for (const path of route) {
+    tick(path[0]!.x, path[0]!.y);
+    for (let i = 1; i < path.length && onLine.size; i++) {
+      const a = path[i - 1]!;
+      const b = path[i]!;
+      const hops = Math.max(1, Math.ceil(Math.hypot(b.x - a.x, b.y - a.y) / GRAPH_STEP));
+      for (let k = 1; k <= hops; k++) {
+        tick(a.x + ((b.x - a.x) * k) / hops, a.y + ((b.y - a.y) * k) / hops);
+      }
+    }
+  }
+  return onLine.size === 0;
+}
+
 /** Steps 1 and 2: the ribbon along `paths`, with every hole filled. */
 function ribbonOf(paths: Paths64, d: number): Paths64 {
   const outers = offset(paths, d, EndType.Round).filter((p) => pathArea(p) > 0);
@@ -798,6 +849,22 @@ function planarM2(node: PolyPath64): number {
     if (hole) area -= Math.abs(pathArea(hole));
   }
   return area / (SCALE * SCALE);
+}
+
+/** All the ground in `tree` that counts: every outline of at least the smallest loop. */
+function countedM2(tree: PolyTree64 | null, minAreaM2: number): number {
+  let sum = 0;
+  const visit = (node: PolyPath64) => {
+    if (!node.poly || node.poly.length < 3) return;
+    const area = planarM2(node);
+    if (area >= minAreaM2 && area > 0) sum += area;
+    for (let i = 0; i < node.count; i++) {
+      const hole = node.child(i);
+      for (let k = 0; k < hole.count; k++) visit(hole.child(k));
+    }
+  };
+  if (tree) for (let i = 0; i < tree.count; i++) visit(tree.child(i));
+  return sum;
 }
 
 /** Find the enclosed areas of one activity's cleaned track. */
@@ -855,6 +922,7 @@ export function findLoops(
   if (points > REPEAT_CHECK_POINTS) {
     paths = dropRepeats(paths, Math.max(1, Math.round(Math.min(4, 0.35 * gapM) * SCALE)));
   }
+  const route = paths;
   if (closing.lines.length) paths = paths.concat(closing.lines);
   const toLine = (line: Line64): [LngLat, LngLat] => {
     const out: [LngLat, LngLat] = [
@@ -914,6 +982,39 @@ export function findLoops(
   };
   if (tree) for (let i = 0; i < tree.count; i++) visitOuter(tree.child(i));
 
+  // What closing by hand is worth (see `byHandM2`).
+  let byHandM2: number | undefined;
+  const direct: Line64 = [{ ...finish }, { ...start }];
+  if (options.forceClose) {
+    // What would the run enclose left to itself? The same, when the line would have been drawn
+    // anyway or there is no line to speak of.
+    const own = closing.lines.length ? ends(false) : null;
+    byHandM2 =
+      !own || own.bridged
+        ? 0
+        : countedM2(tree, minAreaM2) -
+          countedM2(groundOf(ribbonOf(route.concat(own.lines), d), d, w), minAreaM2);
+  } else if (unjoined) {
+    // A line that only runs along the route (back down the street the run went out on) encloses
+    // nothing, and is told apart cheaply. For any other line the area steps are run once more,
+    // on the ribbon with the line added.
+    if (!closing.lines.length && runsAlong(direct, whole)) {
+      byHandM2 = 0;
+    } else {
+      const before = closing.lines.length ? ribbonOf(route, d) : filled;
+      const after = union(before.concat(offset([direct], d, EndType.Round)), FillRule.NonZero);
+      byHandM2 =
+        countedM2(
+          groundOf(
+            after.filter((p) => pathArea(p) > 0),
+            d,
+            w,
+          ),
+          minAreaM2,
+        ) - countedM2(tree, minAreaM2);
+    }
+  }
+
   found.sort((a, b) => b.areaM2 - a.areaM2);
   return {
     polygons: found.map((f) => f.polygon),
@@ -925,5 +1026,10 @@ export function findLoops(
     ...wayRound,
     ...(found.length && joins.length ? { joins } : {}),
     ...(tooSmallM2 > 0 ? { tooSmallM2: Math.round(tooSmallM2) } : {}),
+    // Less than the smallest patch that can count (a circle as wide as the narrowest ground that
+    // survives step 4) is an edge moving a little, not more ground.
+    ...(byHandM2 !== undefined
+      ? { byHandM2: byHandM2 >= Math.PI * w * w ? Math.round(byHandM2) : 0 }
+      : {}),
   };
 }
