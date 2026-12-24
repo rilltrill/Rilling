@@ -66,8 +66,13 @@ jobs:
 
       - run: npm ci
 
+      # Without the map: the Simulator on a cloud Mac has no graphics card, and the web view's
+      # drawing process crashes over and over when the map starts. Everything else is the app
+      # as it ships. (The TestFlight build below is built with the map.)
       - name: Build the web app
         run: npx vite build
+        env:
+          VITE_NO_MAP: '1'
 
       # Copies dist/ into the Xcode project and writes the list of native plugins.
       - name: Copy it into the iOS project

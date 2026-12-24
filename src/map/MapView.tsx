@@ -72,6 +72,12 @@ function runsBBox(only?: ReadonlySet<string>): BBox | null {
   return box;
 }
 
+/**
+ * A build without the map (VITE_NO_MAP=1): everything else works, the map area stays empty.
+ * For the iPhone build check, whose Simulator on a cloud Mac has no graphics card to draw with.
+ */
+const NO_MAP = import.meta.env.VITE_NO_MAP === '1';
+
 export default function MapView() {
   const container = useRef<HTMLDivElement>(null);
   const controllerRef = useRef<MapController | null>(null);
@@ -105,6 +111,7 @@ export default function MapView() {
 
   // Create the map once.
   useEffect(() => {
+    if (NO_MAP) return;
     const s = getState().settings;
     let controller: MapController;
     try {
