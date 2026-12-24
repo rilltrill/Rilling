@@ -165,8 +165,9 @@ export interface ActivityLoops {
   /** With `passed`: how far it is from finish to start along the route itself, metres. */
   wayRoundM?: number;
   /**
-   * Shorter lines drawn instead of the finish-to-start line: from the finish (or the start) to
-   * the nearest ground the route covers at another time. See `Join` in `geo/loops.ts`.
+   * Shorter lines drawn instead of the finish-to-start line: from the finish (or the start)
+   * straight on, the way that end was travelling, to the first ground the route covers at another
+   * time. Never from an end that already lies on such ground. See `Join` in `geo/loops.ts`.
    */
   joins?: { end: 'finish' | 'start'; line: [LngLat, LngLat]; lengthM: number }[];
   /** The largest area the route does go round that the smallest-loop setting threw out, m². */

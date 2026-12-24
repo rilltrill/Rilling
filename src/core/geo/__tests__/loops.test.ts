@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { LngLat, LoopParams } from '../../types';
 import { DEFAULT_LOOP_PARAMS } from '../../types';
 import { findLoops } from '../loops';
-import { haversineM, signedRingAreaM2 } from '../measure';
+import { haversineM, makeLocalProjection, signedRingAreaM2 } from '../measure';
 import {
   FIJI_ANTIMERIDIAN,
   NYC,
@@ -603,6 +603,241 @@ describe('findLoops: start/finish forgiveness', () => {
       // Only a refused line has a way round to report.
       expect(total([densify(ell)], rules).res.wayRoundM).toBeUndefined();
     });
+
+    // The settings the app ships with.
+    const shipped: LoopParams = { gapM: 25, finishSnapM: 200, minAreaM2: 1000 };
+    const withDrift = (shape: XY[]): XY[][] => [
+      densify(shape),
+      ...[5, 6, 7].map((seed) => jitter(densify(shape), 3, seed)),
+    ];
+
+    it('never joins an end sideways, to a street it was not heading for', () => {
+      // Home at the end of a 120 m cul-de-sac, a through street parallel to it 60 m away. Out of
+      // the cul-de-sac, along the through street and back, watch stopped at the mouth. The front
+      // door is 61 m from the through street, straight across the houses.
+      const culDeSac: XY[] = [
+        [0, 120],
+        [0, 0],
+        [60, 0],
+        [60, 400],
+        [64, 400],
+        [64, 4],
+        [0, 4],
+      ];
+      // Up four switchbacks 40 m apart and down the same way, stopped 60 m before the start.
+      const up: XY[] = [
+        [0, 0],
+        [150, 0],
+        [150, 40],
+        [0, 40],
+        [0, 80],
+        [150, 80],
+        [150, 120],
+        [0, 120],
+      ];
+      const down: XY[] = up
+        .slice(1, -1)
+        .reverse()
+        .map(([x, y]) => [x, y + 3]);
+      const switchbacks: XY[] = [...up, ...down, [60, 3]];
+      // Out along the home street, round the corner and back past home on the next street 80 m
+      // away; the same way back, stopped 90 m short of home.
+      const nextStreet: XY[] = [
+        [0, 0],
+        [-250, 0],
+        [-250, 80],
+        [700, 80],
+        [700, 84],
+        [-246, 84],
+        [-246, 4],
+        [-90, 4],
+      ];
+      for (const shape of [culDeSac, switchbacks, nextStreet]) {
+        for (const track of [...withDrift(shape), densify(shape).reverse()]) {
+          const { area, res } = total([track], shipped);
+          expect(area).toBe(0);
+          expect(res.joins).toBeUndefined();
+          expect(res.unjoined).toBe('passed');
+        }
+      }
+    });
+
+    it('draws no line from an end that already lies on ground covered at another time', () => {
+      // One lap of a 300 x 80 m block and 160 m more along the street it started on: the finish
+      // stands on a street already run. It has not stopped short of anything.
+      const lapAndABit: XY[] = [
+        [0, 0],
+        [300, 0],
+        [300, 80],
+        [0, 80],
+        [0, 0],
+        [160, 0],
+      ];
+      const lap = total([densify(lapAndABit)], shipped);
+      expect(lap.res.joins).toBeUndefined();
+      expect(lap.area).toBe(total([densify(lapAndABit)], { ...shipped, finishSnapM: 0 }).area);
+      // Out along a street, round a corner and back the same way on the other pavement: the
+      // finish is 4 m from the way out. A line from it to the turning point 76 m off would have
+      // claimed the corner block.
+      const backTheSameWay: XY[] = [
+        [0, -120],
+        [0, 0],
+        [300, 0],
+        [300, 80],
+        [100, 80],
+        [300, 80],
+        [300, 4],
+        [100, 4],
+      ];
+      for (const track of withDrift(backTheSameWay)) {
+        const { area, res } = total([track], shipped);
+        expect(area).toBe(0);
+        expect(res.joins).toBeUndefined();
+      }
+      // Out and back from home, on past home and round the home block, stopping 49 m short of
+      // the home street. The finish gets its line; the start, which the way back passed 5 m
+      // from, does not.
+      const homeBlock: XY[] = [
+        [0, 0],
+        [966, 0],
+        [966, 5],
+        [-195, 5],
+        [-195, 96],
+        [169, 96],
+        [169, 54],
+      ];
+      const home = total([densify(homeBlock)], shipped);
+      expect(home.res.joins?.map((j) => j.end)).toEqual(['finish']);
+      expect(home.res.joins![0]!.lengthM).toBeGreaterThan(45);
+      expect(home.res.joins![0]!.lengthM).toBeLessThan(53);
+      expect(home.area / (364 * 91)).toBeCloseTo(1, 1);
+    });
+
+    it('goes straight on from the end, not to whatever is nearest', () => {
+      // The showcase run, but the last street is approached at a slant: the finish heads for a
+      // point 30 m along the home street from where it is nearest.
+      const slanted: XY[] = [
+        [0, 0],
+        [1000, 0],
+        [1000, 5],
+        [-100, 5],
+        [-100, 95],
+        [180, 95],
+        [156, 55],
+      ];
+      const { res } = total([densify(slanted)], shipped);
+      expect(res.joins?.length).toBe(1);
+      // The line keeps the heading of the last stretch of the run, to within a few degrees.
+      const [from, to] = res.joins![0]!.line.map((p) => makeLocalProjection(NYC).toXY(p));
+      const line = Math.atan2(to![1] - from![1], to![0] - from![0]);
+      const run = Math.atan2(55 - 95, 156 - 180);
+      expect(Math.abs(line - run) * (180 / Math.PI)).toBeLessThan(10);
+      // An end that has only just turned a corner has no direction to go on in: no line.
+      const justTurned: XY[] = [
+        [0, 0],
+        [1000, 0],
+        [1000, 5],
+        [-100, 5],
+        [-100, 95],
+        [150, 95],
+        [150, 87],
+      ];
+      expect(total([densify(justTurned)], shipped).res.joins).toBeUndefined();
+    });
+
+    it('does not close a ring of streets that were each run there and back', () => {
+      // Every street here is run out and back; nothing is circled. Home is 83 m short of the
+      // far end of a side street, straight ahead on the way in, and the streets run there and
+      // back make a ring of 11 ha with that one gap. Out-and-backs claim nothing.
+      const ring: XY[] = [
+        [294, 360],
+        [294, 422],
+        [466, 422],
+        [294, 422],
+        [294, 569],
+        [57, 569],
+        [0, 569],
+        [0, 422],
+        [0, 270],
+        [57, 270],
+        [57, 422],
+        [57, 270],
+        [0, 270],
+        [0, 187],
+        [0, 0],
+        [0, -52],
+        [0, 0],
+        [0, 187],
+        [57, 187],
+        [294, 187],
+        [57, 187],
+        [0, 187],
+        [0, 270],
+        [0, 422],
+        [0, 569],
+        [57, 569],
+        [294, 569],
+        [294, 422],
+        [294, 270],
+      ];
+      for (const track of [...withDrift(ring), densify(ring).reverse()]) {
+        const { area, res } = total([track], shipped);
+        expect(area).toBe(0);
+        expect(res.joins).toBeUndefined();
+      }
+    });
+
+    it('draws the same lines whichever way round the route was run', () => {
+      // Two small blocks off a street that is run out and back. The recording starts 35 m after
+      // the street on the first block and stops 45 m before it on the second.
+      const both: XY[] = [
+        [0, 40],
+        [0, 90],
+        [60, 90],
+        [60, 0],
+        [-300, 0],
+        [-300, 5],
+        [200, 5],
+        [200, 90],
+        [140, 90],
+        [140, 50],
+      ];
+      const forward = total([densify(both)], shipped);
+      const backward = total([densify(both).reverse()], shipped);
+      // The shorter line comes first, whichever end it belongs to.
+      expect(forward.res.joins?.map((j) => j.end)).toEqual(['start', 'finish']);
+      expect(backward.res.joins?.map((j) => j.end)).toEqual(['finish', 'start']);
+      expect(backward.res.joins!.map((j) => Math.round(j.lengthM))).toEqual(
+        forward.res.joins!.map((j) => Math.round(j.lengthM)),
+      );
+      expect(forward.count).toBe(2);
+      expect(backward.area).toBeCloseTo(forward.area, -1);
+    });
+  });
+
+  it('judges a plain lap on the whole route, with no shorter way back to measure', () => {
+    // One lap of a 150 x 120 m block, stopped on the street one set out on: 104 m short, a
+    // little under a quarter of the 436 m run. Nothing is passed and no corner is cut. (Measured
+    // with every street corner cut by a step across, the way round is only 404 m.)
+    const lap = (short: number): XY[] => [
+      [0, 0],
+      [150, 0],
+      [150, 120],
+      [0, 120],
+      [0, short],
+    ];
+    const rules: LoopParams = { gapM: 25, finishSnapM: 200, minAreaM2: 1000 };
+    for (const track of [
+      densify(lap(104)),
+      ...[1, 2, 3].map((s) => jitter(densify(lap(102)), 4, s)),
+    ]) {
+      const { area, res } = total([track], rules);
+      expect(res.unjoined).toBeUndefined();
+      expect(res.bridge).not.toBeNull();
+      expect(area / 18000).toBeCloseTo(1, 1);
+    }
+    // Past the quarter the reason is the length of the line, not a corner it would cut.
+    expect(total([densify(lap(114))], rules).res.unjoined).toBe('long');
   });
 
   it('draws the line between ends that touch, so the loop has no dent', () => {

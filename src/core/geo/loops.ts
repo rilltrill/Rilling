@@ -100,10 +100,15 @@ export interface LoopGeometry {
 export type Unjoined = 'far' | 'long' | 'passed';
 
 /**
- * A line from the finish (or the start) to the nearest ground the route covers at another time.
- * Drawn when the runner evidently came home (finish and start are within the finish setting) but
- * the direct line between the two would cut a corner: the loop is then closed the way the route
- * itself suggests, by the few metres that are missing to a street already run.
+ * A line from the finish (or the start) straight on, the way that end was travelling, to the first
+ * ground the route covers at another time. Drawn when the runner evidently came home (finish and
+ * start are within the finish setting) but the direct line between the two would cut a corner:
+ * the loop is then closed the way the route itself suggests, by the few metres that are missing
+ * to a street already run. `line` runs from the end to the place on the route it reaches.
+ *
+ * Never drawn from an end that already lies on ground the route covers at another time (it has
+ * not stopped short of anything), never sideways, and never to close a ring of streets that were
+ * only run there and back.
  */
 export interface Join {
   end: 'finish' | 'start';
@@ -138,6 +143,24 @@ const GRAPH_CELL = 2 * SCALE;
 const CELL_OFFSET = 2 ** 25;
 const CELL_SPAN = 2 ** 26;
 
+type End = 'finish' | 'start';
+
+/** An end counts as having left a spot behind once it is this many times the reach away... */
+const LEFT_BEHIND = 2;
+/** ...or this far, whichever is more (metres). */
+const LEFT_BEHIND_MIN_M = 20;
+/**
+ * The way an end was travelling is read off its last 30 m; when those are not straight (a corner
+ * just before the end), off its last 15 m (metres).
+ */
+const HEADING_SPANS_M = [30, 15];
+/** How far the stretch a heading is read from may stray from a straight line, as a share of it. */
+const HEADING_SLACK = 0.15;
+/** "Straight on" from an end allows for the width of a street: this far to either side (metres). */
+const AHEAD_HALF_WIDTH_M = 8;
+/** Stepping across counts as the route's own way while it skips at most this many reaches of it. */
+const OWN_WINDOW = 3;
+
 /**
  * The route as a network of places: where one can get to from where, and how far it is.
  *
@@ -156,7 +179,16 @@ class RouteGraph {
   readonly finish: number;
   /** Length of the route, in the paths' units. */
   readonly total: number;
+  /** The samples in the order they were run: where each one is, and which place it fell in. */
+  readonly sx: number[] = [];
+  readonly sy: number[] = [];
+  readonly sPlace: number[] = [];
+  /** How far along the route each sample is (breaks between pieces not counted). */
+  private readonly sAlong: number[] = [];
+  /** The index of the first sample of each piece of the route. */
+  private readonly pieceAt: number[] = [];
   private readonly places = new Map<number, number>();
+  private twice: Uint8Array | null = null;
   /** Edges along the route, as linked lists per place. */
   private readonly head: number[] = [];
   private readonly to: number[] = [];
@@ -171,16 +203,24 @@ class RouteGraph {
   ) {
     let total = 0;
     let last = -1;
+    const sample = (x: number, y: number, place: number) => {
+      this.sx.push(x);
+      this.sy.push(y);
+      this.sPlace.push(place);
+      this.sAlong.push(total);
+    };
     for (const path of paths) {
       let at = this.place(path[0]!.x, path[0]!.y);
       let px = path[0]!.x;
       let py = path[0]!.y;
+      this.pieceAt.push(this.sx.length);
+      sample(px, py, at);
       for (let i = 1; i < path.length; i++) {
         const a = path[i - 1]!;
         const b = path[i]!;
         const span = Math.hypot(b.x - a.x, b.y - a.y);
         if (span === 0) continue;
-        total += span;
+        const before = total;
         const steps = Math.max(1, Math.ceil(span / GRAPH_STEP));
         for (let k = 1; k <= steps; k++) {
           const x = a.x + ((b.x - a.x) * k) / steps;
@@ -190,6 +230,8 @@ class RouteGraph {
           at = to;
           px = x;
           py = y;
+          total = before + (span * k) / steps;
+          sample(x, y, to);
         }
       }
       last = at;
@@ -232,8 +274,13 @@ class RouteGraph {
     }
   }
 
-  /** The shortest way from `source` to every place (Infinity where there is none). */
-  distancesFrom(source: number): Float64Array {
+  /**
+   * The shortest way from `source` to every place (Infinity where there is none). With `once`,
+   * only ground the route covers a single time counts towards the length: a street run there and
+   * back leads somewhere, but going along it is not going round anything.
+   */
+  distancesFrom(source: number, once = false): Float64Array {
+    const twice = once ? this.coveredTwice() : null;
     const n = this.x.length;
     const best = new Float64Array(n).fill(Infinity);
     best[source] = 0;
@@ -283,7 +330,7 @@ class RouteGraph {
       if (d > best[i]!) continue;
       for (let e = this.head[i]!; e >= 0; e = this.next[e]!) {
         const j = this.to[e]!;
-        const through = d + this.length[e]!;
+        const through = twice?.[i] && twice[j] ? d : d + this.length[e]!;
         if (through < best[j]!) {
           best[j] = through;
           push(through, j);
@@ -300,7 +347,7 @@ class RouteGraph {
             const ay = this.y[j]! - y;
             const d2 = ax * ax + ay * ay;
             if (d2 > reach2) continue;
-            const through = d + Math.sqrt(d2);
+            const through = twice?.[i] && twice[j] ? d : d + Math.sqrt(d2);
             if (through < best[j]!) {
               best[j] = through;
               push(through, j);
@@ -310,6 +357,183 @@ class RouteGraph {
       }
     }
     return best;
+  }
+
+  /**
+   * Which places lie on ground the route covers at another time as well: within reach of a place
+   * the route is at more than `OWN_WINDOW` reaches of running earlier or later. Both legs of an
+   * out-and-back are such ground, a street run once is not.
+   */
+  private coveredTwice(): Uint8Array {
+    if (this.twice) return this.twice;
+    const n = this.x.length;
+    const first = new Float64Array(n).fill(Infinity);
+    const last = new Float64Array(n).fill(-Infinity);
+    for (let i = 0; i < this.sPlace.length; i++) {
+      const place = this.sPlace[i]!;
+      const along = this.sAlong[i]!;
+      if (along < first[place]!) first[place] = along;
+      if (along > last[place]!) last[place] = along;
+    }
+    const twice = new Uint8Array(n);
+    const size = Math.max(1, this.reach);
+    const reach2 = this.reach * this.reach;
+    const apart = OWN_WINDOW * this.reach;
+    for (let i = 0; i < n; i++) {
+      const x = this.x[i]!;
+      const y = this.y[i]!;
+      search: for (let dx = -1; dx <= 1; dx++) {
+        for (let dy = -1; dy <= 1; dy++) {
+          const list = this.near.get(cellKey(x + dx * size, y + dy * size, size));
+          if (!list) continue;
+          for (const j of list) {
+            const ax = this.x[j]! - x;
+            const ay = this.y[j]! - y;
+            if (ax * ax + ay * ay > reach2) continue;
+            if (Math.max(last[i]!, last[j]!) - Math.min(first[i]!, first[j]!) > apart) {
+              twice[i] = 1;
+              break search;
+            }
+          }
+        }
+      }
+    }
+    this.twice = twice;
+    return twice;
+  }
+
+  /**
+   * The length of the route with its wobble straightened and its corners cut the way
+   * `distancesFrom` cuts them, but always going the route's own way: stepping across is allowed
+   * only where it skips a short stretch (`OWN_WINDOW` reaches of route at most). When the shortest
+   * way from finish to start is about as long as this, the route offers no way back shorter than
+   * itself.
+   */
+  ownLength(): number {
+    const n = this.sx.length;
+    const best = new Float64Array(n).fill(Infinity);
+    best[0] = 0;
+    const reach2 = this.reach * this.reach;
+    const window = OWN_WINDOW * this.reach;
+    let piece = 1;
+    for (let i = 1; i < n; i++) {
+      // Across a break between two pieces there is no way along the route, only a step across.
+      const broken = this.pieceAt[piece] === i;
+      if (broken) piece++;
+      let shortest = Infinity;
+      for (let k = i - 1; k >= 0 && k >= i - 64; k--) {
+        const next = k === i - 1;
+        if (!next && this.sAlong[i]! - this.sAlong[k]! > window) break;
+        const dx = this.sx[i]! - this.sx[k]!;
+        const dy = this.sy[i]! - this.sy[k]!;
+        const d2 = dx * dx + dy * dy;
+        if (d2 > reach2 && !(next && !broken)) continue;
+        const through = best[k]! + Math.sqrt(d2);
+        if (through < shortest) shortest = through;
+      }
+      best[i] = shortest;
+    }
+    return best[n - 1]!;
+  }
+
+  /** The samples of the route as seen from one end: where it begins, and which way it runs. */
+  private from(end: End): { at: number; step: 1 | -1; pieceEnd: number } {
+    const n = this.sx.length;
+    if (end === 'finish') {
+      return { at: n - 1, step: -1, pieceEnd: this.pieceAt[this.pieceAt.length - 1]! };
+    }
+    return { at: 0, step: 1, pieceEnd: (this.pieceAt[1] ?? n) - 1 };
+  }
+
+  /**
+   * True when an end lies on ground the route covers at another time: having left the end behind,
+   * the route comes back to within reach of it. Such an end touches the route as it is (step 1
+   * of the loop finder joins the two), and has not stopped short of anything.
+   */
+  returnsTo(end: End): boolean {
+    const { at, step } = this.from(end);
+    const n = this.sx.length;
+    const near2 = this.reach * this.reach;
+    const gone = Math.max(LEFT_BEHIND * this.reach, LEFT_BEHIND_MIN_M * SCALE);
+    const gone2 = gone * gone;
+    let left = false;
+    for (let i = at + step; i >= 0 && i < n; i += step) {
+      const dx = this.sx[i]! - this.sx[at]!;
+      const dy = this.sy[i]! - this.sy[at]!;
+      const d2 = dx * dx + dy * dy;
+      if (!left) left = d2 > gone2;
+      else if (d2 <= near2) return true;
+    }
+    return false;
+  }
+
+  /**
+   * The way an end was travelling, as a unit vector pointing on past it: for the finish, where
+   * the runner was heading; for the start, where the recording would have come from. Null when
+   * the end's last stretch is too short or too bent to tell (a corner just before the end, a
+   * turn on the spot).
+   */
+  heading(end: End): { x: number; y: number } | null {
+    const { at, step, pieceEnd } = this.from(end);
+    const ex = this.sx[at]!;
+    const ey = this.sy[at]!;
+    for (const spanM of HEADING_SPANS_M) {
+      const span = spanM * SCALE;
+      // The first sample this far from the end, on the end's own piece of the route.
+      let back = -1;
+      for (let i = at + step; i !== pieceEnd + step; i += step) {
+        if (Math.hypot(this.sx[i]! - ex, this.sy[i]! - ey) >= span) {
+          back = i;
+          break;
+        }
+      }
+      if (back < 0) continue;
+      const length = Math.hypot(ex - this.sx[back]!, ey - this.sy[back]!);
+      const ux = (ex - this.sx[back]!) / length;
+      const uy = (ey - this.sy[back]!) / length;
+      // Straight enough? Nothing in between may lie far off the line, or beyond the end.
+      const slack = HEADING_SLACK * span;
+      let straight = true;
+      for (let i = at + step; i !== back; i += step) {
+        const dx = this.sx[i]! - ex;
+        const dy = this.sy[i]! - ey;
+        if (Math.abs(dx * uy - dy * ux) > slack || dx * ux + dy * uy > slack) {
+          straight = false;
+          break;
+        }
+      }
+      if (straight) return { x: ux, y: uy };
+    }
+    return null;
+  }
+
+  /**
+   * The first of the route straight on from an end: the sample that lies ahead in direction
+   * `dir`, further than the reach and nearer than `within`, no more than a street's width to
+   * either side. -1 when there is nothing there.
+   */
+  ahead(end: End, dir: { x: number; y: number }, within: number): number {
+    const { at } = this.from(end);
+    const ex = this.sx[at]!;
+    const ey = this.sy[at]!;
+    const halfWidth = AHEAD_HALF_WIDTH_M * SCALE;
+    let found = -1;
+    let first = Infinity;
+    for (let i = 0; i < this.sx.length; i++) {
+      const dx = this.sx[i]! - ex;
+      const dy = this.sy[i]! - ey;
+      const along = dx * dir.x + dy * dir.y;
+      if (along <= this.reach || along >= within) continue;
+      const across = Math.abs(dx * dir.y - dy * dir.x);
+      if (across > halfWidth) continue;
+      // Nearest first; of what is about equally near, what lies most nearly straight on.
+      const order = along + 2 * across;
+      if (order < first && dx * dx + dy * dy < within * within) {
+        first = order;
+        found = i;
+      }
+    }
+    return found;
   }
 }
 
@@ -357,6 +581,11 @@ type Line64 = [{ x: number; y: number }, { x: number; y: number }];
 
 /** How long a join to ground covered at another time may be, as a share of the finish setting. */
 const JOIN_SHARE = 0.5;
+/**
+ * A way round at least this share of the route's own length is the route itself: nothing on it
+ * leads back any sooner.
+ */
+const NO_SHORTCUT = 0.9;
 
 interface Closing {
   /** Lines to add to the route before the ribbon is drawn. */
@@ -379,14 +608,29 @@ interface Closing {
  * finish to start along the route itself, stepping across wherever it passes within reach of
  * itself (see RouteGraph). For a loop that is the whole way round. For a route that came back
  * past its start and went on round the corner it is the short way back along the street, and the
- * line would claim the buildings on the corner: no.
+ * line would claim the buildings on the corner: no. (Stepping across also cuts every street
+ * corner a little. A way round that is shorter than the route for that reason alone is the route
+ * itself, and the line is then judged against the whole of it.)
  *
  * When that line is refused although the two ends are near enough, the runner did come home, and
  * may still have stopped just short of closing a loop: round the block and 40 m before the street
- * they set out on. So each end is then joined to the nearest ground the route covers at another
- * time, under the same condition (at most a quarter of what the line closes). Such a line has
- * less going for it than one between the two ends, so it may be half as long at most
- * (JOIN_SHARE of the finish setting), and never longer than the line that was refused.
+ * they set out on. So an end may then be joined to the street it stopped short of:
+ *
+ *   - The line goes straight on, the way the end was travelling (for the start: back the way the
+ *     recording would have come from), to the first of the route that lies ahead, give or take
+ *     the width of a street. Never sideways: a street that merely runs past the end, across a
+ *     block, is not one the runner was heading for.
+ *   - An end that already lies on ground the route covers at another time gets no line. It
+ *     touches the route as it is and has stopped short of nothing.
+ *   - The same condition holds as between the two ends (at most a quarter of what the line
+ *     closes), and here only ground the route covers once counts towards what is closed. Streets
+ *     run there and back are an out-and-back however they are arranged, and a line that would
+ *     close a ring of them claims ground nobody went round.
+ *   - Such a line has less going for it than one between the two ends, so it may be half as long
+ *     at most (JOIN_SHARE of the finish setting), and never longer than the line that was refused.
+ *
+ * Both ends are judged on the route as it was run, and the shorter line is drawn first, so the
+ * same route run the other way round gets the same lines.
  *
  * Ends no further apart than the near-miss setting touch anyway. The line is still drawn between
  * them, because a straight edge is truer than the dent the ribbon would leave (and a very small
@@ -396,6 +640,7 @@ function closeEnds(
   paths: Paths64,
   reach: number,
   touching: number,
+  strip: number,
   snap: number,
   forceClose: boolean,
 ): Closing {
@@ -423,31 +668,23 @@ function closeEnds(
   if (!short) return { lines: [], bridged: false, joins: [], unjoined: 'long' };
 
   const graph = new RouteGraph(paths, reach);
-  let ways = graph.distancesFrom(graph.finish);
-  const round = ways[graph.start]!;
+  const fromFinish = graph.distancesFrom(graph.finish);
+  const round = fromFinish[graph.start]!;
   // (No way round at all: the route is in pieces, across a lift say. The whole of it then stands
   // in for the way round, as far as that goes; the line cannot close a loop across the break.)
   if (!Number.isFinite(round) || endGap <= MAX_BRIDGE_FRACTION * round) {
     return { lines: [direct], bridged: true, joins: [] };
   }
+  // The way round came out shorter than the route only because corners are cut and wobble is
+  // straightened on the way: there is no shorter way back than the route itself, and the line was
+  // already found to be at most a quarter of that. This lets a line through that the measure
+  // above refused, so it is settled with a longer reach: a route that passes itself within the
+  // width that never counts as ground (`strip`) does have a shorter way back.
+  const wide = new RouteGraph(paths, Math.max(reach, strip));
+  if (wide.distancesFrom(wide.finish)[wide.start]! >= NO_SHORTCUT * wide.ownLength()) {
+    return { lines: [direct], bridged: true, joins: [] };
+  }
 
-  // The nearest place worth joining an end to: one a line can reach that is at most a quarter of
-  // the way round to it. (A place there is no way round to is on another piece of the route; a
-  // line to it would close nothing.)
-  const target = (from: { x: number; y: number }): number => {
-    let found = -1;
-    let nearest = Math.min(endGap, JOIN_SHARE * snap);
-    for (let i = 0; i < graph.x.length; i++) {
-      const d = Math.hypot(graph.x[i]! - from.x, graph.y[i]! - from.y);
-      if (d >= nearest || d <= reach) continue;
-      const way = ways[i]!;
-      if (Number.isFinite(way) && d <= MAX_BRIDGE_FRACTION * way) {
-        found = i;
-        nearest = d;
-      }
-    }
-    return found;
-  };
   const closing: Closing = {
     lines: [],
     bridged: false,
@@ -455,25 +692,54 @@ function closeEnds(
     unjoined: 'passed',
     way: round,
   };
-  const add = (end: 'finish' | 'start', from: { x: number; y: number }, to: number) => {
+  const within = Math.min(endGap, JOIN_SHARE * snap);
+  /** Where a line from an end would go: straight on to the first of the route that lies ahead. */
+  const ahead = (end: End, from: { x: number; y: number }) => {
+    if (graph.returnsTo(end)) return null;
+    const dir = graph.heading(end);
+    if (!dir) return null;
+    const to = graph.ahead(end, dir, within);
+    if (to < 0) return null;
     const line: Line64 = [
       { ...from },
-      { x: Math.round(graph.x[to]!), y: Math.round(graph.y[to]!) },
+      { x: Math.round(graph.sx[to]!), y: Math.round(graph.sy[to]!) },
     ];
-    closing.lines.push(line);
-    closing.joins.push({ end, line });
-    graph.link(
-      end === 'finish' ? graph.finish : graph.start,
-      to,
-      Math.hypot(line[1].x - from.x, line[1].y - from.y),
-    );
+    return {
+      end,
+      line,
+      place: graph.sPlace[to]!,
+      own: end === 'finish' ? graph.finish : graph.start,
+      length: Math.hypot(line[1].x - from.x, line[1].y - from.y),
+    };
   };
-  const fromFinish = target(finish);
-  if (fromFinish >= 0) add('finish', finish, fromFinish);
-  // With that line in place, is there still something for the start to close?
-  ways = graph.distancesFrom(graph.start);
-  const fromStart = target(start);
-  if (fromStart >= 0) add('start', start, fromStart);
+  type Ahead = NonNullable<ReturnType<typeof ahead>>;
+  // Worth drawing when it is at most a quarter of what it closes, counting only ground the route
+  // covers once: a ring of streets that were each run there and back was not gone round. (A place
+  // there is no way round to is on another piece of the route; a line to it would close nothing.)
+  const worth = (join: Ahead) => {
+    const way = graph.distancesFrom(join.own, true)[join.place]!;
+    return Number.isFinite(way) && join.length <= MAX_BRIDGE_FRACTION * way;
+  };
+  const add = (join: Ahead) => {
+    closing.lines.push(join.line);
+    closing.joins.push({ end: join.end, line: join.line });
+    graph.link(join.own, join.place, join.length);
+  };
+  let atFinish = ahead('finish', finish);
+  if (atFinish && !worth(atFinish)) atFinish = null;
+  let atStart = ahead('start', start);
+  if (atStart && !worth(atStart)) atStart = null;
+  if (atFinish && atStart) {
+    // Both ends, each judged on the route as it was run. The shorter line goes first whichever
+    // end it belongs to (the route run the other way round gets the same lines); the other is
+    // drawn only if, with the first in place, it still has enough left to close.
+    const [first, second] =
+      atStart.length < atFinish.length ? [atStart, atFinish] : [atFinish, atStart];
+    add(first);
+    if (worth(second)) add(second);
+  } else if (atFinish ?? atStart) {
+    add((atFinish ?? atStart)!);
+  }
   return closing;
 }
 
@@ -498,6 +764,40 @@ function settleLongitudes(shape: LngLat[], others: LngLat[][] = []): void {
   for (const points of [shape, ...others]) {
     for (const p of points) p[0] = Math.round((p[0] + shift) * 1e7) / 1e7;
   }
+}
+
+/** Steps 1 and 2: the ribbon along `paths`, with every hole filled. */
+function ribbonOf(paths: Paths64, d: number): Paths64 {
+  const outers = offset(paths, d, EndType.Round).filter((p) => pathArea(p) > 0);
+  return outers.length ? union(outers, FillRule.NonZero) : [];
+}
+
+/** Steps 3 to 5: the ground a filled ribbon encloses, as outlines with their holes. */
+function groundOf(filled: Paths64, d: number, w: number): PolyTree64 | null {
+  // 3: back onto the route line.
+  const closed = offset(filled, -d, EndType.Polygon);
+  if (!closed.length) return null;
+  // 4: opening, first half. Anything narrower than 2w disappears here.
+  const core = offset(closed, -w, EndType.Polygon);
+  if (!core.length) return null;
+  // 4 second half + 5: grow back past the original edge, then clip to `closed`.
+  const grown = offset(core, w * (1 + RESTORE_FACTOR), EndType.Polygon);
+  const tree = new PolyTree64();
+  const clipper = new Clipper64();
+  clipper.addSubject(grown);
+  clipper.addClip(closed);
+  clipper.execute(ClipType.Intersection, FillRule.NonZero, tree);
+  return tree;
+}
+
+/** The area of one outline less its holes, in m² on the flat map. */
+function planarM2(node: PolyPath64): number {
+  let area = node.poly ? Math.abs(pathArea(node.poly)) : 0;
+  for (let i = 0; i < node.count; i++) {
+    const hole = node.child(i).poly;
+    if (hole) area -= Math.abs(pathArea(hole));
+  }
+  return area / (SCALE * SCALE);
 }
 
 /** Find the enclosed areas of one activity's cleaned track. */
@@ -544,13 +844,12 @@ export function findLoops(
   // the safe way round: a pass that is missed can add a sliver, a pass that is imagined would
   // lose a whole loop.
   const reachM = Math.max(0, gapM - 2 * ARC_TOLERANCE_M - 0.5);
-  const closing = closeEnds(
-    paths,
-    reachM * SCALE,
-    gapM * SCALE,
-    snapM * SCALE,
-    !!options.forceClose,
-  );
+  const d = gapM / 2;
+  const w = Math.max(gapM, MIN_WIDTH_M) / 2 + 0.5;
+  const whole = paths;
+  const ends = (forceClose: boolean) =>
+    closeEnds(whole, reachM * SCALE, gapM * SCALE, 2 * w * SCALE, snapM * SCALE, forceClose);
+  const closing = ends(!!options.forceClose);
   let points = 0;
   for (const path of paths) points += path.length;
   if (points > REPEAT_CHECK_POINTS) {
@@ -573,36 +872,9 @@ export function findLoops(
   }));
   const unjoined = closing.unjoined;
   const wayRound = closing.way !== undefined ? { wayRoundM: Math.round(closing.way / SCALE) } : {};
-  const none: LoopGeometry = {
-    polygons: [],
-    areasM2: [],
-    endGapM,
-    bridge: null,
-    ...(unjoined ? { unjoined } : {}),
-    ...wayRound,
-  };
-
-  const d = gapM / 2;
-  const w = Math.max(gapM, MIN_WIDTH_M) / 2 + 0.5;
-
-  // 1 + 2: ribbon, then keep only its outer contours (i.e. fill every hole).
-  const ribbon = offset(paths, d, EndType.Round);
-  const outers = ribbon.filter((p) => pathArea(p) > 0);
-  if (!outers.length) return none;
-  const filled = union(outers, FillRule.NonZero);
-  // 3: back onto the route line.
-  const closed = offset(filled, -d, EndType.Polygon);
-  if (!closed.length) return none;
-  // 4: opening, first half. Anything narrower than 2w disappears here.
-  const core = offset(closed, -w, EndType.Polygon);
-  if (!core.length) return none;
-  // 4 second half + 5: grow back past the original edge, then clip to `closed`.
-  const grown = offset(core, w * (1 + RESTORE_FACTOR), EndType.Polygon);
-  const tree = new PolyTree64();
-  const clipper = new Clipper64();
-  clipper.addSubject(grown);
-  clipper.addClip(closed);
-  clipper.execute(ClipType.Intersection, FillRule.NonZero, tree);
+  // 1 + 2: ribbon, then keep only its outer contours (i.e. fill every hole). 3 to 5: see groundOf.
+  const filled = ribbonOf(paths, d);
+  const tree = groundOf(filled, d, w);
 
   const found: { polygon: Polygon; areaM2: number }[] = [];
   let tooSmallM2 = 0;
@@ -620,14 +892,10 @@ export function findLoops(
   const visitOuter = (node: PolyPath64) => {
     const outerPath = node.poly;
     if (outerPath && outerPath.length >= 3) {
-      let planarM2 = Math.abs(pathArea(outerPath)) / (SCALE * SCALE);
+      const area = planarM2(node);
       const holes: PolyPath64[] = [];
-      for (let i = 0; i < node.count; i++) {
-        const hole = node.child(i);
-        holes.push(hole);
-        if (hole.poly) planarM2 -= Math.abs(pathArea(hole.poly)) / (SCALE * SCALE);
-      }
-      if (planarM2 >= minAreaM2 && planarM2 > 0) {
+      for (let i = 0; i < node.count; i++) holes.push(node.child(i));
+      if (area >= minAreaM2 && area > 0) {
         const outer = toRing(outerPath, true);
         if (outer) {
           const polygon: Polygon = [outer];
@@ -639,12 +907,12 @@ export function findLoops(
           found.push({ polygon, areaM2: polygonAreaM2(polygon) });
         }
       }
-      if (planarM2 > 0 && planarM2 < minAreaM2) tooSmallM2 = Math.max(tooSmallM2, planarM2);
+      if (area > 0 && area < minAreaM2) tooSmallM2 = Math.max(tooSmallM2, area);
       // Islands inside holes are polygons in their own right.
       for (const hole of holes) for (let i = 0; i < hole.count; i++) visitOuter(hole.child(i));
     }
   };
-  for (let i = 0; i < tree.count; i++) visitOuter(tree.child(i));
+  if (tree) for (let i = 0; i < tree.count; i++) visitOuter(tree.child(i));
 
   found.sort((a, b) => b.areaM2 - a.areaM2);
   return {
