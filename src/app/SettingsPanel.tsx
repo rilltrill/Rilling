@@ -206,7 +206,7 @@ export function SettingsPanel() {
         <h3>What counts as a loop</h3>
         <Slider
           label="Start and finish"
-          hint="Finish within this distance of where you started and the loop is closed for you with a straight line, unless that line would only cut a corner (the route already leads from one to the other by a short way). Then the last stretch to ground you had already covered is joined instead, up to half this distance."
+          hint="Finish within this distance of where you started and the loop is closed for you with a straight line, unless that line would only cut a corner (the route already leads from one to the other by a short way). Then the last stretch straight on to ground you had already covered can be joined instead, up to half this distance."
           min={0}
           max={300}
           step={10}
