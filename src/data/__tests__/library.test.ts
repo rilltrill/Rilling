@@ -1131,6 +1131,81 @@ describe('a start at which storage could not be opened', () => {
   });
 });
 
+describe('two tabs open at once', () => {
+  /*
+   * Two tabs share one database, and each has its own picture of it in memory. A tab is told
+   * when the other has stored something and reads the database again, but not in the middle of
+   * its own work. Until it has, what it writes must not undo what the other tab wrote, and what
+   * it reads must not undo what the user has done in it since the reading began.
+   */
+  interface Tab {
+    actions: Actions;
+    store: Store;
+    /** The other tab says that it has stored something. */
+    told(): void;
+  }
+
+  /** How many times the tabs have read the stored runs, and a way to make a read take long. */
+  let reads = 0;
+  let slow: Promise<void> | null = null;
+
+  /** Open the app as a tab that hears of the other tab's writes only when the test says so. */
+  async function openTab(): Promise<Tab> {
+    let hear: (() => void) | null = null;
+    class Channel {
+      set onmessage(listener: () => void) {
+        hear = listener;
+      }
+      postMessage(): void {}
+      close(): void {}
+    }
+    vi.stubGlobal('BroadcastChannel', Channel);
+    vi.stubGlobal('addEventListener', () => undefined);
+    vi.doMock('../db', async () => {
+      const real = await vi.importActual<typeof import('../db')>('../db');
+      return {
+        ...real,
+        loadAll: async () => {
+          reads++;
+          const all = await real.loadAll();
+          if (slow) await slow;
+          return all;
+        },
+      };
+    });
+    await openApp();
+    return { actions, store, told: () => hear?.() };
+  }
+
+  beforeEach(() => {
+    reads = 0;
+    slow = null;
+  });
+
+  it('keeps a run deleted in one tab deleted when the other, not yet up to date, notes a choice', async () => {
+    const first = await openTab();
+    await fromFile([recorded('14000000001', 0), recorded('14000000002', 2000, T0 + DAY)]);
+    const second = await openTab();
+    await second.actions.removeActivities(['strava:14000000001']);
+    // The first tab has not read storage again (it is in the middle of a long import), still
+    // shows both runs, and the user sets the other one aside there.
+    expect(first.store.getState().activities).toHaveLength(2);
+    await first.actions.updateActivity('strava:14000000002', { excluded: true });
+    const after = await stored();
+    expect(after.runs).toEqual(['strava:14000000002 excluded full']);
+    expect(Object.keys(after.decisions).sort()).toEqual([
+      'strava:14000000001',
+      'strava:14000000002',
+    ]);
+
+    // So the deleted run still stays away at the next sync.
+    await openApp();
+    const summary = await sync([listed('14000000001', 0), listed('14000000002', 2000, T0 + DAY)]);
+    expect(summary).toMatchObject({ added: 0, deleted: 1 });
+    expect(runs()).toEqual(['strava:14000000002 excluded full']);
+  });
+});
+
 describe('settings changed in another tab', () => {
   /*
    * Two tabs share the stored runs and loops, but each holds its own settings in memory. A tab

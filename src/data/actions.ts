@@ -31,6 +31,7 @@ import {
   clearAll,
   kvGet,
   kvSet,
+  kvUpdate,
   resave,
   loadAll,
   requestPersistence,
@@ -593,11 +594,32 @@ function existing(s: AppState = getState(), withDeleted = false): ExistingActivi
  */
 function unmarkDeleted(ids: readonly string[]): void {
   const back = ids.filter((id) => decisions[id]?.removed);
-  if (!back.length) return;
-  const next = { ...decisions };
-  for (const id of back) delete next[id];
-  decisions = next;
-  void persist(() => kvSet('decisions', decisions));
+  if (back.length) noteDecisions(Object.fromEntries(back.map((id) => [id, null])));
+}
+
+/**
+ * Note what was decided about runs, here and in storage: `changes` holds the new note for each
+ * run, or null when nothing is noted about it any more. Storage is changed run by run, never
+ * written whole from this tab's picture: another tab may have noted things this one has not
+ * read yet (a run deleted there), and those must stay. `yielding` notes (from a backup file)
+ * also leave alone whatever storage already holds about the same run.
+ */
+function noteDecisions(changes: Readonly<Record<string, Decision | null>>, yielding = false): void {
+  const apply = (notes: Readonly<Record<string, Decision>>, yields: boolean) => {
+    const next = { ...notes };
+    for (const [id, d] of Object.entries(changes)) {
+      if (yields && id in next) continue;
+      if (d) next[id] = d;
+      else delete next[id];
+    }
+    return next;
+  };
+  decisions = apply(decisions, false);
+  void persist(() =>
+    kvUpdate<Record<string, Decision>>('decisions', (stored) =>
+      apply(stored && typeof stored === 'object' ? stored : {}, yielding),
+    ),
+  );
 }
 
 /**
@@ -640,8 +662,7 @@ function agreeing(
 
 /** Note what the user has just decided about a run: also that nothing is chosen any more. */
 function saveDecision(activity: Activity): void {
-  decisions = { ...decisions, [activity.id]: decisionOf(activity) };
-  void persist(() => kvSet('decisions', decisions));
+  noteDecisions({ [activity.id]: decisionOf(activity) });
 }
 
 function withDecision(activity: Activity): Activity {
@@ -1382,8 +1403,7 @@ export async function removeActivities(ids: readonly string[], forget = true): P
     selectedId: s.selectedId && gone.has(s.selectedId) ? null : s.selectedId,
   });
   if (forget) {
-    const next = { ...decisions };
-    let changed = false;
+    const changes: Record<string, Decision | null> = {};
     const byId = new Map(s.activities.map((a) => [a.id, a]));
     for (const id of gone) {
       const a = byId.get(id);
@@ -1391,7 +1411,7 @@ export async function removeActivities(ids: readonly string[], forget = true): P
         // One of the user's own runs, deleted on purpose: remembered as deleted, so that a
         // Strava sync does not bring it back (see `existing`). Whatever else was decided about
         // it goes with it.
-        next[id] = {
+        changes[id] = {
           removed: {
             startTime: a.startTime,
             distanceM: a.distanceM,
@@ -1399,16 +1419,11 @@ export async function removeActivities(ids: readonly string[], forget = true): P
             ...(a.startApprox ? { startApprox: true as const } : {}),
           },
         };
-        changed = true;
-      } else if (id in next) {
-        delete next[id];
-        changed = true;
+      } else if (id in decisions) {
+        changes[id] = null;
       }
     }
-    if (changed) {
-      decisions = next;
-      void persist(() => kvSet('decisions', decisions));
-    }
+    if (Object.keys(changes).length) noteDecisions(changes);
   }
   await persist(() => writeActivities([], [...gone]), [...gone]);
   await refreshTerritory();
@@ -1778,8 +1793,7 @@ export async function restoreBackup(file: File): Promise<void> {
   // What was decided here is newer than the backup, and that includes taking a choice back.
   const fresh = new Set(Object.keys(restored).filter((id) => !(id in decisions)));
   if (fresh.size) {
-    decisions = { ...restored, ...decisions };
-    void persist(() => kvSet('decisions', decisions));
+    noteDecisions(Object.fromEntries([...fresh].map((id) => [id, restored[id]!])), true);
     // Runs that are already here and that nothing was decided about take the restored choices
     // as well: a Strava sync before the restore must give the same result as one after it.
     const changed: Activity[] = [];

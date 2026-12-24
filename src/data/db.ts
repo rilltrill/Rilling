@@ -217,6 +217,23 @@ export async function kvSet(key: string, value: unknown): Promise<void> {
   await withDb((d) => d.put('kv', value, key));
 }
 
+/**
+ * Change one stored record on the strength of what it holds now. Read and written in a single
+ * transaction, so that what another tab stored in the meantime is built on, not overwritten.
+ */
+export async function kvUpdate<T>(
+  key: string,
+  change: (stored: T | undefined) => T,
+): Promise<void> {
+  await withDb(async (d) => {
+    const tx = d.transaction('kv', 'readwrite');
+    quiet(tx.done); // a request that throws leaves `done` unawaited
+    const stored = (await tx.store.get(key)) as T | undefined;
+    quiet(tx.store.put(change(stored), key));
+    await tx.done;
+  });
+}
+
 export async function kvDelete(key: string): Promise<void> {
   await withDb((d) => d.delete('kv', key));
 }
