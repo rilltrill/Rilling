@@ -1290,6 +1290,57 @@ describe('findLoops: degenerate input', () => {
     expect(piled.area).toBeLessThan(clean.area * 1.01);
   });
 
+  it('does a bounded amount of work when the wander is wide, however long the watch ran', () => {
+    // The same loop, then eight hours of fixes that jump about within some 100 m of the door:
+    // nearly every step joins two squares that no step joined before.
+    const r = rng(42);
+    const noise = () => {
+      let sum = 0;
+      for (let i = 0; i < 6; i++) sum += r();
+      return (sum - 3) * Math.SQRT2;
+    };
+    const loop = densify(rect(1500, 1000), 3);
+    const pts = loop.slice();
+    let x = 0;
+    let y = 0;
+    for (let i = 0; i < 8 * 3600; i++) {
+      x = x * 0.99 + noise() * 4.23;
+      y = y * 0.99 + noise() * 4.23;
+      pts.push([x, y]);
+    }
+    const rules = { ...DEFAULT_LOOP_PARAMS };
+    const clean = total([loop], rules);
+    const t0 = performance.now();
+    const piled = total([pts], rules);
+    // Around a second; it was more than twenty before squares could wear out.
+    expect(performance.now() - t0).toBeLessThan(8000);
+    expect(piled.count).toBe(1);
+    expect(piled.area).toBeGreaterThan(clean.area - 50);
+    expect(piled.area).toBeLessThan(clean.area * 1.03);
+  }, 60_000);
+
+  it('keeps both ways of an out-and-back and every lap that strays', () => {
+    // Thinning only starts above a thousand points. Twenty times out along a street, round a
+    // block and back the same way, with 5 m of drift: what is left out lies inside what is kept,
+    // so the block comes out as it does from a single round, give or take the drift.
+    const round: XY[] = [
+      [0, 0],
+      [800, 0],
+      [800, 300],
+      [1100, 300],
+      [1100, 0],
+      [800, 0],
+      [0, 0],
+    ];
+    const many: XY[] = [];
+    for (let i = 0; i < 20; i++) many.push(...round);
+    const once = total([densify(round, 3)]);
+    const often = total([jitter(densify(many, 3), 5, 31)]);
+    expect(often.count).toBe(1);
+    expect(often.area).toBeGreaterThan(once.area);
+    expect(often.area).toBeLessThan(once.area * 1.1);
+  });
+
   it('is deterministic', () => {
     const segs = [jitter(densify(rect(400, 250)), 5, 99)];
     expect(total(segs).res).toEqual(total(segs).res);

@@ -552,15 +552,30 @@ class RouteGraph {
 const REPEAT_CHECK_POINTS = 1000;
 
 /**
+ * How often a square may be crossed before more of the same is left out (see dropRepeats). Two
+ * keeps both ways of an out-and-back as they were run.
+ */
+const WORN_AFTER = 2;
+
+/**
  * A recording left running at a standstill piles hours of GPS shimmer on one spot, and the ribbon
  * of every stretch then overlaps the ribbon of every other: minutes of work for nothing. So
- * stretches that repeat ground already covered are left out. Points are put on a grid, and a step
- * between two squares that an earlier step already joined is skipped. The squares are small
- * enough (`cell`, a third of the ribbon's width at most) that the earlier step's ribbon covers the
- * skipped one's line and still touches what comes before and after it.
+ * stretches that repeat ground already covered are left out. Points are put on a grid of squares
+ * (`cell`, a quarter of the ribbon's width at most), and a step is skipped when
+ *
+ * - an earlier step already joined the same two squares, or
+ * - every square it enters has been crossed `WORN_AFTER` times by steps that were kept.
+ *
+ * Either way the skipped step's line lies well inside the ribbon of steps that were kept, and
+ * that ribbon is in one piece along it. Only the ribbon's outer edge matters to the steps that
+ * follow, and it moves by a square at most, always inwards: leaving steps out can lose a sliver
+ * but never adds ground. The second rule is what bounds the work: the steps kept can be no more
+ * than `WORN_AFTER` times the squares the recording ever touched, however long it ran.
  */
 function dropRepeats(paths: Paths64, cell: number): Paths64 {
   const seen = new Set<string>();
+  const crossed = new Map<number, number>();
+  const entered: number[] = [];
   const out: Paths64 = [];
   for (const path of paths) {
     let piece: Path64 = [path[0]!];
@@ -569,12 +584,30 @@ function dropRepeats(paths: Paths64, cell: number): Paths64 {
       const pt = path[i]!;
       const to = cellKey(pt.x, pt.y, cell);
       if (to === from) continue;
+      // The squares the step enters on its way, the last one included.
+      const last = piece[piece.length - 1]!;
+      const hops = Math.max(1, Math.ceil((2 * Math.hypot(pt.x - last.x, pt.y - last.y)) / cell));
+      entered.length = 0;
+      let before = from;
+      let worn = true;
+      for (let k = 1; k <= hops; k++) {
+        const square = cellKey(
+          last.x + ((pt.x - last.x) * k) / hops,
+          last.y + ((pt.y - last.y) * k) / hops,
+          cell,
+        );
+        if (square === before) continue;
+        before = square;
+        entered.push(square);
+        if ((crossed.get(square) ?? 0) < WORN_AFTER) worn = false;
+      }
       const step = from < to ? `${from}|${to}` : `${to}|${from}`;
-      if (seen.has(step)) {
+      if (worn || seen.has(step)) {
         if (piece.length >= 2) out.push(piece);
         piece = [pt];
       } else {
         seen.add(step);
+        for (const square of entered) crossed.set(square, (crossed.get(square) ?? 0) + 1);
         piece.push(pt);
       }
       from = to;
@@ -920,7 +953,7 @@ export function findLoops(
   let points = 0;
   for (const path of paths) points += path.length;
   if (points > REPEAT_CHECK_POINTS) {
-    paths = dropRepeats(paths, Math.max(1, Math.round(Math.min(4, 0.35 * gapM) * SCALE)));
+    paths = dropRepeats(paths, Math.max(1, Math.round(Math.min(4, 0.25 * gapM) * SCALE)));
   }
   const route = paths;
   if (closing.lines.length) paths = paths.concat(closing.lines);
