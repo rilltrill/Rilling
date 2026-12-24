@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ParsedActivity } from '../../types';
+import { growth, proportional } from '../../__tests__/cost';
 import { parseFit } from '../fit';
 import { sportFromFit } from '../sport';
 
@@ -855,16 +856,24 @@ describe('parseFit', () => {
     expect(seg.time?.[2]).toBe(unix(T0) + 2);
   });
 
-  it('decodes a long recording quickly', () => {
-    const w = new FitWriter().define(0, MSG_RECORD, RECORD_FIELDS);
-    const n = 20_000;
-    for (let i = 0; i < n; i++) w.data(0, recordValues(i));
-    const bytes = w.file();
-    const started = performance.now();
+  it('decodes a long recording, at a cost in proportion to its length', async () => {
+    const recording = (records: number): Uint8Array => {
+      const w = new FitWriter().define(0, MSG_RECORD, RECORD_FIELDS);
+      for (let i = 0; i < records; i++) w.data(0, recordValues(i));
+      return w.file();
+    };
+    const n = 25_600;
+    const bytes = recording(n);
     const seg = only(parseFit(bytes)).segments[0]!;
     expect(seg.lat).toHaveLength(n);
     expect(seg.time?.[n - 1]).toBe(unix(T0) + n - 1);
-    // Generous: this takes a few milliseconds; the bound only catches accidental quadratic work.
-    expect(performance.now() - started).toBeLessThan(1000);
+    // This takes a few milliseconds; the comparison only catches accidental quadratic work,
+    // which would cost 64 x 64 times more for 64 times the records.
+    const cost = await growth(
+      [n / 64, n],
+      (records) => (records === n ? bytes : recording(records)),
+      parseFit,
+    );
+    expect(cost.ratio).toBeLessThan(proportional(64));
   });
 });

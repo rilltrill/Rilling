@@ -1,10 +1,15 @@
 import { gzipSync, strToU8, zipSync } from 'fflate';
 import type { Zippable } from 'fflate';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { ParsedActivity, SourceKind } from '../../types';
+import { growth, proportional } from '../../__tests__/cost';
 import { importStravaExport, isStravaExport } from '../stravaExport';
 import type { ImportProgress, ImportSink, ImportSkip, ZipArchive, ZipEntry } from '../types';
 import { ZipError, openZip } from '../zip';
+
+// Whole exports are built, packed and imported here: on a busy machine a test may take many
+// times longer than usual. A hang still fails, only later.
+vi.setConfig({ testTimeout: 120_000 });
 
 // Nothing is mocked here: archives are built in memory, opened with the real ZIP reader and their
 // members go through the real GPX, TCX and FIT parsers, because the point of this importer is how
@@ -1680,27 +1685,30 @@ describe('importStravaExport: progress, order and cancelling', () => {
     expect(opened).toEqual([]);
   });
 
-  it('gets through a long table of rows quickly', async () => {
-    const rows = Array.from({ length: 20_000 }, (_, i): Row => ({
-      id: String(10_000_000_000 + i),
-      date: 'Jan 5, 2025, 6:30:00 PM',
-      name: `Run number ${i}`,
-      type: 'Run',
-      description: 'A description, with "quotes" and\na second line. '.repeat(3),
-      moving: '1500.0',
-      distance: '5012.3',
-    }));
-    const zip = await archive({ 'activities.csv': englishCsv(...rows), 'activities/x.gpx': gpx() });
+  it('gets through a long table of rows, at a cost in proportion to its length', async () => {
+    /** An export whose table lists `count` activities without a file, and one loose recording. */
+    const exportOf = (count: number): Promise<ZipArchive> => {
+      const rows = Array.from({ length: count }, (_, i): Row => ({
+        id: String(10_000_000_000 + i),
+        date: 'Jan 5, 2025, 6:30:00 PM',
+        name: `Run number ${i}`,
+        type: 'Run',
+        description: 'A description, with "quotes" and\na second line. '.repeat(3),
+        moving: '1500.0',
+        distance: '5012.3',
+      }));
+      return archive({ 'activities.csv': englishCsv(...rows), 'activities/x.gpx': gpx() });
+    };
+    const ROWS = 19_200;
+    const zip = await exportOf(ROWS);
     const rec = recorder();
-    const started = performance.now();
     await importStravaExport(zip, rec.sink);
-    const elapsedMs = performance.now() - started;
 
-    expect(rec.activities).toHaveLength(20_000 + 1); // and the one loose recording
+    expect(rec.activities).toHaveLength(ROWS + 1); // and the one loose recording
     expect(rec.activities.at(-2)).toEqual({
-      sourceId: '10000019999',
-      externalUrl: 'https://www.strava.com/activities/10000019999',
-      name: 'Run number 19999',
+      sourceId: '10000019199',
+      externalUrl: 'https://www.strava.com/activities/10000019199',
+      name: 'Run number 19199',
       sport: 'run',
       startTime: Date.parse('2025-01-05T18:30:00Z'),
       distanceM: 5012.3,
@@ -1708,9 +1716,15 @@ describe('importStravaExport: progress, order and cancelling', () => {
       segments: [],
       detail: 'full',
     });
-    expect(rec.progress).toHaveLength(2 + 20_000 / 50 + 1);
-    // Generous: it takes a fraction of a second; a mistake that makes the work grow with the
-    // square of the table would take minutes.
-    expect(elapsedMs).toBeLessThan(5000);
+    expect(rec.progress).toHaveLength(2 + ROWS / 50 + 1);
+    // It takes a fraction of a second, and 64 times the rows take about 64 times as long: a
+    // mistake that makes the work grow with the square of the table would take 64 x 64 times.
+    const cost = await growth(
+      [ROWS / 64, ROWS],
+      (rows) => (rows === ROWS ? zip : exportOf(rows)),
+      (table) => importStravaExport(table, recorder().sink),
+      2,
+    );
+    expect(cost.ratio).toBeLessThan(proportional(64));
   });
 });

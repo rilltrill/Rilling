@@ -1,5 +1,10 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { growth, proportional } from '../../__tests__/cost';
 import { parseActivityDate, parseCsv } from '../stravaExport';
+
+// Tables of megabytes are parsed here: on a busy machine a test may take many times longer than
+// usual. A hang still fails, only later.
+vi.setConfig({ testTimeout: 120_000 });
 
 describe('parseCsv', () => {
   it('splits plain records and fields', () => {
@@ -120,27 +125,30 @@ describe('parseCsv', () => {
     ]);
   });
 
-  it('parses 5 MB in well under a second or two', () => {
+  it('parses 5 MB, at a cost in proportion to its length', async () => {
     // Roughly what a row of a real export looks like: numbers, a title, a free-text description.
     const row = (i: number) =>
       `${10_000_000_000 + i},"Jan 5, 2025, 6:30:00 PM",Morning Run ${i},Run,` +
       `"Felt good, mostly.\nSecond line with ""quotes"" and, commas, everywhere.",` +
       `3600,10.02,,,false,,,activities/${i}.fit.gz,,,3600.0,3500.0,10021.5\r\n`;
-    let text = 'Activity ID,Activity Date,Activity Name,Activity Type,Activity Description\r\n';
-    let count = 0;
-    const parts: string[] = [];
-    let size = text.length;
-    while (size < 5 * 1024 * 1024) {
-      const line = row(count);
-      parts.push(line);
-      size += line.length;
-      count += 1;
-    }
-    text += parts.join('');
+    /** A table of at least `bytes`, and how many activities it lists. */
+    const table = (bytes: number): { text: string; count: number } => {
+      const head = 'Activity ID,Activity Date,Activity Name,Activity Type,Activity Description\r\n';
+      let count = 0;
+      const parts: string[] = [];
+      let size = head.length;
+      while (size < bytes) {
+        const line = row(count);
+        parts.push(line);
+        size += line.length;
+        count += 1;
+      }
+      return { text: head + parts.join(''), count };
+    };
+    const SIZE = 5 * 1024 * 1024;
+    const { text, count } = table(SIZE);
 
-    const started = performance.now();
     const rows = parseCsv(text);
-    const elapsedMs = performance.now() - started;
 
     expect(rows).toHaveLength(count + 1);
     expect(rows[count]).toEqual([
@@ -163,45 +171,59 @@ describe('parseCsv', () => {
       '3500.0',
       '10021.5',
     ]);
-    // Generous for a slow machine: it takes some tens of milliseconds.
-    expect(elapsedMs).toBeLessThan(2000);
+    // It takes some tens of milliseconds, and 64 times the table takes about 64 times as long:
+    // a parser that looked back over what it has read, once per row, would take 64 x 64 times.
+    const cost = await growth(
+      [SIZE / 64, SIZE],
+      (bytes) => (bytes === SIZE ? text : table(bytes).text),
+      parseCsv,
+    );
+    expect(cost.ratio).toBeLessThan(proportional(64));
   });
 
-  it('stays quick on input built to make a careless parser crawl', () => {
-    const cases: [what: string, text: string, check: (rows: string[][]) => void][] = [
+  it('stays quick on input built to make a careless parser crawl', async () => {
+    // Each case at `n` units, with what the parser must make of it.
+    const N = 1_024_000;
+    const cases: [
+      what: string,
+      build: (n: number) => string,
+      check: (rows: string[][], n: number) => void,
+    ][] = [
       [
         'one field of doubled quotes',
-        `"${'""'.repeat(1_000_000)}"`,
-        (rows) => expect(rows[0]?.[0]).toHaveLength(1_000_000),
+        (n) => `"${'""'.repeat(n)}"`,
+        (rows, n) => expect(rows[0]?.[0]).toHaveLength(n),
       ],
       [
         'one enormous quoted field',
-        `id,"${'line, with comma\n'.repeat(200_000)}",end\n`,
+        (n) => `id,"${'line, with comma\n'.repeat(n / 5)}",end\n`,
         (rows) => expect(rows).toHaveLength(1),
       ],
       [
         'a quote that is never closed, after many rows',
-        `${'a,b,c\n'.repeat(300_000)}"${'x,y\n'.repeat(300_000)}`,
-        (rows) => expect(rows).toHaveLength(300_001),
+        (n) => `${'a,b,c\n'.repeat(n / 4)}"${'x,y\n'.repeat(n / 4)}`,
+        (rows, n) => expect(rows).toHaveLength(n / 4 + 1),
       ],
       [
         'nothing but commas',
-        ','.repeat(2_000_000),
-        (rows) => expect(rows[0]).toHaveLength(2_000_001),
+        (n) => ','.repeat(2 * n),
+        (rows, n) => expect(rows[0]).toHaveLength(2 * n + 1),
       ],
-      ['nothing but line breaks', '\r\n'.repeat(1_000_000), (rows) => expect(rows).toHaveLength(0)],
+      ['nothing but line breaks', (n) => '\r\n'.repeat(n), (rows) => expect(rows).toHaveLength(0)],
       [
         'nothing but quotes',
-        '"'.repeat(2_000_001),
-        (rows) => expect(rows[0]?.[0]).toHaveLength(1_000_000),
+        (n) => '"'.repeat(2 * n + 1),
+        (rows, n) => expect(rows[0]?.[0]).toHaveLength(n),
       ],
     ];
-    for (const [what, text, check] of cases) {
-      const started = performance.now();
-      const rows = parseCsv(text);
-      const elapsedMs = performance.now() - started;
-      check(rows);
-      expect(elapsedMs, what).toBeLessThan(2000);
+    for (const [what, build, check] of cases) {
+      const text = build(N);
+      check(parseCsv(text), N);
+      // "Quick" means that the work grows as the input does: 64 times the input, about 64 times
+      // the work. Crawling means going over the input again for every quote or comma in it,
+      // which costs 64 x 64 times as much.
+      const cost = await growth([N / 64, N], (n) => (n === N ? text : build(n)), parseCsv, 2);
+      expect(cost.ratio, what).toBeLessThan(proportional(64));
     }
   });
 });

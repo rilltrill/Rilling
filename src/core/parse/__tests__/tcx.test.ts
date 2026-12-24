@@ -1,7 +1,12 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { ingestActivity } from '../../engine';
 import type { ParsedActivity } from '../../types';
+import { growth, proportional } from '../../__tests__/cost';
 import { parseTcx } from '../tcx';
+
+// The largest document here is 9 MB: on a busy machine a test may take many times longer than
+// usual. A hang still fails, only later.
+vi.setConfig({ testTimeout: 120_000 });
 
 const utcS = (...args: Parameters<typeof Date.UTC>) => Date.UTC(...args) / 1000;
 const iso = (epochS: number) => new Date(epochS * 1000).toISOString();
@@ -837,23 +842,34 @@ describe('parseTcx: damaged input', () => {
     }
   });
 
-  it('parses a long recording quickly', { timeout: 60_000 }, () => {
-    // Six hours at one sample per second: a realistic upper end for a TCX file (~9 MB).
-    const points: Point[] = [];
-    for (let t = 0; t < 6 * 3600; t++) {
-      points.push({ t, pos: [46.5 + t * 1e-6, 8.1 + Math.sin(t / 300) * 0.02] });
-    }
-    const xml = `${TCX_HEAD}<Activities>${activity('Running', START, [
-      lap(START, 0, 6 * 3600, 60000, [points]),
-    ])}</Activities></TrainingCenterDatabase>`;
+  it('parses a long recording, at a cost in proportion to its length', async () => {
+    /** A recording of `seconds` at one sample per second. */
+    const recording = (seconds: number): string => {
+      const points: Point[] = [];
+      for (let t = 0; t < seconds; t++) {
+        points.push({ t, pos: [46.5 + t * 1e-6, 8.1 + Math.sin(t / 300) * 0.02] });
+      }
+      return `${TCX_HEAD}<Activities>${activity('Running', START, [
+        lap(START, 0, seconds, 60000, [points]),
+      ])}</Activities></TrainingCenterDatabase>`;
+    };
+    // Six hours: a realistic upper end for a TCX file (~9 MB).
+    const SECONDS = 6 * 3600;
+    const xml = recording(SECONDS);
     expect(xml.length).toBeGreaterThan(8 * 1024 * 1024);
 
-    const started = performance.now();
     const a = only(parseTcx(xml));
-    const elapsedMs = performance.now() - started;
     expect(a.segments).toHaveLength(1);
-    expect(a.segments[0]!.lat).toHaveLength(points.length);
-    expect(a.segments[0]!.time).toHaveLength(points.length);
-    expect(elapsedMs).toBeLessThan(2000);
+    expect(a.segments[0]!.lat).toHaveLength(SECONDS);
+    expect(a.segments[0]!.time).toHaveLength(SECONDS);
+
+    // Six hours take about 60 times the work of six minutes, not 60 x 60 times.
+    const cost = await growth(
+      [SECONDS / 60, SECONDS],
+      (seconds) => (seconds === SECONDS ? xml : recording(seconds)),
+      parseTcx,
+      2,
+    );
+    expect(cost.ratio).toBeLessThan(proportional(60));
   });
 });

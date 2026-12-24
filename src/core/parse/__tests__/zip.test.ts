@@ -1,11 +1,16 @@
 import { deflateSync, strToU8, zipSync } from 'fflate';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { cost } from '../../__tests__/cost';
 import type { ZipArchive, ZipEntry } from '../types';
 import { ZipError, openZip } from '../zip';
 
 // ---------------------------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------------------------
+
+// Members of up to 64 MB are built, packed and read here: on a busy machine a test may take
+// many times longer than usual. A hang still fails, only later.
+vi.setConfig({ testTimeout: 120_000 });
 
 const text = (bytes: Uint8Array) => new TextDecoder().decode(bytes);
 
@@ -942,12 +947,17 @@ describe('checksums', () => {
     expect(sameBytes(concat(...(await streamAll(zip, entryNamed(zip, 'a')))), data)).toBe(true);
   });
 
-  it('checks a 64 MB member in well under a second or two', async () => {
+  it('checks a 64 MB member many times faster than summing it bit by bit', async () => {
     const big = compressibleBytes(64 * 1024 * 1024, 5);
     const zip = await openZip(blobOf(buildZip([{ name: 'big', data: big, crc: 0x12345678 }])));
-    const started = performance.now();
-    await expect(zip.read(entryNamed(zip, 'big'))).rejects.toThrow(/checksum/);
-    // Generous: about 0.1 s on an idle machine. Bit-at-a-time would take several seconds.
-    expect(performance.now() - started).toBeLessThan(5000);
-  }, 60_000);
+    const reading = await cost(() =>
+      expect(zip.read(entryNamed(zip, 'big'))).rejects.toThrow(/checksum/),
+    );
+    // The yardstick is the checksum as its definition writes it down (one bit at a time, the
+    // `crc32` of these tests), run right afterwards over a quarter of the same data. Reading and
+    // checking ALL of it has to be cheaper than that: it is about four times cheaper still, and
+    // a reader that summed bit by bit would be four times dearer.
+    const bitByBit = await cost(() => crc32(big.subarray(0, big.length / 4)));
+    expect(reading).toBeLessThan(bitByBit);
+  }, 120_000);
 });
