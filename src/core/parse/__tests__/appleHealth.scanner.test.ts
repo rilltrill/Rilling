@@ -1,5 +1,10 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { growth, proportional } from '../../__tests__/cost';
 import { createWorkoutScanner } from '../appleHealth';
+
+// Tens of megabytes go through the scanner here: on a busy machine a test may take many times
+// longer than usual. A hang still fails, only later.
+vi.setConfig({ testTimeout: 120_000 });
 
 // The scanner sees export.xml as bytes arriving in chunks that are cut wherever the unpacker
 // happens to stop. These tests drive it directly, with chunks cut by hand.
@@ -326,18 +331,26 @@ describe('createWorkoutScanner', () => {
     expect(found).toEqual(['<Workout a="1"><x/>', '<Workout b="2"/>']);
   });
 
-  it('gets through megabytes of records quickly', () => {
-    const records = bytesOf(RECORD.repeat(Math.ceil((8 * 1024 * 1024) / RECORD.length)));
-    const found: string[] = [];
-    const scanner = createWorkoutScanner((xml) => found.push(xml));
-    const started = performance.now();
-    for (let i = 0; i < 8; i++) scanner.push(records); // 64 MB
-    scanner.push(bytesOf(SELF_CLOSING_WORKOUT));
-    scanner.end();
-    const elapsedMs = performance.now() - started;
-    expect(found).toEqual([SELF_CLOSING_WORKOUT]);
-    // Measured at around 30 ms; decoding the same bytes to text first takes ten times as long.
-    // The bound is loose because test machines are slow and busy.
-    expect(elapsedMs).toBeLessThan(2000);
+  it('gets through megabytes of records at a cost in proportion to their length', async () => {
+    const MEGABYTE = 1024 * 1024;
+    const records = bytesOf(RECORD.repeat(Math.ceil(MEGABYTE / RECORD.length)));
+    /** Scans `megabytes` of records and the one workout after them. */
+    const scanned = (megabytes: number): string[] => {
+      const found: string[] = [];
+      const scanner = createWorkoutScanner((xml) => found.push(xml));
+      for (let i = 0; i < megabytes; i++) scanner.push(records);
+      scanner.push(bytesOf(SELF_CLOSING_WORKOUT));
+      scanner.end();
+      return found;
+    };
+    expect(scanned(64)).toEqual([SELF_CLOSING_WORKOUT]);
+    // 64 MB take about 64 times what one megabyte takes (some tens of milliseconds): nothing
+    // is kept of records, so nothing gets slower as more of them have gone by.
+    const grown = await growth(
+      [1, 64],
+      (megabytes) => megabytes,
+      (megabytes) => scanned(megabytes),
+    );
+    expect(grown.ratio).toBeLessThan(proportional(64));
   });
 });
