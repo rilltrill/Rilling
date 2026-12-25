@@ -283,8 +283,9 @@ export function StravaSection() {
             minutes), and when you press Sync now. Strava&rsquo;s rules let data fetched this way be
             kept for seven days, so synced runs are re-fetched at every sync and cleared after a
             week without one, or when you disconnect. Runs imported from files are kept for good and
-            replace their synced copies. A run you delete is not fetched again; importing its file
-            again, or disconnecting and connecting again, brings it back.
+            replace their synced copies. A run you delete is not fetched again. Importing its file
+            again brings it back, and so does disconnecting and connecting again if it was a synced
+            copy when you deleted it.
           </p>
           <Advanced />
         </>
