@@ -230,7 +230,7 @@ The **iPhone app** workflow (`.github/workflows/iphone.yml`) builds the app on G
 compiles the app, starts it in the iOS Simulator and has a test tap through it: Connect Apple
 Health, Apple's permission sheet, then territory from sample workouts read back out of Health.
 
-Two limits of that check:
+Three limits of that check:
 
 - **It covers everything but the map.** The Simulator on a cloud Mac has no graphics card, so
   the check builds the pages without the map. The build with the map is compiled for a real
@@ -239,6 +239,10 @@ Two limits of that check:
 - **GitHub does not always have a Mac free.** A run that fails after about 15 minutes with "The
   job was not acquired by Runner of type hosted" built nothing; open the run and press **Re-run
   failed jobs**.
+- **A cloud Mac can be slow to answer.** When the Simulator does not start the app in time, or
+  the first tap on Connect Apple Health brings no permission sheet within half a minute, the test
+  tries once more and the run carries a warning saying so. A run that still fails failed in the
+  app.
 
 Given an Apple Developer Program membership it can also sign the app and send it to TestFlight,
 from where it installs on your iPhone like any app. Two things to know first:

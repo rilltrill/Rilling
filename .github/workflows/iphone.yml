@@ -12,6 +12,13 @@
 # not acquired by Runner of type hosted even after multiple attempts". Nothing was built then:
 # "Re-run failed jobs" on the run's page tries again.
 #
+# A green simulator job can carry a warning. Both kinds are about the cloud Mac, not the app:
+# "running the UI test once more" (the Simulator did not start the app, or did not answer the
+# test, before anything was pressed), and "the first press of Connect Apple Health brought no
+# permission sheet" (the test pressed again, as a person would; the step "What the app logged"
+# then shows whether the first press reached Health). A run that fails after that failed in the
+# app.
+#
 # Secrets for TestFlight (Settings → Secrets and variables → Actions):
 #   APPLE_TEAM_ID                     the 10-character Team ID
 #   APP_STORE_CONNECT_API_KEY_ID      App Store Connect API key: its Key ID
