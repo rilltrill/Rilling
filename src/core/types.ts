@@ -190,8 +190,12 @@ export interface ActivityLoops {
    * when a line between them would add ground all the same (they did not quite touch, and
    * `byHandM2` is then above 0). `far`: beyond the finish setting. `long`: the joining line would
    * be more than a quarter of the route.
-   * `passed`: the route itself already leads from one to the other by a short way (it came back
-   * past its start, say), so the line would only have cut a corner.
+   * `passed`: the line would be at most a quarter of the route, but more than a quarter of the
+   * way the route itself leads from finish to start (`wayRoundM`), which is the shorter of the
+   * two. Either the route meets itself on the way (it came back past its start and went on, say,
+   * and the line would have cut that corner); or part of the route is run there and back or lies
+   * off the way round (a warm-up, a lap on the side), and the line would have stood in for too
+   * much of the loop that is left.
    */
   unjoined?: 'far' | 'long' | 'passed';
   /** With `passed`: how far it is from finish to start along the route itself, metres. */

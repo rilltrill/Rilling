@@ -109,8 +109,13 @@ export interface LoopGeometry {
 /**
  * far:    further apart than the finish setting allows.
  * long:   near enough, but the joining line would be more than a quarter of the whole route.
- * passed: near enough, but the route itself already leads from one to the other by a short way
- *         (it came back past its start, say), so the line would only cut a corner.
+ * passed: near enough, and at most a quarter of the whole route, but more than a quarter of the
+ *         way the route itself leads from finish to start (`wayRoundM`). That way is shorter
+ *         than the route where the route meets itself on the way (it came back past its start
+ *         and went on, say: the line would cut that corner). It is also shorter where part of
+ *         the route is run there and back or lies off the way round (a warm-up along the
+ *         street, a lap on the side): the line may then stand in for a whole side of the loop
+ *         that is left, and cut no corner at all.
  */
 export type Unjoined = 'far' | 'long' | 'passed';
 
