@@ -48,13 +48,14 @@ function paddingAround(app: HTMLElement, box: BBox): Padding {
     if (rect) obstacles.push(rect);
   }
   // The cards keep clear of a phone's notch, rounded corners and home bar; so should what is
-  // shown. The three fixtures in the corners say where that safe part of the screen ends.
-  const headline = layoutRect(app.querySelector<HTMLElement>('.statcard'));
+  // shown. Two fixtures in opposite corners say where that safe part of the screen ends: the dock
+  // and the map buttons, which are there whatever is open. (The headline is not: it gives way to
+  // a card on a low screen, and going by it the margin beside a notch then counted as free map.)
   const dock = layoutRect(app.querySelector<HTMLElement>('.dock'));
   const buttons = layoutRect(app.querySelector<HTMLElement>('.mapctl'));
   const bounds = {
-    left: headline?.left ?? 0,
-    top: headline?.top ?? 0,
+    left: dock?.left ?? 0,
+    top: buttons?.top ?? 0,
     right: buttons?.right ?? size.width,
     bottom: dock?.bottom ?? size.height,
   };

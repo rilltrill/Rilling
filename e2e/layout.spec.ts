@@ -360,6 +360,51 @@ for (const size of [
   });
 }
 
+// ------------------------------------------------------------------ a phone with a notch
+
+for (const phone of [
+  // Held sideways: the notch at one end of the screen, the same margin at the other end.
+  { width: 844, height: 390, insets: { top: 0, left: 47, right: 47, bottom: 21 } },
+  // Upright and low (the upper half of a split screen): the notch above.
+  { width: 390, height: 500, insets: { top: 47, left: 0, right: 0, bottom: 34 } },
+]) {
+  test(`on a ${phone.width}x${phone.height} phone with a notch a run is shown clear of the notch, next to its card`, async ({
+    page,
+  }) => {
+    test.skip(!isPhoneLayout(page), 'This is about a phone');
+    await page.setViewportSize({ width: phone.width, height: phone.height });
+    // The browser is told of the notch and the home bar as a phone reports them.
+    const { insets } = phone;
+    const browser = await page.context().newCDPSession(page);
+    await browser.send('Emulation.setSafeAreaInsetsOverride', { insets });
+    await openApp(page);
+    // The page keeps clear of them.
+    const dock = (await page.locator('.dock').boundingBox())!;
+    expect(dock.x).toBeGreaterThanOrEqual(insets.left);
+    expect(dock.y + dock.height).toBeLessThanOrEqual(phone.height - insets.bottom);
+    await importFiles(page, [CANAL, RIVER]);
+    await expect(subline(page)).toHaveText('2 loops from 2 runs', { timeout: 30_000 });
+    await settled(page);
+
+    for (const name of ['Canal', 'River north']) {
+      await openRun(page, name);
+      // The headline has given way to the card here. (The map once took the edge of the safe
+      // part of the screen from the headline: without it, a run that lies north to south was
+      // drawn in the margin beside the card on a phone held sideways, where the notch is.)
+      await expect(page.locator('.statcard')).toBeHidden();
+      const seen = await runInView(page, name);
+      const where = `${name}: run ${JSON.stringify(seen.run)}, card ${JSON.stringify(seen.card)}`;
+      expect(seen.run.left, where).toBeGreaterThanOrEqual(insets.left);
+      expect(seen.run.right, where).toBeLessThanOrEqual(phone.width - insets.right);
+      expect(seen.run.top, where).toBeGreaterThanOrEqual(insets.top);
+      expect(seen.run.bottom, where).toBeLessThanOrEqual(phone.height - insets.bottom);
+      // Beside the card on a phone held sideways, above it on one held upright.
+      if (phone.width > phone.height) expect(seen.run.left, where).toBeGreaterThan(seen.card.right);
+      else expect(seen.run.bottom, where).toBeLessThan(seen.card.top);
+    }
+  });
+}
+
 test('a window made smaller keeps the run in view', async ({ page }) => {
   test.skip(isPhoneLayout(page), 'This is about a window on a computer');
   await page.setViewportSize({ width: 1440, height: 900 });
