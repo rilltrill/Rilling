@@ -302,7 +302,10 @@ function endsText(
 ): string {
   const u = settings.units;
   const gap = loops.endGapM;
-  const dashed = '(dashed on the map)';
+  // The map draws these lines broken into dashes, where they are long enough on screen for that:
+  // a short one in a long run shows as a single stub until the map is moved in. So no more is
+  // said than that the line is there.
+  const drawn = '(drawn on the map)';
   if (activity.forceClose) {
     // The line is there because the user asked for it. What it is worth is said of the asking,
     // not of the line: the same line may be one that would have been drawn anyway.
@@ -310,10 +313,10 @@ function endsText(
       return ' You closed this one by hand, but that added no ground to speak of.';
     // Closed by hand over next to nothing: there is no line to speak of.
     if (!loops.bridge || gap < 0.5) return '';
-    return ` You closed this one by hand: the ${shortLengthText(gap, u)} between finish and start was joined with a straight line ${dashed}.`;
+    return ` You closed this one by hand: the ${shortLengthText(gap, u)} between finish and start was joined with a straight line ${drawn}.`;
   }
   if (loops.bridge) {
-    return ` The ${shortLengthText(gap, u)} between finish and start was joined with a straight line ${dashed}.`;
+    return ` The ${shortLengthText(gap, u)} between finish and start was joined with a straight line ${drawn}.`;
   }
   // A join goes straight on from its end to ground the route covers at another time, and is
   // never drawn from an end that already lies on such ground: the end did stop short of it.
@@ -324,13 +327,13 @@ function endsText(
       shortLengthText(start.lengthM, u),
       shortLengthText(finish.lengthM, u),
     ];
-    return ` The recording starts ${first} from ground you covered later and stops ${last} short of ground you had already covered; both gaps were joined with straight lines ${dashed}.`;
+    return ` The recording starts ${first} from ground you covered later and stops ${last} short of ground you had already covered; both gaps were joined with straight lines ${drawn}.`;
   }
   if (finish) {
-    return ` You stopped ${shortLengthText(finish.lengthM, u)} short of ground you had already covered; that gap was joined with a straight line ${dashed}.`;
+    return ` You stopped ${shortLengthText(finish.lengthM, u)} short of ground you had already covered; that gap was joined with a straight line ${drawn}.`;
   }
   if (start) {
-    return ` The recording starts ${shortLengthText(start.lengthM, u)} from ground you covered later; that gap was joined with a straight line ${dashed}.`;
+    return ` The recording starts ${shortLengthText(start.lengthM, u)} from ground you covered later; that gap was joined with a straight line ${drawn}.`;
   }
   // Left apart. Only worth a sentence with the offer: a run from one town to the next is not a
   // loop that failed to close, and neither is one whose ends a line would join to no effect.

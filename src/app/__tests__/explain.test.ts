@@ -941,8 +941,8 @@ describe('runs with loops', () => {
         const without = explainRun(activity, plain, gain(activity, plain, gained), settings);
         const withBridge = explainRun(activity, joined, gain(activity, joined, gained), settings);
         // A run whose ends met on their own says nothing about joining, whatever the gap figure.
-        expect(without.detail).not.toMatch(/joined|straight line|dashed/);
-        expect(withBridge.detail).toMatch(/joined with a straight line \(dashed on the map\)\.$/);
+        expect(without.detail).not.toMatch(/joined|straight line|on the map/);
+        expect(withBridge.detail).toMatch(/joined with a straight line \(drawn on the map\)\.$/);
         expect(withBridge.detail.startsWith(without.detail)).toBe(true);
         const added = withBridge.detail.slice(without.detail.length);
         const lengths = lengthsIn(added);
@@ -980,7 +980,7 @@ describe('runs with loops', () => {
           expect(verdict.canForceClose).toBe(false);
           expect(verdict.state).toBe(base.state);
           const added = verdict.detail.slice(base.detail.length);
-          expect(added).toMatch(/\(dashed on the map\)\.$/);
+          expect(added).toMatch(/\(drawn on the map\)\.$/);
           // The distance between finish and start is not what was joined, and is not quoted.
           for (const length of lengthsIn(added)) expect(Math.abs(length - 160)).toBeGreaterThan(20);
           return added;
@@ -1009,7 +1009,7 @@ describe('runs with loops', () => {
     const joined = loopsFor(activity, METRIC, { endGapM: 430, bridge: BRIDGE, byHandM2: 31_000 });
     const verdict = explainRun(activity, joined, gain(activity, joined, 40_000), METRIC);
     expect(verdict.detail).toMatch(
-      / You closed this one by hand: the 430 m between finish and start was joined with a straight line \(dashed on the map\)\.$/,
+      / You closed this one by hand: the 430 m between finish and start was joined with a straight line \(drawn on the map\)\.$/,
     );
     expect(verdict.canForceClose).toBe(false);
     // Closed by hand although the ends already met: there is no line to speak of.
@@ -1017,6 +1017,32 @@ describe('runs with loops', () => {
     const quiet = explainRun(activity, met, gain(activity, met, 40_000), METRIC);
     expect(quiet.detail).toMatch(/^One loop around 4\D00 ha, all of it new ground\.$/);
     expect(quiet.canForceClose).toBe(false);
+  });
+
+  it('says that a closing line is drawn on the map, and not how it looks there', () => {
+    // The map breaks such a line into dashes where it is long enough on screen. A 30 m join in a
+    // run of some kilometres, fitted to the screen, is a stub of a few pixels: "dashed" was not
+    // true of it.
+    const finish = { end: 'finish' as const, line: BRIDGE, lengthM: 30 };
+    const start = { end: 'start' as const, line: BRIDGE, lengthM: 45 };
+    const lines: [Partial<ActivityLoops>, Partial<Activity>][] = [
+      [{ endGapM: 120, bridge: BRIDGE }, {}],
+      [{ endGapM: 430, bridge: BRIDGE, byHandM2: 31_000 }, { forceClose: true }],
+      [{ endGapM: 430, unjoined: 'far', byHandM2: 0, joins: [finish] }, {}],
+      [{ endGapM: 150, unjoined: 'passed', wayRoundM: 300, byHandM2: 0, joins: [start] }, {}],
+      [{ endGapM: 150, unjoined: 'long', byHandM2: 0, joins: [start, finish] }, {}],
+    ];
+    for (const [, settings] of BOTH) {
+      for (const [patch, run] of lines) {
+        const activity = runOf(run);
+        const loops = loopsFor(activity, settings, patch);
+        const { detail } = explainRun(activity, loops, gain(activity, loops, 40_000), settings);
+        expect(detail).toMatch(
+          / joined with (a straight line|straight lines) \(drawn on the map\)\.$/,
+        );
+        expect(detail).not.toMatch(/dash|dotted|broken/);
+      }
+    }
   });
 
   it('says so when closing a run by hand added nothing', () => {
@@ -1030,7 +1056,7 @@ describe('runs with loops', () => {
         expect(verdict.detail).toMatch(
           / You closed this one by hand, but that added no ground to speak of\.$/,
         );
-        expect(verdict.detail).not.toMatch(/straight line|dashed/);
+        expect(verdict.detail).not.toMatch(/straight line|on the map/);
         expect(lengthsIn(verdict.detail)).toEqual([]);
         expect(verdict.canForceClose).toBe(false);
       }
@@ -1808,7 +1834,7 @@ describe('checked against the real loop finder', () => {
       expect(verdict.canForceClose).toBe(false);
       expectAbout(areasIn(verdict.detail)[0], 250 * 92.5, `${units} block`, HUNDREDTH_ACRE_M2);
       expect(verdict.detail).toMatch(
-        / You stopped .* short of ground you had already covered; that gap was joined with a straight line \(dashed on the map\)\.$/,
+        / You stopped .* short of ground you had already covered; that gap was joined with a straight line \(drawn on the map\)\.$/,
       );
       const lengths = lengthsIn(verdict.detail);
       expect(lengths).toHaveLength(1);
