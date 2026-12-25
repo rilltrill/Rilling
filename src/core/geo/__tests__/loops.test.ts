@@ -1017,10 +1017,12 @@ describe('findLoops: a route that came without its start or its finish', () => {
   // the line are like that.
   const rules = DEFAULT_LOOP_PARAMS;
   type Hidden = NonNullable<LoopOptions['hiddenEnds']>;
-  const seen = (line: XY[], hiddenEnds?: Hidden, forceClose = false, step = 5) =>
+  type Part = NonNullable<LoopOptions['hiddenPart']>;
+  const seen = (line: XY[], hiddenEnds?: Hidden, forceClose = false, step = 5, hiddenPart?: Part) =>
     findLoops([place(densify(line, step), NYC)], rules, {
       forceClose,
       ...(hiddenEnds ? { hiddenEnds } : {}),
+      ...(hiddenPart ? { hiddenPart } : {}),
     });
   const area = (found: ReturnType<typeof findLoops>) => found.areasM2.reduce((a, b) => a + b, 0);
   /** Along `road` and the same way back, the watch stopped `stop` metres before the start. */
@@ -1030,6 +1032,36 @@ describe('findLoops: a route that came without its start or its finish', () => {
     route
       .slice(1)
       .reduce((sum, [x, y], i) => sum + Math.hypot(x - route[i]![0], y - route[i]![1]), 0);
+  const apart = (a: XY, b: XY) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+  /**
+   * What the source says of the part of `run` that `line` leaves out, worked out as the Strava
+   * conversion does: from where the run began and stopped, and from its length as the distance.
+   */
+  const partOf = (run: XY[], line: XY[]): Part => {
+    const [began, stopped] = [run[0]!, run[run.length - 1]!];
+    const endsApart = apart(began, stopped);
+    const least = apart(line[line.length - 1]!, stopped) + endsApart + apart(began, line[0]!);
+    const distance = lengthOf(run);
+    return {
+      endsApartM: Math.round(endsApart),
+      wandersM: Math.round(Math.max(0, distance - lengthOf(line) - least - 0.1 * distance)),
+    };
+  };
+  /** `run` without what lies within `radius` of where it began and of where it stopped. */
+  const circled = (run: XY[], radius: number): XY[] => {
+    const points = densify(run, 5);
+    let from = 0;
+    while (from < points.length && apart(points[from]!, points[0]!) < radius) from++;
+    let to = points.length - 1;
+    while (to >= 0 && apart(points[to]!, points[points.length - 1]!) < radius) to--;
+    return points.slice(from, to + 1);
+  };
+  /** Which ends of `line` count as missing: those that are 20 m or more from the run's own. */
+  const flagOf = (run: XY[], line: XY[]): Hidden | undefined => {
+    const start = apart(run[0]!, line[0]!) >= 20;
+    const finish = apart(run[run.length - 1]!, line[line.length - 1]!) >= 20;
+    return start && finish ? 'both' : start ? 'start' : finish ? 'finish' : undefined;
+  };
 
   /**
    * A road from a door 300 m west of a corner: east to the corner, north, east, south again and
@@ -1200,6 +1232,172 @@ describe('findLoops: a route that came without its start or its finish', () => {
       expect(found.joins).toBeUndefined();
     }
     expect(tried).toBeGreaterThan(150);
+  });
+
+  it('leaves its two ends apart where the run itself stopped far from where it began', () => {
+    // Up one street, across and down the next, on past the level of the start: the run stopped
+    // 292 m from where it began, further than the 200 m of the finish setting, and claims
+    // nothing as a whole run. With 30 m hidden at the start and 250 m at the finish, the two
+    // ends of the line are 153 m apart, and joining them would claim the block.
+    const run: XY[] = [
+      [0, 0],
+      [0, 600],
+      [150, 600],
+      [150, -250],
+    ];
+    expect(seen(run)).toMatchObject({ polygons: [], unjoined: 'far' });
+    const line = trimmed(run, 30, 250);
+    const asIfWhole = seen(line);
+    expect(asIfWhole.bridge).not.toBeNull();
+    expect(area(asIfWhole)).toBeGreaterThan(87_000);
+    const part = partOf(run, line);
+    expect(part).toEqual({ endsApartM: 292, wandersM: 0 });
+    for (const route of [line, line.slice().reverse()]) {
+      const found = seen(route, 'both', false, 5, part);
+      expect(found.polygons).toEqual([]);
+      expect(found.bridge).toBeNull();
+      expect(found.unjoined).toBe('hidden');
+      // Closing it by hand still joins the two ends, and the result says what that is worth.
+      expect(found.byHandM2! / area(asIfWhole)).toBeCloseTo(1, 2);
+      const byHand = seen(route, 'both', true, 5, part);
+      expect(byHand.bridge).not.toBeNull();
+      expect(area(byHand) / area(asIfWhole)).toBeCloseTo(1, 3);
+    }
+    // At the finish setting or within it, the run would have been joined as a whole one too.
+    const within = seen(line, 'both', false, 5, { endsApartM: 200, wandersM: 0 });
+    expect(area(within) / area(asIfWhole)).toBeCloseTo(1, 6);
+    expect(seen(line, 'both', false, 5, { endsApartM: 201, wandersM: 0 }).polygons).toEqual([]);
+  });
+
+  it('leaves its two ends apart where a missing end was cut on a street run twice', () => {
+    // Three legs of a road up a slope, 80 m apart, run up and down again: it goes round nothing.
+    // With the first 1,000 m hidden the line begins on the second leg, and it stops 100 m before
+    // home on the first: 197 m apart, across the ground between the two legs.
+    const road: XY[] = [
+      [0, 0],
+      [600, 0],
+      [600, 80],
+      [0, 80],
+      [0, 160],
+      [600, 160],
+    ];
+    const run = outAndBack(road);
+    expect(area(seen(run))).toBe(0);
+    const line = trimmed(run, 1000, 100);
+    const asIfWhole = seen(line);
+    expect(asIfWhole.bridge).not.toBeNull();
+    expect(area(asIfWhole)).toBeGreaterThan(32_000);
+    // The end on the second leg is the one that tells: the line passes it again on the way down.
+    for (const [route, telling, other] of [
+      [line, 'start', 'finish'],
+      [line.slice().reverse(), 'finish', 'start'],
+    ] as const) {
+      for (const hidden of ['both', telling] as const) {
+        const found = seen(route, hidden);
+        expect(found.polygons).toEqual([]);
+        expect(found.bridge).toBeNull();
+        expect(found.unjoined).toBe('hidden');
+        expect(found.byHandM2! / area(asIfWhole)).toBeCloseTo(1, 2);
+        expect(area(seen(route, hidden, true)) / area(asIfWhole)).toBeCloseTo(1, 3);
+      }
+      // The other end was cut on the first leg, whose other passing is not in the line. With
+      // that end alone missing, nothing in the line itself speaks against joining the two...
+      expect(area(seen(route, other)) / area(asIfWhole)).toBeCloseTo(1, 6);
+      // ...but the distance does: 1,100 m are missing where 391 m would do.
+      const part = partOf(run, line);
+      expect(part).toEqual({ endsApartM: 0, wandersM: 317 });
+      expect(seen(route, other, false, 5, part)).toMatchObject({
+        polygons: [],
+        unjoined: 'hidden',
+      });
+    }
+  });
+
+  it('leaves its two ends apart where what is missing is much longer than it need be', () => {
+    // A zigzag up a hill and the same way down, the watch stopped 20 m before home. Strava hides
+    // 600 m round where the run began and round where it stopped: the line shows the way up
+    // from the end of the first leg and nine metres of the way down. Its two ends are 157 m
+    // apart, with the top of the hill between them.
+    const hill: XY[] = [
+      [0, 0],
+      [594, -127],
+      [611, -51],
+      [16, 77],
+      [33, 153],
+      [627, 26],
+    ];
+    const run = outAndBack(hill, 20);
+    expect(area(seen(run))).toBe(0);
+    const line = circled(run, 600);
+    expect(flagOf(run, line)).toBe('both');
+    const asIfWhole = seen(line);
+    expect(asIfWhole.bridge).not.toBeNull();
+    expect(area(asIfWhole)).toBeGreaterThan(47_000);
+    // Neither end stands on ground the line covers twice: without the distance it is joined.
+    expect(area(seen(line, 'both')) / area(asIfWhole)).toBeCloseTo(1, 6);
+    // 2,540 m are missing, and 1,220 m would do: over by 937 m with a tenth of the distance off.
+    const part = partOf(run, line);
+    expect(part).toEqual({ endsApartM: 20, wandersM: 937 });
+    for (const route of [line, line.slice().reverse()]) {
+      const found = seen(route, 'both', false, 5, part);
+      expect(found.polygons).toEqual([]);
+      expect(found.bridge).toBeNull();
+      expect(found.unjoined).toBe('hidden');
+      expect(found.byHandM2! / area(asIfWhole)).toBeCloseTo(1, 2);
+    }
+    // Over by the finish setting or less is within what a line may stand for.
+    const within = seen(line, 'both', false, 5, { endsApartM: 20, wandersM: 200 });
+    expect(area(within) / area(asIfWhole)).toBeCloseTo(1, 6);
+    expect(seen(line, 'both', false, 5, { endsApartM: 20, wandersM: 201 }).polygons).toEqual([]);
+  });
+
+  it('claims nothing for generated zigzags run there and back, whatever is hidden of them', () => {
+    // Three to five legs up a slope and the same way down, the watch stopped up to 30 m before
+    // home; hidden by a circle round each end, as Strava does it, or by any length of the run
+    // at either end. (A whole run of that kind claims nothing.)
+    const r = rng(1225);
+    let lines = 0;
+    let asIfWhole = 0;
+    for (let i = 0; i < 60; i++) {
+      const legs = 3 + Math.floor(r() * 3);
+      const long = 300 + r() * 400;
+      const rise = 60 + r() * 60;
+      const lean = (r() - 0.5) * 0.3;
+      const turn = r() * Math.PI * 2;
+      const road: XY[] = [];
+      for (let k = 0; k < legs; k++) {
+        const near: XY = [lean * rise * k, rise * k];
+        const far: XY = [long + lean * rise * k, rise * k];
+        road.push(...(k % 2 ? [far, near] : [near, far]));
+      }
+      const run = outAndBack(
+        road.map(([x, y]): XY => [
+          x * Math.cos(turn) - y * Math.sin(turn),
+          x * Math.sin(turn) + y * Math.cos(turn),
+        ]),
+        r() * 30,
+      );
+      expect(area(seen(run, undefined, false, 10))).toBe(0);
+      const total = lengthOf(run);
+      const cuts: XY[][] = [
+        circled(run, [200, 400, 600][Math.floor(r() * 3)]!),
+        trimmed(run, 20 + r() * 0.7 * total, 20 + r() * 0.2 * total),
+        trimmed(run, 20 + r() * 0.2 * total, 20 + r() * 0.7 * total),
+        trimmed(run, 20 + r() * 0.45 * total, 0),
+      ];
+      for (const line of cuts) {
+        if (line.length < 2 || lengthOf(line) < 100) continue;
+        const flag = flagOf(run, line);
+        if (!flag) continue;
+        lines++;
+        if (area(seen(line, undefined, false, 10)) > 0) asIfWhole++;
+        const found = seen(line, flag, false, 10, partOf(run, line));
+        expect(found.polygons, `zigzag ${i}, ${line[0]} to ${line[line.length - 1]}`).toEqual([]);
+      }
+    }
+    // The set bites: taken for whole runs, this many of the lines claim ground.
+    expect(lines).toBeGreaterThan(200);
+    expect(asIfWhole).toBeGreaterThan(30);
   });
 
   it('still has its two ends joined to each other when they are near enough', () => {

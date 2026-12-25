@@ -1,7 +1,7 @@
 import { haversineM } from '../../core/geo/measure';
 import { decodePolyline } from '../../core/geo/polyline';
 import { sportFromLabel } from '../../core/parse/sport';
-import type { HiddenEnds, LngLat, ParsedActivity } from '../../core/types';
+import type { HiddenEnds, HiddenPart, LngLat, ParsedActivity } from '../../core/types';
 
 /** The fields of Strava's "SummaryActivity" that this app reads. Everything is optional: trust nothing. */
 export interface StravaActivity {
@@ -49,7 +49,8 @@ export type Converted =
  * start to where the route comes into view can cut a corner and, with the way back, fence in
  * ground nobody ran round, and nothing in the list tells a loop with hidden ends from an
  * out-and-back with hidden ends: the two gaps look the same. Ends that are near each other are
- * joined by the loop finder under its own rules, and a run can be closed by hand on its card.
+ * joined by the loop finder under its own rules, where a straight line can stand for what is
+ * missing between them, and a run can be closed by hand on its card.
  *
  * What is noticed is that an end is missing: the start or the finish Strava reports lies this
  * far or further from the end of the line. (A metre or two is the rounding of the format.) The
@@ -57,8 +58,44 @@ export type Converted =
  * says nothing about where the runner stopped: the loop finder joins no such run to a street it
  * seems to stop short of. And the sync counts such runs, so that the Strava section can say what
  * to do about them.
+ *
+ * What else the list says of the missing part goes with the run too (`hiddenPart`): how far the
+ * run's own start and finish are apart, and whether the distance Strava reports leaves more
+ * unaccounted for than the shortest way through those two places needs. The loop finder joins
+ * the two ends of the line to each other only when a straight line can stand for what is
+ * missing, and both of these speak against it: a run that stopped far from where it began is
+ * not closed, and a hidden part much longer than it need be goes somewhere the line knows
+ * nothing of (back down the hill the visible part came up, say).
  */
 const HIDDEN_END_M = 20;
+
+/**
+ * The share of the reported distance by which it may exceed the length of the line without that
+ * meaning anything: the line is a simplified preview, and corners cut by it are metres lost.
+ */
+const DISTANCE_SLACK = 0.1;
+
+/** See `HiddenPart`. `start` and `end` are the places Strava reports, where it reports them. */
+function hiddenPartOf(
+  line: LngLat[],
+  start: LngLat | null,
+  end: LngLat | null,
+  distance: number | undefined,
+): HiddenPart {
+  const first = line[0]!;
+  const last = line[line.length - 1]!;
+  const began = start ?? first;
+  const stopped = end ?? last;
+  const endsApart = haversineM(stopped, began);
+  let wanders = 0;
+  if (distance !== undefined) {
+    let length = 0;
+    for (let i = 1; i < line.length; i++) length += haversineM(line[i - 1]!, line[i]!);
+    const least = haversineM(last, stopped) + endsApart + haversineM(began, first);
+    wanders = Math.max(0, distance - length - least - DISTANCE_SLACK * distance);
+  }
+  return { endsApartM: Math.round(endsApart), wandersM: Math.round(wanders) };
+}
 
 function point(latlng: number[] | null | undefined): LngLat | null {
   if (!Array.isArray(latlng) || latlng.length < 2) return null;
@@ -107,7 +144,11 @@ export function convertStravaActivity(a: StravaActivity): Converted {
     externalUrl: `https://www.strava.com/activities/${id}`,
     detail: 'summary',
   };
-  if (hiddenEnds) parsed.hiddenEnds = hiddenEnds;
+  const distance = Number.isFinite(a.distance) && a.distance! > 0 ? a.distance! : undefined;
+  if (hiddenEnds) {
+    parsed.hiddenEnds = hiddenEnds;
+    parsed.hiddenPart = hiddenPartOf(line, start, end, distance);
+  }
   // Cut on whole characters: half an emoji shows as a question mark and cannot be encoded.
   if (typeof a.name === 'string' && a.name.trim())
     parsed.name = Array.from(a.name.trim()).slice(0, 200).join('');
@@ -117,7 +158,7 @@ export function convertStravaActivity(a: StravaActivity): Converted {
   if (sport) parsed.sport = sport;
   const startTime = typeof a.start_date === 'string' ? Date.parse(a.start_date) : NaN;
   if (Number.isFinite(startTime)) parsed.startTime = startTime;
-  if (Number.isFinite(a.distance) && a.distance! > 0) parsed.distanceM = a.distance!;
+  if (distance !== undefined) parsed.distanceM = distance;
   const duration = a.moving_time ?? a.elapsed_time;
   if (Number.isFinite(duration) && duration! > 0) parsed.durationS = duration!;
   return { parsed, id, hiddenEnd: hiddenEnds !== undefined };

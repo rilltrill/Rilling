@@ -530,6 +530,52 @@ describe('a start or finish that Strava left out of the line', () => {
     expect(parsedOf(out).parsed.hiddenEnds).toBe('both');
   });
 
+  it('says what the list tells of the missing part', () => {
+    // A loop of 1 km a side from home, 4 km in all, of which Strava left out the first and the
+    // last 200 m. Start and finish are the same place, and the 400 m that are missing are no
+    // more than the way through home needs: nothing wanders.
+    const loop = squareLoop(HOME, 1000, 50);
+    const part = (line: LatLng[], start: LatLng, end: LatLng, distance?: number) =>
+      parsedOf(
+        convertStravaActivity(
+          run({
+            map: { summary_polyline: encode5(line) },
+            start_latlng: [...start],
+            end_latlng: [...end],
+            distance,
+          }),
+        ),
+      ).parsed.hiddenPart;
+    expect(part(loop.slice(4, -4), HOME, HOME, 4000)).toEqual({ endsApartM: 0, wandersM: 0 });
+    // The watch stopped 300 m before home: that is how far the run's own ends are apart.
+    const stopped = loop[loop.length - 7]!;
+    const short = part(loop.slice(4, -10), HOME, stopped, 3700)!;
+    expect(short.endsApartM).toBeGreaterThanOrEqual(299);
+    expect(short.endsApartM).toBeLessThanOrEqual(301);
+    expect(short.wandersM).toBe(0);
+    // Strava says the run was 6 km long. The line shows 3.6 km of it, and the way through home
+    // needs 400 m: 2,000 m are over, less the 600 m (a tenth) that a distance may be out by.
+    const wanders = part(loop.slice(4, -4), HOME, HOME, 6000)!;
+    expect(wanders.endsApartM).toBe(0);
+    expect(wanders.wandersM).toBeGreaterThanOrEqual(1395);
+    expect(wanders.wandersM).toBeLessThanOrEqual(1405);
+    // Within that tenth nothing is over, and without a distance nothing is known.
+    expect(part(loop.slice(4, -4), HOME, HOME, 4400)!.wandersM).toBe(0);
+    expect(part(loop.slice(4, -4), HOME, HOME, undefined)).toEqual({
+      endsApartM: 0,
+      wandersM: 0,
+    });
+    expect(part(loop.slice(4, -4), HOME, HOME, NaN)!.wandersM).toBe(0);
+    // One end missing: the other is taken from where Strava reports it, next to the line's.
+    expect(part(loop.slice(4), HOME, HOME, 4000)).toEqual({ endsApartM: 0, wandersM: 0 });
+    // Whole metres, so that the same run gives the same key for its loops every time.
+    expect(Number.isInteger(short.endsApartM) && Number.isInteger(wanders.wandersM)).toBe(true);
+    // A run that came whole says nothing.
+    const whole = listedAs(loop, loop[0]!, loop[loop.length - 1]!);
+    expect(parsedOf(whole).parsed).not.toHaveProperty('hiddenEnds');
+    expect(parsedOf(whole).parsed).not.toHaveProperty('hiddenPart');
+  });
+
   it('notices a single missing end, and one whose other end Strava does not give', () => {
     const loop = squareLoop(HOME, 1000, 50);
     const startOnly = listedAs(loop.slice(4), HOME, HOME);

@@ -1838,8 +1838,15 @@ function sanitizeActivity(raw: unknown): Activity | null {
     activity.drivenM = r.drivenM;
   // Which ends of the route are missing: the loop finder reads such a run differently, and the
   // run must come back as the same one it was.
-  if (r.hiddenEnds === 'start' || r.hiddenEnds === 'finish' || r.hiddenEnds === 'both')
+  if (r.hiddenEnds === 'start' || r.hiddenEnds === 'finish' || r.hiddenEnds === 'both') {
     activity.hiddenEnds = r.hiddenEnds;
+    // What is known of the missing part goes with it, or not at all: two whole numbers of metres.
+    const part = r.hiddenPart as Record<string, unknown> | null | undefined;
+    const metres = (v: unknown): v is number =>
+      typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
+    if (part && typeof part === 'object' && metres(part.endsApartM) && metres(part.wandersM))
+      activity.hiddenPart = { endsApartM: part.endsApartM, wandersM: part.wandersM };
+  }
   return activity;
 }
 

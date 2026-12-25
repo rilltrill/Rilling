@@ -14,7 +14,15 @@ import {
   type PolyPath64,
 } from 'clipper2-ts';
 import { MAX_BRIDGE_FRACTION } from '../keys';
-import type { HiddenEnds, LngLat, LoopParams, MultiPolygon, Polygon, Ring } from '../types';
+import type {
+  HiddenEnds,
+  HiddenPart,
+  LngLat,
+  LoopParams,
+  MultiPolygon,
+  Polygon,
+  Ring,
+} from '../types';
 import {
   bboxOfPoints,
   makeLocalProjection,
@@ -107,8 +115,10 @@ export interface LoopGeometry {
  * long:   near enough, but the joining line would be more than a quarter of the whole route.
  * passed: near enough, but the route itself already leads from one to the other by a short way
  *         (it came back past its start, say), so the line would only cut a corner.
+ * hidden: near enough by all of the above, but the route came without its start or its finish,
+ *         and a straight line cannot stand for what is missing (see `closeEnds`).
  */
-export type Unjoined = 'far' | 'long' | 'passed';
+export type Unjoined = 'far' | 'long' | 'passed' | 'hidden';
 
 /**
  * A line from the finish (or the start) straight on, the way that end was travelling, to the first
@@ -133,9 +143,20 @@ export interface LoopOptions {
   /**
    * The route came without its start, its finish or both (see `HiddenEnds`): where the line
    * begins or stops is then not where the run did. Neither end of such a route is joined to a
-   * street it stops short of; see `closeEnds`.
+   * street it stops short of, and the two to each other only when a straight line can stand for
+   * what is missing; see `closeEnds`.
    */
   hiddenEnds?: HiddenEnds;
+  /** With `hiddenEnds`: what the source says of the missing part. Nothing, when left out. */
+  hiddenPart?: HiddenPart;
+}
+
+/** What `closeEnds` goes by on a route that came without its start or its finish. Path units. */
+interface Hidden {
+  ends: HiddenEnds;
+  /** See `HiddenPart`. */
+  endsApart: number;
+  wanders: number;
 }
 
 const EMPTY: LoopGeometry = { polygons: [], areasM2: [], endGapM: 0, bridge: null };
@@ -688,8 +709,22 @@ interface Closing {
  * cut. Nor can the other end be judged, when only one is missing. That the two are near each
  * other does not show that the runner came home, and the stretch that is missing lies just
  * there: whether the end that is real stands on ground covered at another time, and which
- * streets were run only once, cannot be told without it. The two ends of the line may still be
- * joined to each other under the rule at the top: what is missing then lies between them.
+ * streets were run only once, cannot be told without it.
+ *
+ * The two ends of such a line may still be joined to each other under the rule at the top: what
+ * is missing then lies between them, and the line stands for it. It cannot, and the ends are
+ * left apart (`hidden`), in three cases:
+ *
+ *   - The run itself stopped further from where it began than the finish setting allows. Had it
+ *     come whole, its ends would not have been joined; that the line was cut where its two ends
+ *     happen to be near each other closes nothing.
+ *   - An end that is missing was cut on ground the route covers at another time. The runner was
+ *     on a street they ran twice, there and back as a rule, and what is missing most likely goes
+ *     on along it. A line from there across to the other end fences in the hillside between two
+ *     legs of a road that was run up and down.
+ *   - What is missing is much longer than it need be, by more than the finish setting (see
+ *     `HiddenPart`): it goes somewhere the line knows nothing of. Up a zigzag and down again,
+ *     with the way down hidden, is that case: the visible way up ends beside where it began.
  *
  * Ends no further apart than the near-miss setting touch anyway. The line is still drawn between
  * them, because a straight edge is truer than the dent the ribbon would leave (and a very small
@@ -702,7 +737,7 @@ function closeEnds(
   strip: number,
   snap: number,
   forceClose: boolean,
-  hidden: boolean,
+  hidden: Hidden | null,
 ): Closing {
   const start = paths[0]![0]!;
   const lastPath = paths[paths.length - 1]!;
@@ -728,13 +763,24 @@ function closeEnds(
   if (!short) return { lines: [], bridged: false, joins: [], unjoined: 'long' };
 
   const graph = new RouteGraph(paths, reach);
+  // The line between the two ends, where the rule at the top allows it. On a route that came
+  // without its start or its finish it must also be able to stand for what is missing (see above).
+  const joined = (): Closing => {
+    const standsIn =
+      !hidden ||
+      (hidden.endsApart <= snap &&
+        hidden.wanders <= snap &&
+        !(hidden.ends !== 'finish' && graph.returnsTo('start')) &&
+        !(hidden.ends !== 'start' && graph.returnsTo('finish')));
+    return standsIn
+      ? { lines: [direct], bridged: true, joins: [] }
+      : { lines: [], bridged: false, joins: [], unjoined: 'hidden' };
+  };
   const fromFinish = graph.distancesFrom(graph.finish);
   const round = fromFinish[graph.start]!;
   // (No way round at all: the route is in pieces, across a lift say. The whole of it then stands
   // in for the way round, as far as that goes; the line cannot close a loop across the break.)
-  if (!Number.isFinite(round) || endGap <= MAX_BRIDGE_FRACTION * round) {
-    return { lines: [direct], bridged: true, joins: [] };
-  }
+  if (!Number.isFinite(round) || endGap <= MAX_BRIDGE_FRACTION * round) return joined();
   // The way round came out shorter than the route only because corners are cut and wobble is
   // straightened on the way: there is no shorter way back than the route itself, and the line was
   // already found to be at most a quarter of that. This lets a line through that the measure
@@ -742,7 +788,7 @@ function closeEnds(
   // width that never counts as ground (`strip`) does have a shorter way back.
   const wide = new RouteGraph(paths, Math.max(reach, strip));
   if (wide.distancesFrom(wide.finish)[wide.start]! >= NO_SHORTCUT * wide.ownLength()) {
-    return { lines: [direct], bridged: true, joins: [] };
+    return joined();
   }
 
   const closing: Closing = {
@@ -965,7 +1011,13 @@ export function findLoops(
   const d = gapM / 2;
   const w = Math.max(gapM, MIN_WIDTH_M) / 2 + 0.5;
   const whole = paths;
-  const hidden = options.hiddenEnds !== undefined;
+  const hidden: Hidden | null = options.hiddenEnds
+    ? {
+        ends: options.hiddenEnds,
+        endsApart: (options.hiddenPart?.endsApartM ?? 0) * SCALE,
+        wanders: (options.hiddenPart?.wandersM ?? 0) * SCALE,
+      }
+    : null;
   const ends = (forceClose: boolean) =>
     closeEnds(
       whole,

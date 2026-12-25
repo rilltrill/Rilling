@@ -97,6 +97,7 @@ export function ingestActivity(
     ...(cleaned.drivenM >= 1 ? { drivenM: Math.round(cleaned.drivenM) } : {}),
     ...(parsed.externalUrl ? { externalUrl: parsed.externalUrl } : {}),
     ...(parsed.hiddenEnds ? { hiddenEnds: parsed.hiddenEnds } : {}),
+    ...(parsed.hiddenEnds && parsed.hiddenPart ? { hiddenPart: parsed.hiddenPart } : {}),
   };
 }
 
@@ -189,6 +190,7 @@ export function computeLoops(activity: Activity, params: LoopParams): ActivityLo
     const found = findLoops(decodeTrack(activity), params, {
       forceClose: !!activity.forceClose,
       ...(activity.hiddenEnds ? { hiddenEnds: activity.hiddenEnds } : {}),
+      ...(activity.hiddenEnds && activity.hiddenPart ? { hiddenPart: activity.hiddenPart } : {}),
     });
     return {
       activityId: activity.id,

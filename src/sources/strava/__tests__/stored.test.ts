@@ -1,6 +1,7 @@
 import 'fake-indexeddb/auto';
 import { IDBFactory } from 'fake-indexeddb';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { haversineM } from '../../../core/geo/measure';
 import { encodePolyline } from '../../../core/geo/polyline';
 import type { LngLat, ParsedActivity } from '../../../core/types';
 import { convertStravaActivity, type StravaActivity } from '../convert';
@@ -134,6 +135,11 @@ function listed(
   start: LngLat = line[0]!,
   end: LngLat = line[line.length - 1]!,
   day = 20,
+  // As long as the line and the straight way from the start to it and from it to the finish:
+  // nothing of the run goes anywhere the line does not tell of.
+  distance = [start, ...line, end]
+    .slice(1)
+    .reduce((sum, p, i) => sum + haversineM([start, ...line, end][i]!, p), 0),
 ): StravaActivity {
   return {
     id,
@@ -141,7 +147,7 @@ function listed(
     name: `Run ${id}`,
     sport_type: 'Run',
     start_date: `2026-11-${day}T12:00:00Z`,
-    distance: 6000,
+    distance,
     moving_time: 2000,
     start_latlng: [start[1], start[0]],
     end_latlng: [end[1], end[0]],
@@ -402,6 +408,62 @@ describe('the note about runs that came without their start or finish', () => {
     expect(run('strava:9000000005')!.hiddenEnds).toBe('both');
     expect(area()).toBe(before);
     expect(store.getState().loops.get('strava:9000000005')).toMatchObject({ areaM2: 0 });
+  });
+
+  it('leaves open, and counts, a run whose two ends a straight line cannot stand between', async () => {
+    // A zigzag up a hill and the same way down, the watch stopped 20 m before home, with 600 m
+    // hidden round where it began and where it stopped. Strava shows the way up from the end of
+    // the first leg and a few metres of the way down: two ends 157 m apart with the top of the
+    // hill between them. It says the run was 3.9 km long, of which the line shows 1.4 km.
+    const east = 15_000;
+    const hill = listed(
+      9_000_000_007,
+      along([
+        [-126, east + 589],
+        [-127, east + 594],
+        [-51, east + 611],
+        [77, east + 16],
+        [153, east + 33],
+        [26, east + 627],
+        [27, east + 622],
+      ]),
+      place(0, east),
+      place(-4, east + 20),
+      26,
+      3938,
+    );
+    onStrava = [hill];
+    await plugin.syncStrava();
+
+    const id = 'strava:9000000007';
+    expect(run(id)!.hiddenEnds).toBe('both');
+    const part = run(id)!.hiddenPart!;
+    expect(part.endsApartM).toBe(20);
+    // 2,550 m are missing, and 1,220 m would do: 940 m over, with a tenth of the distance off.
+    expect(part.wandersM).toBeGreaterThan(900);
+    expect(part.wandersM).toBeLessThan(980);
+    const open = store.getState().loops.get(id)!;
+    expect(open).toMatchObject({ areaM2: 0, polygons: [], bridge: null, unjoined: 'hidden' });
+    expect(open.byHandM2).toBeGreaterThan(40_000);
+    expect(area()).toBe(0);
+    expect(plugin.hiddenEndsNote()).toMatch(
+      /^At the last sync, 1 run came from Strava without its start or finish and was left open\./,
+    );
+
+    // Stored that way: a reload brings back the same run, read the same way.
+    await openApp();
+    expect(run(id)!.hiddenPart).toEqual(part);
+    expect(store.getState().loops.get(id)).toEqual(open);
+    expect(area()).toBe(0);
+
+    // "Close the loop" joins the two ends, and the next sync no longer counts the run.
+    await actions.updateActivity(id, { forceClose: true });
+    expect(area()).toBeGreaterThan(40_000);
+    expect(area() / open.byHandM2!).toBeCloseTo(1, 2);
+    await plugin.syncStrava();
+    expect(run(id)!.forceClose).toBe(true);
+    expect(run(id)!.hiddenPart).toEqual(part);
+    expect(plugin.hiddenEndsNote()).toBeNull();
   });
 
   it('stops counting a run once it is closed by hand, from the next sync on', async () => {
