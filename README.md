@@ -238,9 +238,11 @@ Three limits of that check:
   the check builds the pages without the map. The build with the map is compiled for a real
   iPhone on every run, but nothing starts it: the map inside the app is untested until someone
   opens it on a phone. (The same map code runs on the website, where it is tested.)
-- **GitHub does not always have a Mac free.** A run that fails after about 15 minutes with "The
-  job was not acquired by Runner of type hosted" built nothing; open the run and press **Re-run
-  failed jobs**.
+- **GitHub does not always have a Mac free.** When no Apple-silicon Mac comes within about 15
+  minutes, the check moves to one of GitHub's Intel Macs by itself. The first job then shows as
+  cancelled and the run keeps a red mark for it: the job with "Intel Mac" in its name says how
+  the check went. If none of those is free either, the run ends with "The job was not acquired
+  by Runner of type hosted" having built nothing; open the run and press **Re-run failed jobs**.
 - **A cloud Mac can be slow to answer.** When the Simulator does not start the app in time, or
   the first tap on Connect Apple Health brings no permission sheet within half a minute, the test
   tries once more and the run carries a warning saying so. A run that still fails failed in the
