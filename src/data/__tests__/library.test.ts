@@ -470,6 +470,73 @@ describe('a run the user deleted', () => {
       expect(area()).toBe(before);
     });
 
+    it('nor when its better copy is the same workout under another name', async () => {
+      // At backup time: the watch's own file of the run, set aside.
+      await fromFile([recorded('watch.gpx', 0, T0 + 5000)], 'file');
+      await actions.updateActivity('file:watch.gpx', { excluded: true });
+      const file = backup({
+        activities: store.getState().activities,
+        decisions: (await stored()).decisions,
+      });
+      // Here the run is the preview from a sync: set aside as well, and then counted again.
+      await actions.deleteEverything();
+      await sync([listed('14000000001', 0)]);
+      await actions.updateActivity('strava:14000000001', { excluded: true });
+      await actions.updateActivity('strava:14000000001', { excluded: false });
+      const before = area();
+      expect(before).toBeGreaterThan(100_000);
+
+      await actions.restoreBackup(file);
+      await actions.territorySettled();
+      expect(runs()).toEqual(['file:watch.gpx full']);
+      expect(area()).toBe(before);
+      expect((await stored()).runs).toEqual(['file:watch.gpx full']);
+      // Restoring the same backup once more changes nothing either.
+      await actions.restoreBackup(file);
+      await actions.territorySettled();
+      expect(runs()).toEqual(['file:watch.gpx full']);
+      expect(area()).toBe(before);
+    });
+
+    it('nor when the better copy took the run’s place here before the backup was restored', async () => {
+      await fromFile([recorded('watch.gpx', 0, T0 + 5000)], 'file');
+      await actions.updateActivity('file:watch.gpx', { excluded: true });
+      const file = backup({
+        activities: store.getState().activities,
+        decisions: (await stored()).decisions,
+      });
+      // Here: the preview from a sync, set aside and counted again. Then the watch's file is
+      // imported and takes the preview's place. What was decided goes with the run.
+      await actions.deleteEverything();
+      await sync([listed('14000000001', 0)]);
+      await actions.updateActivity('strava:14000000001', { excluded: true });
+      await actions.updateActivity('strava:14000000001', { excluded: false });
+      await fromFile([recorded('watch.gpx', 0, T0 + 5000)], 'file');
+      const before = area();
+      expect(runs()).toEqual(['file:watch.gpx full']);
+
+      await actions.restoreBackup(file);
+      await actions.territorySettled();
+      expect(runs()).toEqual(['file:watch.gpx full']);
+      expect(area()).toBe(before);
+    });
+
+    it('gives its choices to a better copy under another name when nothing was decided here', async () => {
+      await fromFile([recorded('watch.gpx', 0, T0 + 5000)], 'file');
+      await actions.updateActivity('file:watch.gpx', { excluded: true });
+      const file = backup({
+        activities: store.getState().activities,
+        decisions: (await stored()).decisions,
+      });
+      await actions.deleteEverything();
+      await sync([listed('14000000001', 0)]);
+
+      await actions.restoreBackup(file);
+      await actions.territorySettled();
+      expect(runs()).toEqual(['file:watch.gpx excluded full']);
+      expect(area()).toBe(0);
+    });
+
     it('still gives its choices to runs nothing was ever decided about here', async () => {
       await fromFile([recorded('14000000001', 0)]);
       await actions.updateActivity('strava:14000000001', { excluded: true });

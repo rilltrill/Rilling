@@ -1184,6 +1184,7 @@ async function applyIngested(items: IngestedActivity[], unasked: boolean): Promi
   const put: Activity[] = [];
   const remove: string[] = [];
   const putLoops: ActivityLoops[] = [];
+  const carried: Record<string, Decision> = {};
   for (const item of items) {
     let activity = item.activity;
     // The copy of this run the page holds right now. The worker went by a list made when the job
@@ -1196,6 +1197,16 @@ async function applyIngested(items: IngestedActivity[], unasked: boolean): Promi
     }
     // A run we have no copy of may still carry an earlier decision (see `Decision`).
     activity = held ? withChoicesOf(activity, held) : withDecision(activity);
+    if (
+      held &&
+      held.id !== activity.id &&
+      (held.id in decisions || Object.keys(decisionOf(held)).length)
+    ) {
+      // Something was decided about the copy that gives way (a choice, or one taken back). It
+      // is noted under the new name as well, so that a backup restored later knows that the
+      // run was decided about here (see `restoreBackup`).
+      carried[activity.id] = decisionOf(activity);
+    }
     arrivedMeanwhile(activity.id, item.replaces, unasked);
     byId.set(activity.id, activity);
     put.push(activity);
@@ -1212,6 +1223,7 @@ async function applyIngested(items: IngestedActivity[], unasked: boolean): Promi
   setState({ activities: sortActivities([...byId.values()]), loops });
   // A deleted run that arrives from a file again was imported on purpose: it is wanted again.
   unmarkDeleted(put.filter((a) => a.cachedAt === undefined).map((a) => a.id));
+  if (Object.keys(carried).length) noteDecisions(carried);
   await persist(() => writeActivities(put, remove, putLoops), [], remove);
 }
 
@@ -1919,6 +1931,8 @@ export async function restoreBackup(file: File): Promise<void> {
   const here = new Map(getState().activities.map((a) => [a.id, a]));
   const put: Activity[] = [];
   const remove: string[] = [];
+  /** Copies from the backup that took the place of a run about which something was decided here. */
+  const decidedHere: string[] = [];
   let duplicates = 0;
   let broken = 0;
   for (const raw of b.activities) {
@@ -1941,6 +1955,9 @@ export async function restoreBackup(file: File): Promise<void> {
       // (not counted, closed by hand, another type) is newer than the backup, and stays.
       const current = here.get(decision.existingId);
       if (current) activity = withChoicesOf(activity, current);
+      if (current && (current.id in decisions || Object.keys(decisionOf(current)).length)) {
+        decidedHere.push(activity.id);
+      }
       remove.push(decision.existingId);
       const at = known.findIndex((k) => k.id === decision.existingId);
       if (at >= 0) known.splice(at, 1);
@@ -1974,7 +1991,16 @@ export async function restoreBackup(file: File): Promise<void> {
   for (const [id, decision] of Object.entries(restored)) {
     if (decision.removed && byId.has(id)) delete restored[id];
   }
-  // What was decided here is newer than the backup, and that includes taking a choice back.
+  // What was decided here is newer than the backup, and that includes taking a choice back. It
+  // goes with the run when the backup's copy takes its place under another name (the watch's
+  // file for the preview from a sync): noted under that name too, it is not undone by what the
+  // backup says about the run, now or when an older backup is restored later.
+  const carried: Record<string, Decision> = {};
+  for (const id of decidedHere) {
+    const run = byId.get(id);
+    if (run && !(id in decisions)) carried[id] = decisionOf(run);
+  }
+  if (Object.keys(carried).length) noteDecisions(carried);
   const fresh = new Set(Object.keys(restored).filter((id) => !(id in decisions)));
   if (fresh.size) {
     noteDecisions(Object.fromEntries([...fresh].map((id) => [id, restored[id]!])), true);
