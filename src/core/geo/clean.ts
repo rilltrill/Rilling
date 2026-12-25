@@ -279,6 +279,12 @@ export function cleanTrack(
   markLifts(samples, options.reportedDistanceM);
   const foot = onFoot(sport);
   const pace = foot ? movingPace(samples) : null;
+  // What this recording could cover between two samples, as the crow flies: well above its own
+  // pace on foot, and for anything else whatever a vehicle keeps up.
+  const reachMps =
+    pace !== null
+      ? Math.max(LIFT_FLOOR_MPS, LIFT_PACE_FACTOR * pace)
+      : maxPlausibleSpeed(sport, MAX_MOVING_GAP_S + 1);
 
   const isJump = (a: Sample, b: Sample): boolean => {
     const d = haversineM(a.p, b.p);
@@ -337,7 +343,7 @@ export function cleanTrack(
     }
   }
   flush();
-  pieces = settle(pieces, isJump);
+  pieces = settle(pieces, isJump, reachMps);
 
   const speeds = pieces.map(windowSpeeds);
   if (foot) pieces = cutDriven(pieces, speeds);
@@ -403,14 +409,18 @@ export function cleanTrack(
  * then returns: the piece in between is a stray, recognisable because the track on either side of
  * it fits together again, and it is thrown away. Or it drifts off smoothly and then snaps back in
  * one step: nothing is thrown away, the two sides are simply joined. A recording may also start
- * or end on a wrong fix; there is nothing to fit that against, so only a short piece that is a
- * small fraction of the whole, and that the rest of the track never comes near, is called a stray
- * there. What is left split is what a jump really means: the device was carried somewhere else.
+ * or end on a wrong fix; there is nothing beyond it to fit that against, so a short piece there
+ * that is a small fraction of the whole is called a stray unless something speaks for it: the
+ * track next to it plainly went wrong, or the runner could have run from one to the other and the
+ * piece brings the recording back towards its other end. What is left split is what a jump really
+ * means: the device was carried somewhere else.
  */
-function settle(pieces: Sample[][], isJump: (a: Sample, b: Sample) => boolean): Sample[][] {
+function settle(
+  pieces: Sample[][],
+  isJump: (a: Sample, b: Sample) => boolean,
+  reachMps: number,
+): Sample[][] {
   if (pieces.length < 2) return pieces;
-  // (Untimed pieces have no span, compare false below, and are never strays.)
-  const spanOf = (piece: Sample[]) => piece[piece.length - 1]!.t - piece[0]!.t;
   const endOf = (piece: Sample[]) => piece[piece.length - 1]!;
   const append = <T>(to: T[], items: readonly T[]) => {
     for (const item of items) to.push(item);
@@ -448,13 +458,23 @@ function settle(pieces: Sample[][], isJump: (a: Sample, b: Sample) => boolean): 
   //    after drifting off or standing still while the runner ran on. Nothing is taken out; the
   //    two sides are joined.
   //    Both come before the edges are judged, so that the true first or last minute of a run is
-  //    not taken for a stray because the receiver wandered off just before or after it.
+  //    not taken for a stray because the receiver wandered off just before or after it. But a
+  //    short piece at the very start or end is as likely a wrong fix as the truth, and is not
+  //    joined on trust: see `believed` and `mend`.
+  const doubtful = doubtfulEnds(kept, reachMps);
   const out: Sample[][] = [];
   for (const piece of kept) {
     const before = out[out.length - 1];
-    if (before && mend(before, piece)) continue;
-    if (before && isCorrection(endOf(before), piece[0]!)) append(before, piece);
-    else out.push(piece);
+    if (before && mend(before, piece, doubtful)) continue;
+    if (
+      before &&
+      isCorrection(endOf(before), piece[0]!) &&
+      believed(before, piece, doubtful, reachMps)
+    ) {
+      append(before, piece);
+    } else {
+      out.push(piece);
+    }
   }
 
   // 4. A wrong fix at the very start or end. It can arrive in steps (a stale position, then a
@@ -463,12 +483,9 @@ function settle(pieces: Sample[][], isJump: (a: Sample, b: Sample) => boolean): 
   //    on the map; keeping a wrong fix that moved along with the runner would cost the loop.)
   let longest = 0;
   for (const piece of out) longest = Math.max(longest, spanOf(piece) || 0);
-  const stray = (piece: Sample[], budget: number) => {
-    const span = spanOf(piece);
-    return longest > 0 && span <= budget && span * EDGE_STRAY_RATIO <= longest;
-  };
+  const stray = (piece: Sample[], budget: number) => edgeStray(piece, budget, longest);
   let budget = MAX_STRAY_S;
-  while (out.length > 1 && stray(out[0]!, budget) && !anchored(out[0]!, out[1]!, true)) {
+  while (out.length > 1 && stray(out[0]!, budget) && !anchored(out[0]!, out[1]!, true, reachMps)) {
     budget -= spanOf(out[0]!);
     out.shift();
   }
@@ -476,7 +493,7 @@ function settle(pieces: Sample[][], isJump: (a: Sample, b: Sample) => boolean): 
   while (
     out.length > 1 &&
     stray(lastOf(out), budget) &&
-    !anchored(lastOf(out), out[out.length - 2]!, false)
+    !anchored(lastOf(out), out[out.length - 2]!, false, reachMps)
   ) {
     budget -= spanOf(lastOf(out));
     out.pop();
@@ -486,6 +503,107 @@ function settle(pieces: Sample[][], isJump: (a: Sample, b: Sample) => boolean): 
 
 function lastOf<T>(list: T[]): T {
   return list[list.length - 1]!;
+}
+
+/** How long a piece lasted, seconds. (Untimed pieces have none, compare false, and are never strays.) */
+function spanOf(piece: readonly Sample[]): number {
+  return piece[piece.length - 1]!.t - piece[0]!.t;
+}
+
+/** Short enough, and a small enough part of the recording, to be a wrong fix at one of its ends. */
+function edgeStray(piece: readonly Sample[], budget: number, longest: number): boolean {
+  const span = spanOf(piece);
+  return longest > 0 && span <= budget && span * EDGE_STRAY_RATIO <= longest;
+}
+
+/**
+ * The pieces at the start and at the end of a recording that the rule for its edges (step 4 of
+ * `settle`) would throw away if nothing were joined to them, each with the other end of the
+ * recording to judge it by: where the route ends without the doubtful pieces there, for a piece at
+ * the start, and where it begins, for a piece at the end.
+ */
+function doubtfulEnds(pieces: readonly Sample[][], reachMps: number): DoubtfulEnds {
+  const leading = new Map<Sample[], Sample>();
+  const trailing = new Map<Sample[], Sample>();
+  let longest = 0;
+  for (const piece of pieces) longest = Math.max(longest, spanOf(piece) || 0);
+  // The part between the pieces short enough to be in doubt. (The longest piece never is.)
+  let first = 0;
+  let last = pieces.length - 1;
+  for (let budget = MAX_STRAY_S; first < last; first++) {
+    if (!edgeStray(pieces[first]!, budget, longest)) break;
+    budget -= spanOf(pieces[first]!);
+  }
+  for (let budget = MAX_STRAY_S; last > first; last--) {
+    if (!edgeStray(pieces[last]!, budget, longest)) break;
+    budget -= spanOf(pieces[last]!);
+  }
+  const begins = pieces[first]![0]!;
+  const ends = lastOf(pieces[last]!);
+  for (let i = 0; i < first && !anchored(pieces[i]!, pieces[i + 1]!, true, reachMps); i++) {
+    leading.set(pieces[i]!, ends);
+  }
+  for (let i = pieces.length - 1; i > last; i--) {
+    if (anchored(pieces[i]!, pieces[i - 1]!, false, reachMps)) break;
+    trailing.set(pieces[i]!, begins);
+  }
+  return { leading, trailing };
+}
+
+interface DoubtfulEnds {
+  leading: Map<Sample[], Sample>;
+  trailing: Map<Sample[], Sample>;
+}
+
+/**
+ * May `next` be joined onto `before` as a correction of the receiver? Between two pieces in the
+ * middle of a recording, always. A doubtful piece at its very start or end is as likely a wrong
+ * fix, and joining one on moves the end of the route to a place the runner never was: the route
+ * then no longer ends where it began, and the loop is lost. So such a piece is joined only when
+ * both of these hold.
+ *
+ *  - The runner could have run from one piece to the other (see `ranOn`).
+ *  - It brings the two ends of the recording nearer together. A run mostly ends where it began; a
+ *    position that hung at the front door while the runner set off is where the run will end,
+ *    and a wrong fix has no reason to be.
+ */
+function believed(
+  before: Sample[],
+  next: Sample[],
+  doubtful: DoubtfulEnds,
+  reachMps: number,
+): boolean {
+  const ends = doubtful.leading.get(before);
+  const begins = doubtful.trailing.get(next);
+  if (ends === undefined && begins === undefined) return true;
+  if (!ranOn(before, next, reachMps)) return false;
+  if (ends !== undefined && !nearer(ends, before[0]!, next[0]!)) return false;
+  if (begins !== undefined && !nearer(begins, lastOf(next), lastOf(before))) return false;
+  return true;
+}
+
+/**
+ * Could the runner have got from `before` to the start of `next` on foot, although the two are a
+ * jump apart? Yes when the receiver may have lost them for the last stretch of `before`: it hung
+ * where it was or drew on in the wrong direction, and the runner ran on meanwhile. Then some
+ * sample of `before` is a place they could have left for the start of `next` in the time between,
+ * at `reachMps` as the crow flies. A wrong fix that sits a few hundred metres away for a few
+ * seconds does not pass: nobody gets there, or back from there, that fast.
+ *
+ * The stretch the receiver is taken to have been lost for is the shorter story here too: it may
+ * not outlast `next`.
+ */
+function ranOn(before: readonly Sample[], next: readonly Sample[], reachMps: number): boolean {
+  const end = before[before.length - 1]!;
+  const first = next[0]!;
+  const nextSpan = next[next.length - 1]!.t - first.t;
+  for (let k = before.length - 1; k >= 0; k--) {
+    const from = before[k]!;
+    const lost = end.t - from.t;
+    if (!(lost <= MAX_STRAY_S && lost <= nextSpan)) break;
+    if (haversineM(from.p, first.p) <= reachMps * (first.t - from.t)) return true;
+  }
+  return false;
 }
 
 /** True when a piece never left a circle one jump wide. */
@@ -505,22 +623,29 @@ function stoodStill(piece: readonly Sample[]): boolean {
 
 /**
  * Is the piece at the edge of a recording somewhere the runner really was? Yes when the track
- * next to it comes within ANCHOR_M of it close to where the two meet: the jump between them is
- * then the neighbour's end wandering off (a wrong fix on resuming after a break, say), not this
- * piece being in the wrong place.
+ * next to it was within ANCHOR_M of it close to where the two meet, and from there went off to
+ * the jump faster than the runner could have: the jump between them is then the neighbour's end
+ * wandering off (a wrong fix that slid away, say), not this piece being in the wrong place.
+ *
+ * A neighbour that ran there at its own pace proves nothing. The runner was at that spot a minute
+ * ago and has run on since; a fix that lands on it now is as wrong as one that lands anywhere
+ * else.
  */
 function anchored(
   edge: readonly Sample[],
   neighbour: readonly Sample[],
   edgeIsFirst: boolean,
+  reachMps: number,
 ): boolean {
-  const near = (a: Sample, b: Sample) => haversineM(a.p, b.p) <= ANCHOR_M;
   const inner = edgeIsFirst ? edge[edge.length - 1]! : edge[0]!;
+  const facing = edgeIsFirst ? neighbour[0]! : neighbour[neighbour.length - 1]!;
   const from = edgeIsFirst ? 0 : Math.max(0, neighbour.length - ANCHOR_SAMPLES);
   const to = edgeIsFirst ? Math.min(neighbour.length, ANCHOR_SAMPLES) : neighbour.length;
-  for (let k = from; k < to; k++) if (near(inner, neighbour[k]!)) return true;
-  const facing = edgeIsFirst ? neighbour[0]! : neighbour[neighbour.length - 1]!;
-  for (const s of edge) if (near(facing, s)) return true;
+  for (let k = from; k < to; k++) {
+    const s = neighbour[k]!;
+    if (haversineM(inner.p, s.p) > ANCHOR_M) continue;
+    if (haversineM(s.p, facing.p) > reachMps * Math.abs(facing.t - s.t)) return true;
+  }
   return false;
 }
 
@@ -532,29 +657,54 @@ function anchored(
  *
  * The stretch taken out has to be the shorter story: it must not outlast the piece on the other
  * side of the jump, or that piece (two samples of a wrong fix, say, that the route happens to
- * pass later) would be the likelier stray.
+ * pass later) would be the likelier stray. When that piece is a doubtful one at the very start or
+ * end, with no track beyond it to bear it out, shorter is not enough: a wrong fix that sits for
+ * a minute where the runner was half a minute ago would pass. The stretch taken out must then be
+ * shorter by as much as an edge stray is (EDGE_STRAY_RATIO), or keeping the piece must bring the
+ * two ends of the recording nearer together (see `believed`).
  */
-function mend(before: Sample[], next: Sample[]): boolean {
+function mend(before: Sample[], next: Sample[], doubtful: DoubtfulEnds): boolean {
   const end = before[before.length - 1]!;
   const first = next[0]!;
   const nextSpan = next[next.length - 1]!.t - first.t;
+  const begins = doubtful.trailing.get(next);
   for (let k = before.length - 2; k >= 0 && before.length - 1 - k <= ANCHOR_SAMPLES; k--) {
     const tailSpan = end.t - before[k + 1]!.t;
     if (!(tailSpan <= MAX_STRAY_S && tailSpan <= nextSpan)) break;
     if (haversineM(before[k]!.p, first.p) > ANCHOR_M) continue;
+    if (
+      begins !== undefined &&
+      tailSpan * EDGE_STRAY_RATIO > nextSpan &&
+      !nearer(begins, lastOf(next), end)
+    ) {
+      break;
+    }
     before.length = k + 1;
     for (const s of next) before.push(s);
     return true;
   }
   const beforeSpan = end.t - before[0]!.t;
+  const ends = doubtful.leading.get(before);
   for (let k = 1; k < next.length && k <= ANCHOR_SAMPLES; k++) {
     const headSpan = next[k - 1]!.t - first.t;
     if (!(headSpan <= MAX_STRAY_S && headSpan <= beforeSpan)) break;
     if (haversineM(end.p, next[k]!.p) > ANCHOR_M) continue;
+    if (
+      ends !== undefined &&
+      headSpan * EDGE_STRAY_RATIO > beforeSpan &&
+      !nearer(ends, before[0]!, first)
+    ) {
+      break;
+    }
     for (let i = k; i < next.length; i++) before.push(next[i]!);
     return true;
   }
   return false;
+}
+
+/** Is `a` nearer to `to` than `b` is? */
+function nearer(to: Sample, a: Sample, b: Sample): boolean {
+  return haversineM(to.p, a.p) < haversineM(to.p, b.p);
 }
 
 function isCorrection(a: Sample, b: Sample): boolean {

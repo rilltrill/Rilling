@@ -255,6 +255,31 @@ describe('computeLoops', () => {
     expect(closed.byHandM2).toBeUndefined();
   });
 
+  it('keeps the loop of a run whose recording begins or ends on a wrong position', () => {
+    // 4 km round a block, stopping 80 m short of the start: near enough to count. A position
+    // 300 m away for the first eight seconds, or for the last eight, is not part of the route.
+    // Joined on, it would put the two ends 250 m or more apart and the loop would be gone.
+    const lap = densify(
+      [
+        [0, 0],
+        [1200, 0],
+        [1200, 800],
+        [0, 800],
+        [0, 80],
+      ],
+      3,
+    );
+    const away = Array.from({ length: 8 }, (_, i): XY => [-212 + (i % 3), -212 + (i % 2)]);
+    const areaOf = (pts: XY[]) => {
+      const a = ingestActivity({ segments: [raw(pts)], sport: 'run' }, 'file', NOW)!;
+      return computeLoops(a, DEFAULT_LOOP_PARAMS).areaM2;
+    };
+    const clean = areaOf(lap);
+    expect(clean / 960_000).toBeCloseTo(1, 2);
+    expect(areaOf([...away, ...lap]) / clean).toBeCloseTo(1, 2);
+    expect(areaOf([...lap, ...away]) / clean).toBeCloseTo(1, 2);
+  });
+
   it('never throws, even on a corrupt stored track', () => {
     const a = ingestActivity(parsed(), 'file', NOW)!;
     const broken: Activity = { ...a, track: ['\u0000\u0001not a polyline', ''] };

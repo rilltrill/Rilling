@@ -437,6 +437,108 @@ describe('cleanTrack', () => {
     });
   });
 
+  describe('a wrong position at the very start or end', () => {
+    // The same block, 4 km at 3 m/s, but the runner stops 80 m short of where they set off: near
+    // enough for the loop to count, as long as neither end of the route is moved.
+    const SHORT = 80;
+    const lap = () =>
+      densify(
+        [
+          [0, 0],
+          [1200, 0],
+          [1200, 800],
+          [0, 800],
+          [0, SHORT],
+        ],
+        3,
+      );
+    /** A position that sits at one place for `seconds`, shimmering a little. */
+    const sitting = (at: XY, seconds: number): XY[] =>
+      Array.from({ length: seconds }, (_, i): XY => [at[0] + (i % 3), at[1] + ((i * 7) % 4)]);
+    const clean = (pts: XY[]) => cleanTrack([raw(pts)], 'full', 'run');
+    /** The route is the lap and nothing else: both ends where the runner was, no excursion. */
+    const expectTheLap = (out: ReturnType<typeof cleanTrack>, label: string) => {
+      expect(out.segments.length, label).toBe(1);
+      const s = shape(out);
+      expect(far(s.first, [0, 0]), label).toBeLessThan(6);
+      expect(far(s.last, [0, SHORT]), label).toBeLessThan(6);
+      expect(s.west, label).toBeGreaterThan(-20);
+      expect(s.south, label).toBeGreaterThan(-20);
+      expect(s.east, label).toBeLessThan(1220);
+      expect(out.distanceM, label).toBeGreaterThan(3850);
+      expect(out.distanceM, label).toBeLessThan(3950);
+    };
+
+    it('drops a position that sat somewhere else while the runner stood at the start', () => {
+      // 300 m away for a few seconds, then it jumps to the runner. Near enough and soon enough
+      // to pass for the receiver correcting itself, but nobody covers 300 m in eight seconds.
+      for (const seconds of [3, 8, 20]) {
+        const out = clean([...sitting([-212, -212], seconds), ...lap()]);
+        expectTheLap(out, `${seconds} s`);
+      }
+    });
+
+    it('drops a position that jumped away after the runner had stopped', () => {
+      // Going indoors with the watch still running: five seconds at the door, then the position
+      // is 300 m off for the last eight, or 250 m into the block for the last fifteen.
+      const door = sitting([0, SHORT], 5);
+      expectTheLap(clean([...lap(), ...door, ...sitting([-212, SHORT - 212], 8)]), 'outside');
+      expectTheLap(clean([...lap(), ...door, ...sitting([250, SHORT], 15)]), 'inside');
+    });
+
+    it('does not believe such a position because the route passes the place', () => {
+      // At the start it sits 300 m along the first street for half a minute; the runner gets
+      // there a minute and a half later. At the end it jumps 250 m back up the last street, where
+      // the runner was a minute and a half before. Running past a place is not standing on it.
+      expectTheLap(clean([...sitting([300, 0], 30), ...lap()]), 'ahead of the start');
+      expectTheLap(clean([...lap(), ...sitting([0, SHORT + 250], 30)]), 'back up the route');
+      // The same for one that sits nearer and longer than the stretch of route it would replace.
+      expectTheLap(clean([...lap(), ...sitting([0, SHORT + 140], 45)]), 'just up the route');
+      expectTheLap(clean([...sitting([150, 0], 60), ...lap()]), 'just ahead of the start');
+    });
+
+    it('does not believe one the runner could have come from, when the run does not end there', () => {
+      // 150 m from the start for 40 s: a runner covers that, so it could be the front door with
+      // the position hanging there. But this run comes home to the other place.
+      expectTheLap(clean([...sitting([0, -150], 40), ...lap()]), 'start');
+      // And a last position 140 m further from the start than the place the runner stopped.
+      const out = clean([...lap(), ...sitting([0, SHORT], 5), ...sitting([-140, SHORT], 45)]);
+      expectTheLap(out, 'end');
+    });
+
+    it('still joins up a start that hung where the run comes home to', () => {
+      // As above ("hung at the start"), with the runner stopping 80 m short of the door.
+      const pts = lap();
+      for (let i = 0; i < 70; i++) pts[i] = [Math.sin(i) * 1.5, Math.cos(i * 1.7) * 1.5];
+      const out = clean(pts);
+      expect(out.segments.length).toBe(1);
+      const s = shape(out);
+      expect(far(s.first, [0, 0])).toBeLessThan(5);
+      expect(far(s.last, [0, SHORT])).toBeLessThan(5);
+    });
+
+    it('still joins up a last minute that the position snapped back to', () => {
+      // As above ("corrected with a jump in the last minute"), stopping 80 m short: the watch
+      // draws on past the last corner for 30 s, then finds the runner 40 s before they stop.
+      const pts = densify(
+        [
+          [0, 0],
+          [1200, 0],
+          [1200, 300],
+          [0, 300],
+          [0, SHORT],
+        ],
+        3,
+      );
+      const corner = pts.findIndex(([x, y]) => x === 0 && y === 300);
+      for (let i = 1; i <= 30; i++) pts[corner + i] = [-3 * i, 300];
+      const out = clean(pts);
+      expect(out.segments.length).toBe(1);
+      expect(far(shape(out).last, [0, SHORT])).toBeLessThan(5);
+      expect(far(shape(out).first, [0, 0])).toBeLessThan(5);
+    });
+  });
+
   describe('a receiver that stops moving', () => {
     const loop = () => densify(rect(1200, 800), 3);
 

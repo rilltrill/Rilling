@@ -16,7 +16,7 @@ export const ENGINE_VERSION = 5;
  * not kept; when the same run arrives again, a copy made by a newer cleaner replaces it. Runs
  * stored before the version was recorded count as version 1.
  */
-export const CLEANER_VERSION = 2;
+export const CLEANER_VERSION = 3;
 
 export const TRACK_PRECISION = 6;
 
