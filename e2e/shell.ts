@@ -179,6 +179,11 @@ export async function asIPhoneApp(page: Page, workouts: ShellWorkout[] = []): Pr
             if (message.type !== 'message' || message.pluginId === 'Console') return;
             shell.calls.push(`${message.pluginId}.${message.methodName}`);
             const answer = answers[message.pluginId]?.[message.methodName];
+            // Health takes its time over a route when a test says so (see `slowRoutes`).
+            const slow =
+              message.pluginId === 'RillingHealth' && message.methodName === 'route'
+                ? Number(localStorage.getItem(`${key}.slow`) ?? 0)
+                : 0;
             const reply = (rest: Record<string, unknown>) =>
               setTimeout(
                 () =>
@@ -189,7 +194,7 @@ export async function asIPhoneApp(page: Page, workouts: ShellWorkout[] = []): Pr
                     save: false,
                     ...rest,
                   }),
-                1,
+                1 + slow,
               );
             if (!answer) {
               reply({
@@ -258,6 +263,11 @@ export async function attachRoute(
       ).__shell.attachRoute(i, r),
     [id, route] as const,
   );
+}
+
+/** From now on Health takes this long to hand over each route (a long read, on a real phone). */
+export async function slowRoutes(page: Page, ms: number): Promise<void> {
+  await page.evaluate(([k, v]) => localStorage.setItem(`${k}.slow`, String(v)), [KEY, ms] as const);
 }
 
 /** iOS opens the app with an address (Safari following a link to the app). */

@@ -15,6 +15,7 @@ import {
   openWithAddress,
   saveToHealth,
   shell,
+  slowRoutes,
 } from './shell';
 
 /*
@@ -228,19 +229,41 @@ test('a backup leaves through the share sheet', async ({ page }) => {
   ]);
 });
 
-test("Strava's sign-in comes back through the app's own address", async ({ page }) => {
-  const CORS = { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*' };
-  const SQUARE = routePoints({ lat: 51.5, lon: -0.12, sizeM: 500, start: '' });
-  const asked: URL[] = [];
+const CORS = { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*' };
+
+/** A run as Strava lists it: a square block of streets, `n` blocks east of the first. */
+const onStrava = (n: number) => {
+  const square = routePoints({ lat: 51.5, lon: -0.12 + n * 0.02, sizeM: 500, start: '' });
+  return {
+    id: 9000000001 + n,
+    name: 'Lunch loop',
+    sport_type: 'Run',
+    type: 'Run',
+    start_date: `2026-11-${20 + n}T12:00:00Z`,
+    distance: 2000,
+    moving_time: 660,
+    elapsed_time: 700,
+    start_latlng: square[0],
+    end_latlng: square[square.length - 1],
+    map: {
+      id: `a${9000000001 + n}`,
+      summary_polyline: encodePolyline(square),
+      resource_state: 2,
+    },
+  };
+};
+
+/** What stands in for Strava: its sign-in page, its token desk and its list of activities. */
+async function stravaStandIn(page: Page, listed: ReturnType<typeof onStrava>[]) {
+  const seen = { asked: [] as URL[], tokenRequests: [] as string[], lists: 0 };
   // The shell hands Strava's page to Safari; the page inside the app stays where it is.
   await page.route('https://www.strava.com/oauth/authorize**', async (route: Route) => {
-    asked.push(new URL(route.request().url()));
+    seen.asked.push(new URL(route.request().url()));
     // "No content": the browser stays on the page it is on, as the page inside the app does.
     await route.fulfill({ status: 204 });
   });
-  const tokenRequests: string[] = [];
   await page.route('https://www.strava.com/oauth/token', async (route: Route) => {
-    tokenRequests.push(route.request().postData() ?? '');
+    seen.tokenRequests.push(route.request().postData() ?? '');
     await route.fulfill({
       contentType: 'application/json',
       headers: CORS,
@@ -258,34 +281,34 @@ test("Strava's sign-in comes back through the app's own address", async ({ page 
     const request = route.request();
     if (request.method() === 'OPTIONS') return route.fulfill({ status: 204, headers: CORS });
     const first = new URL(request.url()).searchParams.get('page') === '1';
+    if (first) seen.lists++;
     await route.fulfill({
       contentType: 'application/json',
       headers: CORS,
-      body: JSON.stringify(
-        first
-          ? [
-              {
-                id: 9000000001,
-                name: 'Lunch loop',
-                sport_type: 'Run',
-                type: 'Run',
-                start_date: '2026-11-20T12:00:00Z',
-                distance: 2000,
-                moving_time: 660,
-                elapsed_time: 700,
-                start_latlng: SQUARE[0],
-                end_latlng: SQUARE[SQUARE.length - 1],
-                map: {
-                  id: 'a9000000001',
-                  summary_polyline: encodePolyline(SQUARE),
-                  resource_state: 2,
-                },
-              },
-            ]
-          : [],
-      ),
+      body: JSON.stringify(first ? listed : []),
     });
   });
+  return seen;
+}
+
+/** Type the keys and sign in at Strava, as far as the app being opened with the way back. */
+async function connectStrava(page: Page, seen: Awaited<ReturnType<typeof stravaStandIn>>) {
+  await page.getByRole('button', { name: 'Set up Strava' }).click();
+  await page.getByLabel('Client ID').fill('123456');
+  await page.getByLabel('Client Secret').fill('0123456789abcdef0123456789abcdef01234567');
+  await page.getByRole('button', { name: 'Connect with Strava' }).click();
+  await expect.poll(() => seen.asked.length).toBe(1);
+  const state = seen.asked[0]!.searchParams.get('state')!;
+  await openWithAddress(
+    page,
+    `rilling://localhost/strava?state=${state}&code=${'c0de'.repeat(10)}&scope=read,activity:read_all`,
+  );
+  await expect(page.getByText('Connected as Robin Example.')).toBeVisible();
+}
+
+test("Strava's sign-in comes back through the app's own address", async ({ page }) => {
+  const seen = await stravaStandIn(page, [onStrava(0)]);
+  const { asked, tokenRequests } = seen;
 
   await asIPhoneApp(page);
   await openApp(page);
@@ -325,4 +348,42 @@ test("Strava's sign-in comes back through the app's own address", async ({ page 
   await expect(page.getByText('Connected as Robin Example.')).toBeVisible();
   expect(tokenRequests).toHaveLength(1);
   expect(new URLSearchParams(tokenRequests[0]).get('code')).toBe('c0de'.repeat(10));
+});
+
+test('a Strava sync that falls due while Apple Health is being read is made once the read is over', async ({
+  page,
+}) => {
+  const listed = [onStrava(1)];
+  const seen = await stravaStandIn(page, listed);
+  await asIPhoneApp(page, [block(0)]);
+  await openApp(page);
+  await page.getByRole('button', { name: 'Connect Apple Health' }).click();
+  await expect(subline(page)).toHaveText('1 loop from 1 run');
+  await settled(page);
+  await openSection(page, 'Add runs');
+  await connectStrava(page, seen);
+  await expect(subline(page)).toHaveText('2 loops from 2 runs');
+  await settled(page);
+  const before = seen.lists;
+
+  // An hour later there is a new run in Health and another on Strava, and Health is slow.
+  await page.evaluate(() => {
+    const session = JSON.parse(localStorage.getItem('rilling.strava.v1')!);
+    session.lastSyncAt -= 3_600_000;
+    localStorage.setItem('rilling.strava.v1', JSON.stringify(session));
+  });
+  listed.push(onStrava(2));
+  await saveToHealth(page, block(3));
+  await slowRoutes(page, 2500);
+  await page.getByRole('button', { name: 'Check now' }).click();
+  await expect(page.locator('.jobbar')).toBeVisible();
+  // The app comes to the front in the middle of that read: Strava's sync is due, the bar is taken.
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await page.waitForTimeout(600);
+  await expect(page.locator('.jobbar')).toBeVisible();
+  expect(seen.lists).toBe(before);
+
+  // The read ends, and the sync that was due is made without anything further being pressed.
+  await expect(subline(page)).toHaveText('4 loops from 4 runs', { timeout: 20_000 });
+  expect(seen.lists).toBe(before + 1);
 });
