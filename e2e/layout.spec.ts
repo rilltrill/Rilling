@@ -184,6 +184,13 @@ async function runInView(page: Page, what: string) {
   return seen!;
 }
 
+/** Load the demo runs, and wait until their ground is worked out: a busy machine takes a while. */
+async function loadDemo(page: Page): Promise<void> {
+  await page.getByRole('button', { name: 'Try it with demo runs' }).click();
+  await expect(subline(page)).toHaveText(/^\d+ loops from \d+ runs$/, { timeout: 30_000 });
+  await expect(page.locator('.jobbar')).toHaveCount(0, { timeout: 30_000 });
+}
+
 async function openRun(page: Page, name: string): Promise<void> {
   const card = page.locator('.runcard');
   if (await card.count()) await card.getByRole('button', { name: 'Close', exact: true }).click();
@@ -210,7 +217,7 @@ for (const size of [
     await page.setViewportSize(size);
     await openApp(page);
     await importFiles(page, [CANAL, RIVER]);
-    await expect(subline(page)).toHaveText('2 loops from 2 runs');
+    await expect(subline(page)).toHaveText('2 loops from 2 runs', { timeout: 30_000 });
     await settled(page);
 
     for (const name of ['Canal', 'River north']) {
@@ -232,6 +239,7 @@ for (const size of [
 for (const size of [
   { width: 390, height: 844 },
   { width: 375, height: 667 },
+  { width: 320, height: 568 },
 ]) {
   test(`a ${size.width}x${size.height} phone turned on its side and back keeps the run in view`, async ({
     page,
@@ -239,8 +247,7 @@ for (const size of [
     test.skip(!isPhoneLayout(page), 'This is about a phone');
     await page.setViewportSize(size);
     await openApp(page);
-    await page.getByRole('button', { name: 'Try it with demo runs' }).click();
-    await settled(page);
+    await loadDemo(page);
     await openRun(page, 'Almost made it round');
     const upright = await runInView(page, 'as opened');
 
@@ -261,12 +268,47 @@ for (const size of [
   });
 }
 
+for (const size of [
+  { width: 568, height: 320 },
+  { width: 667, height: 375 },
+]) {
+  test(`on a small phone held sideways (${size.width}x${size.height}) a run's card can be read, with the run beside it`, async ({
+    page,
+  }) => {
+    test.skip(!isPhoneLayout(page), 'This is about a phone');
+    await page.setViewportSize(size);
+    await openApp(page);
+    await loadDemo(page);
+    await openRun(page, 'Almost made it round');
+    const seen = await runInView(page, 'as opened');
+
+    // What the card says about the run can be read without scrolling: the tiles and the verdict.
+    const card = page.locator('.runcard');
+    const body = (await card.locator('.sheet-body').boundingBox())!;
+    for (const part of [card.locator('.tiles'), card.locator('.verdict')]) {
+      const box = (await part.boundingBox())!;
+      expect(box.y).toBeGreaterThanOrEqual(body.y);
+      expect(box.y + box.height).toBeLessThanOrEqual(body.y + body.height + 0.5);
+    }
+    // The card's own buttons are not under the map's.
+    const close = (await card.getByRole('button', { name: 'Close', exact: true }).boundingBox())!;
+    const hit = await page.evaluate(
+      ([x, y]) =>
+        document.elementFromPoint(x!, y!)?.closest('button')?.getAttribute('aria-label') ?? null,
+      [close.x + close.width / 2, close.y + close.height / 2],
+    );
+    expect(hit).toBe('Close');
+    // And the run is on the map beside the card, big enough to make out.
+    expect(seen.run.left).toBeGreaterThan(seen.card.right);
+    expect(seen.run.bottom - seen.run.top).toBeGreaterThan(100);
+  });
+}
+
 test('a window made smaller keeps the run in view', async ({ page }) => {
   test.skip(isPhoneLayout(page), 'This is about a window on a computer');
   await page.setViewportSize({ width: 1440, height: 900 });
   await openApp(page);
-  await page.getByRole('button', { name: 'Try it with demo runs' }).click();
-  await settled(page);
+  await loadDemo(page);
   await openRun(page, 'Almost made it round');
   const wide = await runInView(page, 'as opened');
   for (const size of [
@@ -289,8 +331,7 @@ test('a map the user has moved is left where they put it when the window changes
   test.skip(isPhoneLayout(page), 'This is about a window on a computer');
   await page.setViewportSize({ width: 1440, height: 900 });
   await openApp(page);
-  await page.getByRole('button', { name: 'Try it with demo runs' }).click();
-  await settled(page);
+  await loadDemo(page);
   await openRun(page, 'Almost made it round');
   await runInView(page, 'as opened');
   /** The zoom the map has come to rest at; null while it is still moving. */
@@ -431,8 +472,7 @@ for (const size of [
     test.skip(isPhoneLayout(page) !== size.width < 700, 'Another test covers this layout');
     await page.setViewportSize(size);
     await openApp(page);
-    await page.getByRole('button', { name: 'Try it with demo runs' }).click();
-    await settled(page);
+    await loadDemo(page);
     await openRun(page, 'Almost made it round');
     await expect(page.locator('.runcard .verdict')).toContainText('(dashed on the map)');
     await runInView(page, 'as opened');
