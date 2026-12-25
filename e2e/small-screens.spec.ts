@@ -1,5 +1,5 @@
 import { expect, test, type Locator, type Page } from '@playwright/test';
-import { dock, isPhoneLayout, openApp, openSection, subline } from './helpers';
+import { connectSlowStrava, dock, isPhoneLayout, openApp, openSection, subline } from './helpers';
 
 /*
  * Things that must fit where they are shown, on the smallest phones as on a desk: nothing cut
@@ -211,3 +211,53 @@ for (const size of [...PHONES, { width: 360, height: 640 }, DESK]) {
     await expect(mint).toHaveAttribute('aria-pressed', 'true');
   });
 }
+
+// ------------------------------------------------------------------ the progress bar
+
+/** Whether the progress bar keeps clear of the map buttons, and a press on Stop reaches Stop. */
+async function progressBar(page: Page) {
+  return page.locator('.jobbar').evaluate((bar) => {
+    const stop = bar.querySelector('button')!;
+    const s = stop.getBoundingClientRect();
+    const b = bar.getBoundingClientRect();
+    const pressed = document.elementFromPoint(s.left + s.width / 2, s.top + s.height / 2);
+    const under = [...document.querySelectorAll('.mapctl-group')]
+      .map((group) => group.getBoundingClientRect())
+      .filter(
+        (g) =>
+          g.width > 0 &&
+          g.left < b.right &&
+          b.left < g.right &&
+          g.top < b.bottom &&
+          b.top < g.bottom,
+      );
+    return {
+      clearOfTheMapButtons: under.length === 0,
+      stopCanBePressed: pressed === stop || stop.contains(pressed),
+      onScreen: b.left >= 0 && b.top >= 0 && b.right <= innerWidth && b.bottom <= innerHeight,
+    };
+  });
+}
+
+test('on a narrow phone the progress bar and its Stop button keep clear of the map buttons', async ({
+  page,
+}) => {
+  test.skip(!isPhoneLayout(page), 'This is about a phone');
+  await openDemo(page, { width: 320, height: 568 });
+  // A sync with Strava that does not end: its bar stays up.
+  const strava = await connectSlowStrava(page);
+  const bar = page.locator('.jobbar');
+  const fine = { clearOfTheMapButtons: true, stopCanBePressed: true, onScreen: true };
+
+  // With nothing open, all the map buttons stand beside it.
+  const sheet = page.locator('.sheet');
+  if (await sheet.count()) await sheet.getByRole('button', { name: 'Close', exact: true }).click();
+  await expect(sheet).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Show the routes of my runs' })).toBeVisible();
+  expect(await progressBar(page), 'nothing open').toEqual(fine);
+
+  // And Stop stops it.
+  await bar.getByRole('button', { name: 'Stop' }).click();
+  await expect(bar).toHaveCount(0);
+  strava.answer();
+});

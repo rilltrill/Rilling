@@ -319,6 +319,14 @@ code {
   font-size: 13px;
 }
 
+/* On a phone the map buttons stand beside it. Like the headline it stops short of them: at full
+   width its Stop button lay under one of them on a narrow phone. */
+@media (max-width: 699px) {
+  .jobbar {
+    width: min(100% - 58px, 340px);
+  }
+}
+
 .jobbar-text {
   display: flex;
   align-items: center;
