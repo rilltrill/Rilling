@@ -648,8 +648,12 @@ code {
 
 /* On a low screen the banner about new ground took most of what was left for an open sheet or
    card (the sheet came out 26 px high on a screen of 320). It gives way to them and is back when
-   they are closed: its seconds do not run meanwhile (GainBanner.tsx, which names this height). */
-@media (max-height: 520px) {
+   they are closed: its seconds do not run meanwhile (GainBanner.tsx, which names this condition
+   too).
+   On touch screens only, which is what such a low screen is: a phone, small or held sideways. In
+   a low window on a computer the panel is left open for as long as the user likes, also when
+   runs have just been added through it, and the banner would not be seen at all. */
+@media (max-height: 520px) and (hover: none), (max-height: 520px) and (pointer: coarse) {
   .sheet-open .gain,
   .card-open .gain {
     display: none;

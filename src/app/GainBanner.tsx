@@ -6,10 +6,12 @@ import { IconClose } from './icons';
 import { gainRunsText } from './runsList';
 
 /**
- * A screen so low that the banner gives way to an open sheet or card: the style sheet hides it
- * there (`.gain` under this same height in app.css), or nothing of the sheet could be read.
+ * A touch screen so low that the banner gives way to an open sheet or card: the style sheet hides
+ * it there (`.gain` under this same condition in app.css), or nothing of the sheet could be read.
+ * Not a low window on a computer, where the banner shows above a panel as on any other.
  */
-const LOW_SCREEN = '(max-height: 520px)';
+const LOW_SCREEN =
+  '(max-height: 520px) and (hover: none), (max-height: 520px) and (pointer: coarse)';
 
 function useLowScreen(): boolean {
   return useSyncExternalStore(

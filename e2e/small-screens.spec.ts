@@ -383,6 +383,30 @@ test('on a phone held sideways the banner about new ground waits until the sheet
   await expect(banner).toHaveCount(0, { timeout: 8_000 });
 });
 
+test('in a low window on a computer the banner about new ground shows above the open panel, and has its time', async ({
+  page,
+}) => {
+  test.skip(isPhoneLayout(page), 'This is about a window on a computer');
+  await page.setViewportSize({ width: 1280, height: 500 });
+  await openApp(page);
+  await importFiles(page, [
+    gpxFile({ lat: 51.5, lon: -0.12, sizeM: 400, start: '2026-04-03T07:00:00Z' }),
+  ]);
+  await expect(subline(page)).toHaveText('1 loop from 1 run', { timeout: 30_000 });
+  await settled(page);
+  // On a computer the panel the runs were added through stays open. The banner does not wait
+  // for it to be closed, as it does on a low phone: it might never be.
+  const panel = page.locator('.sheet');
+  await expect(panel.getByRole('heading', { name: 'Add runs', exact: true })).toBeVisible();
+  const banner = page.locator('.gain');
+  await expect(banner).toBeVisible();
+  await expect(banner).toContainText('of new ground');
+  expect((await boxOf(banner)).bottom).toBeLessThanOrEqual((await boxOf(panel)).top);
+  // Its 14 seconds run while the panel is open, and then it goes.
+  await expect(banner).toHaveCount(0, { timeout: 20_000 });
+  await expect(panel).toBeVisible();
+});
+
 // ------------------------------------------------------------------ the progress bar
 
 /** Whether the progress bar keeps clear of the map buttons, and a press on Stop reaches Stop. */
