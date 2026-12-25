@@ -130,13 +130,20 @@ export function loadAll(): Promise<{ activities: Activity[]; loops: ActivityLoop
   });
 }
 
-/** Store and delete in one transaction, so an interrupted import never leaves half a merge. */
+/**
+ * Store and delete in one transaction, so an interrupted import never leaves half a merge.
+ *
+ * `update` holds runs that were stored before and are stored again as they now stand (a choice
+ * was made about them). They are written only where storage still holds the run: another tab
+ * may have deleted it since this one last read, and then it stays deleted.
+ */
 export async function writeActivities(
   put: readonly Activity[],
   remove: readonly string[] = [],
   loops: readonly ActivityLoops[] = [],
+  update: readonly Activity[] = [],
 ): Promise<void> {
-  if (!put.length && !remove.length && !loops.length) return;
+  if (!put.length && !remove.length && !loops.length && !update.length) return;
   await withDb(async (d) => {
     const tx = d.transaction(['activities', 'loops'], 'readwrite');
     quiet(tx.done); // a request that throws leaves `done` unawaited
@@ -147,6 +154,9 @@ export async function writeActivities(
       quiet(l.delete(id));
     }
     for (const activity of put) quiet(a.put(activity));
+    for (const activity of update) {
+      if ((await a.getKey(activity.id)) !== undefined) quiet(a.put(activity));
+    }
     for (const loop of loops) quiet(l.put(loop));
     await tx.done;
   });
@@ -205,6 +215,53 @@ export function resave(
     for (const activity of held.activities) quiet(a.put(activity));
     for (const loop of held.loops) quiet(l.put(loop));
     for (const [key, value] of Object.entries(held.kv)) quiet(kv.put(value, key));
+    await tx.done;
+  });
+}
+
+/**
+ * Make good what writes that failed should have stored, and nothing else: unlike `resave` this
+ * does not put the page's picture over what is stored, which another tab may have changed since
+ * this one read it. One transaction, so either all of it is settled or none.
+ *
+ *  - `put` are runs to store whatever storage holds; `update` are stored only where storage
+ *    still holds the run (see `writeActivities`).
+ *  - `loops` are stored for runs that storage holds once the runs above are in.
+ *  - `kv` brings a stored record up to date on the strength of what it holds now, and of which
+ *    of the runs in `ask` storage holds once the runs above are in.
+ */
+export function mend(owed: {
+  remove: readonly string[];
+  put: readonly Activity[];
+  update: readonly Activity[];
+  loops: readonly ActivityLoops[];
+  kv: Readonly<Record<string, (stored: unknown, held: ReadonlySet<string>) => unknown>>;
+  ask?: readonly string[];
+}): Promise<void> {
+  return withDb(async (d) => {
+    const tx = d.transaction(['activities', 'loops', 'kv'], 'readwrite');
+    quiet(tx.done); // a request that throws leaves `done` unawaited
+    const a = tx.objectStore('activities');
+    const l = tx.objectStore('loops');
+    const kv = tx.objectStore('kv');
+    for (const id of owed.remove) {
+      quiet(a.delete(id));
+      quiet(l.delete(id));
+    }
+    for (const activity of owed.put) quiet(a.put(activity));
+    for (const activity of owed.update) {
+      if ((await a.getKey(activity.id)) !== undefined) quiet(a.put(activity));
+    }
+    for (const loop of owed.loops) {
+      if ((await a.getKey(loop.activityId)) !== undefined) quiet(l.put(loop));
+    }
+    const held = new Set<string>();
+    for (const id of owed.ask ?? []) {
+      if ((await a.getKey(id)) !== undefined) held.add(id);
+    }
+    for (const [key, change] of Object.entries(owed.kv)) {
+      quiet(kv.put(change(await kv.get(key), held), key));
+    }
     await tx.done;
   });
 }

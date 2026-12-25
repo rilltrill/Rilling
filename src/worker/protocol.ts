@@ -28,6 +28,11 @@ export type ExistingActivity = ActivityLite & {
    * out, whatever its detail and whichever cleaner made it: nothing replaces a deletion.
    */
   removed?: true;
+  /**
+   * Fetched by a source that reads by itself, at a time when the page could not know which runs
+   * had been deleted (see `ImportSummary.met`).
+   */
+  unasked?: true;
 };
 
 /** A territory input plus the cache key of its loops, so the worker can tell what changed. */
@@ -140,6 +145,12 @@ export interface ImportSummary {
   /** Activities that had no usable GPS route (treadmill runs and the like). */
   withoutRoute: number;
   cancelled: boolean;
+  /**
+   * The `unasked` runs of which a copy arrived and was left out as a duplicate. When the copy was
+   * a file the user imported, the run is now here because the user wants it. Not part of the
+   * report: it is for the page's own bookkeeping.
+   */
+  met?: string[];
 }
 
 export type WorkerResult =

@@ -32,6 +32,7 @@ import {
   kvGet,
   kvSet,
   kvUpdate,
+  mend,
   resave,
   loadAll,
   requestPersistence,
@@ -93,7 +94,10 @@ function deletedAsRun(id: string, note: DeletedRun): ActivityLite {
   return { id, ...run, trackDetail: 'full', importedAt: 0 };
 }
 
-let decisions: Record<string, Decision> = {};
+/** The notes kept about runs, by run. */
+type Notes = Record<string, Decision>;
+
+let decisions: Notes = {};
 let cancelCurrent: (() => void) | null = null;
 let focusSeq = 1;
 
@@ -114,8 +118,83 @@ export function isCounted(activity: Activity, settings: Settings): boolean {
   return !activity.excluded && settings.countedSports.includes(activity.sport);
 }
 
-/** What storage is missing, or still wrongly holds, because a write to it failed. */
-const unsaved = { any: false, removed: new Set<string>(), cleared: false };
+/**
+ * What storage is missing, or still wrongly holds, because a write to it failed. Kept run by run
+ * and note by note: making it good writes these and nothing else, because whatever else the page
+ * shows may be older than what another tab has stored since (a run deleted there, say).
+ */
+const unsaved = {
+  any: false,
+  /** Runs to store as the page has them; true for one to store only if storage still holds it. */
+  runs: new Map<string, boolean>(),
+  /** Runs whose loops are to be stored. */
+  loops: new Set<string>(),
+  /** Runs whose note is to be made what the page has (see `layNote` for the two marks). */
+  notes: new Map<string, NoteMarks>(),
+  /** Sources whose deleted runs are to be forgotten (see `forgetDeletedRuns`). */
+  forgot: new Set<string>(),
+  /** Runs that storage still holds and the page has deleted. */
+  removed: new Set<string>(),
+  /** "Delete all runs" was used and storage has not been emptied. */
+  cleared: false,
+};
+
+/** How a note this tab writes stands to what storage holds about the same run. */
+interface NoteMarks {
+  /** It came with a backup file: whatever is stored about the run stays. */
+  yields: boolean;
+  /** This tab dropped the run's note (the run is back on purpose): a stored "deleted" goes. */
+  back: boolean;
+  /**
+   * It is a choice about one of the user's own runs on this page, and is noted only where
+   * storage still holds that run (see `layNote`).
+   */
+  withRun: boolean;
+}
+
+/** What one write to the database changes, so that it can be made good if it fails. */
+interface Change {
+  /** The runs it deletes ('all' for everything). */
+  removes?: readonly string[] | 'all';
+  /** The runs it takes out because a better copy of the same run is put in. */
+  replaced?: readonly string[];
+  /** The runs it stores: new ones, and better copies. */
+  puts?: readonly string[];
+  /** The runs it stores again as they now stand, where storage still holds them. */
+  changed?: readonly string[];
+  /** The runs whose loops it stores. */
+  loops?: readonly string[];
+  /** The runs whose notes it changes. */
+  notes?: ReadonlyMap<string, NoteMarks>;
+  /** The sources whose deleted runs it forgets. */
+  forgot?: readonly string[];
+}
+
+/** Keep in mind what a write that failed should have changed. */
+function owe(change: Change): void {
+  unsaved.any = true;
+  // Not everything is saved any more: see `sayOnceRead`.
+  sayWhenRead = false;
+  if (change.removes === 'all') {
+    unsaved.cleared = true;
+    unsaved.removed.clear();
+  } else {
+    for (const id of change.removes ?? []) unsaved.removed.add(id);
+  }
+  for (const id of change.replaced ?? []) unsaved.removed.add(id);
+  for (const id of change.puts ?? []) unsaved.runs.set(id, false);
+  for (const id of change.changed ?? []) if (!unsaved.runs.has(id)) unsaved.runs.set(id, true);
+  for (const id of change.loops ?? []) unsaved.loops.add(id);
+  for (const [id, marks] of change.notes ?? []) {
+    const owed = unsaved.notes.get(id);
+    unsaved.notes.set(id, {
+      yields: marks.yields && (owed?.yields ?? true),
+      back: marks.back || (owed?.back ?? false),
+      withRun: marks.withRun && (owed?.withRun ?? true),
+    });
+  }
+  for (const source of change.forgot ?? []) unsaved.forgot.add(source);
+}
 
 /**
  * True once what is stored has been read into the page. Until then (storage could not be opened
@@ -155,6 +234,13 @@ const meanwhile = {
   forgotDeleted: new Set<string>(),
   /** "Delete all runs" was used while Strava was connected, so its runs come back. */
   syncedReturn: false,
+  /**
+   * Set when a backup was restored onto a page without runs: its settings are in use, as in an
+   * empty app, but on trial. They are stored only once the app is known to have been empty, and
+   * give way to the stored ones if it was not. `emptied` says that "Delete all runs" had been
+   * used before the restore, so that the app was empty whatever is stored.
+   */
+  settingsOnTrial: null as { emptied: boolean } | null,
 };
 
 /**
@@ -178,39 +264,28 @@ function arrivedMeanwhile(id: string, replaces: string | undefined, unasked: boo
 
 /**
  * Write to the database, but never let a storage failure take the app down: the session carries on
- * in memory and the user is told that nothing is being saved. `removes` names the runs the write
- * deletes ('all' for everything) and `replaced` those it takes out because a better copy of the
- * same run is put in, so that a failed deletion can be made good later.
+ * in memory and the user is told that nothing is being saved. `change` says what the write
+ * changes, so that exactly that can be made good later if it fails (see `catchUp`).
  */
-async function persist(
-  write: () => Promise<void>,
-  removes: readonly string[] | 'all' = [],
-  replaced: readonly string[] = [],
-): Promise<void> {
+async function persist(write: () => Promise<void>, change: Change): Promise<void> {
   changesHere++;
-  const owe = (ids: readonly string[] | 'all') => {
-    unsaved.any = true;
-    if (ids === 'all') {
-      unsaved.cleared = true;
-      unsaved.removed.clear();
-    } else {
-      for (const id of ids) unsaved.removed.add(id);
-    }
-  };
   if (!loaded) {
     // Nothing is written before the stored library has been read: this change stays owed, and
-    // is saved with everything else once reading works (see `adoptStored`). A copy that gave
-    // way to a better one is not owed as a deletion: what is stored under its name is the same
-    // run, and is merged with the copy on the page like any other.
-    owe(removes);
+    // is saved with everything else once reading works (see `adoptStored`). Only what it
+    // deletes is kept in mind, for the merge. A copy that gave way to a better one is not owed
+    // as a deletion: what is stored under its name is the same run, and is merged with the copy
+    // on the page like any other.
+    owe({ removes: change.removes ?? [] });
     await catchUp();
     return;
   }
+  const puts = change.puts ?? [];
+  for (const id of puts) beingPut.set(id, (beingPut.get(id) ?? 0) + 1);
   try {
     await write();
   } catch (err) {
     console.error('Storage write failed', err);
-    owe(removes === 'all' ? removes : [...removes, ...replaced]);
+    owe(change);
     warnStorage(
       err,
       isNative()
@@ -218,6 +293,12 @@ async function persist(
         : 'Your browser refused to save data (storage full or private browsing). Runs added now will be gone when this tab closes.',
     );
     return;
+  } finally {
+    for (const id of puts) {
+      const left = (beingPut.get(id) ?? 1) - 1;
+      if (left > 0) beingPut.set(id, left);
+      else beingPut.delete(id);
+    }
   }
   announceChange();
   if (unsaved.any) void catchUp();
@@ -234,12 +315,44 @@ function warnStorage(err: unknown, text: string): void {
 }
 
 let catchingUp = false;
+/** Settled when the pass of `catchUp` that is under way, if any, has ended. */
+let passEnded: Promise<void> = Promise.resolve();
+/** What the pass under way is writing: off the books, and not yet known to be stored. */
+let settling: Pick<typeof unsaved, 'runs' | 'notes' | 'forgot'> | null = null;
+
+/**
+ * Whether this tab has itself dropped the "deleted" note about a run (the run was put back on
+ * purpose, or its source's deleted runs were forgotten) and storage may not know yet.
+ */
+function droppedHere(id: string): boolean {
+  const source = id.slice(0, id.indexOf(':'));
+  return [unsaved, settling].some(
+    (owed) => owed?.notes.get(id)?.back === true || owed?.forgot.has(source) === true,
+  );
+}
+
+/** Runs that a write under way is storing for the first time, and how many writes are. */
+const beingPut = new Map<string, number>();
+
+/**
+ * Whether a run on this page may not be in storage yet for a reason of this tab's own: its
+ * first save is under way, or failed and is owed.
+ */
+function putOwed(id: string): boolean {
+  return beingPut.has(id) || [unsaved, settling].some((owed) => owed?.runs.get(id) === false);
+}
 
 /**
  * After a failed write the database lacks things the page shows, and would go on lacking them even
  * once writes work again (space was freed, say): only what changes from then on would be saved,
  * and the rest would be gone at the next visit without a word. So the first write that succeeds
- * again is followed by saving everything the page holds.
+ * again is followed by saving what the failed ones should have.
+ *
+ * Only that, as a rule: this tab's picture of the rest may be out of date, and written whole it
+ * would bring back a run that another tab has deleted since and wipe the note that it was. That
+ * goes as well for a page that has just been merged with what is stored (the stored library was
+ * read late): what the merge changed is owed, run by run (see `oweMerge`). The whole page is
+ * written only after "Delete all runs", which goes for every tab.
  */
 async function catchUp(): Promise<void> {
   if (catchingUp) return;
@@ -250,38 +363,146 @@ async function catchUp(): Promise<void> {
     return;
   }
   catchingUp = true;
+  let ended = (): void => undefined;
+  passEnded = new Promise<void>((resolve) => (ended = resolve));
   const adopting = !loaded;
   try {
     // Put off when a job began while storage was being read: it is done after the job.
     if (adopting && !(await adoptStored())) return;
     const s = getState();
-    const removed = [...unsaved.removed];
-    const cleared = unsaved.cleared;
-    await resave(
-      { activities: s.activities, loops: [...s.loops.values()], kv: { decisions } },
-      removed,
-      cleared,
-    );
-    // Only what this pass covered is settled; a write may have failed while it ran.
-    for (const id of removed) unsaved.removed.delete(id);
-    if (cleared) unsaved.cleared = false;
-    if (!unsaved.removed.size && !unsaved.cleared) {
+    // What this pass covers is taken off the books now: a write that fails while it runs is
+    // owed afresh, and is not settled by it.
+    const owed = {
+      cleared: unsaved.cleared,
+      removed: unsaved.removed,
+      runs: unsaved.runs,
+      loops: unsaved.loops,
+      notes: unsaved.notes,
+      forgot: unsaved.forgot,
+    };
+    unsaved.cleared = false;
+    unsaved.removed = new Set();
+    unsaved.runs = new Map();
+    unsaved.loops = new Set();
+    unsaved.notes = new Map();
+    unsaved.forgot = new Set();
+    settling = owed;
+    const whole = owed.cleared;
+    try {
+      if (whole) {
+        await resave(
+          { activities: s.activities, loops: [...s.loops.values()], kv: { decisions } },
+          [...owed.removed],
+          owed.cleared,
+        );
+      } else {
+        const here = new Map(s.activities.map((a) => [a.id, a]));
+        const runsOwed = [...owed.runs].flatMap(([id, ifStored]) => {
+          const run = here.get(id);
+          return run ? [{ run, ifStored }] : [];
+        });
+        const mine = decisions;
+        const noted = new Map(
+          [...owed.notes].map(([id, marks]) => [id, { marks, note: mine[id] }]),
+        );
+        await mend({
+          // A run that is on the page again was put back since: its deletion is not owed.
+          remove: [...owed.removed].filter((id) => !here.has(id)),
+          put: runsOwed.filter((r) => !r.ifStored).map((r) => r.run),
+          update: runsOwed.filter((r) => r.ifStored).map((r) => r.run),
+          loops: [...owed.loops].flatMap((id) => {
+            const found = here.has(id) ? s.loops.get(id) : undefined;
+            return found ? [found] : [];
+          }),
+          // A choice about a run is noted only where the run is, once the runs above are in.
+          ask: [...owed.notes].flatMap(([id, marks]) => (marks.withRun ? [id] : [])),
+          kv:
+            noted.size || owed.forgot.size
+              ? {
+                  decisions: (stored, held) => {
+                    const notes = stored && typeof stored === 'object' ? (stored as Notes) : {};
+                    const next = owed.forgot.size
+                      ? withoutDeleted(notes, owed.forgot)
+                      : { ...notes };
+                    // A deletion this tab knows of was noted after it forgot the others.
+                    for (const [id, d] of Object.entries(notes)) {
+                      if (d.removed && mine[id]?.removed) next[id] = d;
+                    }
+                    for (const [id, { marks, note }] of noted)
+                      layNote(next, id, note ?? null, marks, held);
+                    return next;
+                  },
+                }
+              : {},
+        });
+      }
+    } catch (err) {
+      // Nothing of it was stored (one transaction): all of it is owed still.
+      unsaved.cleared ||= owed.cleared;
+      owe({
+        removes: [...owed.removed],
+        puts: [...owed.runs].flatMap(([id, ifStored]) => (ifStored ? [] : [id])),
+        changed: [...owed.runs].flatMap(([id, ifStored]) => (ifStored ? [id] : [])),
+        loops: [...owed.loops],
+        notes: owed.notes,
+        forgot: [...owed.forgot],
+      });
+      throw err;
+    } finally {
+      settling = null;
+    }
+    if (
+      !unsaved.cleared &&
+      !unsaved.removed.size &&
+      !unsaved.runs.size &&
+      !unsaved.loops.size &&
+      !unsaved.notes.size &&
+      !unsaved.forgot.size
+    ) {
       unsaved.any = false;
       storageWarned = false;
       setState({ storageError: null });
-      toast('Storage is working again. Everything you see here is saved.', 'success');
       announceChange();
+      // The whole page was written just now: what it shows is what is stored. When only this
+      // tab's own changes were written, the page may be behind: see `sayOnceRead`.
+      if (whole) toast(STORAGE_WORKS, 'success');
+      else await sayOnceRead();
     }
   } catch (err) {
     console.error('Storage is still not taking everything', err);
   } finally {
     catchingUp = false;
+    ended();
     if (adopting && loaded) {
       // The stored runs are on the page now, whether or not saving worked just now: the map
       // has to show them, and from here on this tab is one of those that share the database.
       listenToOtherTabs();
       void refreshTerritory();
     }
+  }
+}
+
+const STORAGE_WORKS = 'Storage is working again. Everything you see here is saved.';
+
+/**
+ * Set when saving works again and the sentence that says so is still owed: it speaks of what
+ * the page shows, so it waits until the page has been read from storage again.
+ */
+let sayWhenRead = false;
+
+/**
+ * Saving works again, and what this tab owed is stored. If another tab stored something while
+ * this one could not save (and so did not read), the page is behind: a run deleted there is
+ * still shown here. So the page is read again first, now or as soon as this tab rests, and
+ * "Everything you see here is saved" is said of the page as it is then (see `reloadFromStorage`).
+ */
+async function sayOnceRead(): Promise<void> {
+  sayWhenRead = true;
+  if (isBusy() || refreshing) {
+    reloadWanted = true;
+    scheduleReload(600);
+  } else {
+    await reloadFromStorage();
   }
 }
 
@@ -320,6 +541,22 @@ async function adoptStored(): Promise<boolean> {
     adoptWhenIdle();
     return false;
   }
+  /** The backup's settings gave way to the stored ones just now, and what counts changed. */
+  let countsAnew = false;
+  let ownSettingsBack = false;
+  if (meanwhile.settingsOnTrial) {
+    // A backup's settings come along only into an empty app. Now it is known whether the app
+    // was one when the backup was restored: if so they are stored, and if not the stored ones
+    // are back in use, with whatever the user changed by hand since.
+    if (meanwhile.settingsOnTrial.emptied || !stored.activities.length) {
+      saveSettings(getState().settings);
+    } else {
+      const onTrial = JSON.stringify(getState().settings);
+      countsAnew = adoptSettings();
+      ownSettingsBack = JSON.stringify(getState().settings) !== onTrial;
+    }
+    meanwhile.settingsOnTrial = null;
+  }
   const s = getState();
   const params = s.settings.loopParams;
   const byId = new Map<string, Activity>();
@@ -347,6 +584,12 @@ async function adoptStored(): Promise<boolean> {
       const found = s.loops.get(mine.id);
       if (found && found.key === loopCacheKey(next, params)) loops.set(next.id, found);
     }
+    // For a run that is still away, what the user chose by hand before "Delete all" goes on
+    // top of the stored note: the page's own note knew nothing of what was stored.
+    for (const [id, choice] of meanwhile.choices) {
+      const d = kept[id];
+      if (d && !byId.has(id)) notes[id] = noteWithChoice(d, choice);
+    }
   } else {
     const before = meanwhile.forgotDeleted.size
       ? withoutDeleted(storedDecisions, meanwhile.forgotDeleted)
@@ -371,34 +614,74 @@ async function adoptStored(): Promise<boolean> {
       byId.set(a.id, a);
     }
     for (const l of stored.loops) if (byId.has(l.activityId)) loops.set(l.activityId, l);
+    // A backup restored meanwhile noted its choices by run, also for runs the page did not
+    // hold under that name: it held another copy of the run (the same workout as Apple Health
+    // or the watch's file gave it), or none. As at any restore, such a note holds for the
+    // stored run of that name when nothing was decided about it here (see `restoreBackup`).
+    // What the user chose by hand since goes on top of it, further down.
+    const given = new Set<string>();
+    for (const [id, d] of Object.entries(decisions)) {
+      if (d.removed || !Object.keys(d).length || id in before || meanwhile.choices.has(id))
+        continue;
+      const run = byId.get(id);
+      if (!run || Object.keys(decisionOf(run)).length) continue;
+      const chosen = withAdded(run, d);
+      byId.set(id, chosen);
+      given.add(id);
+      if (loops.get(id)?.key !== loopCacheKey(chosen, params)) loops.delete(id);
+    }
     const known = [...byId.values()].map(toLite);
     for (const mine of s.activities) {
       const lite = toLite(mine);
-      if (
-        meanwhile.unasked.has(mine.id) &&
-        deletedBefore.some((gone) => gone.id === mine.id || isSameRun(gone, lite))
-      ) {
+      const deleted = deletedBefore.filter((gone) => gone.id === mine.id || isSameRun(gone, lite));
+      if (meanwhile.unasked.has(mine.id)) {
         // Fetched by a sync that could not know the run had been deleted: left out now, as a
         // sync leaves it out when the page knows.
-        continue;
+        if (deleted.length) continue;
+      } else {
+        // Put here by the user, so no longer a deleted run: also not under the name it had when
+        // it was deleted (its file then, the same workout from Apple Health now).
+        for (const gone of deleted) if (notes[gone.id] === before[gone.id]) delete notes[gone.id];
       }
       const choice = meanwhile.choices.get(mine.id);
       const same = byId.get(mine.id);
+      // What the page's copy carries and the user did not choose by hand came with a backup. A
+      // backup gives its choices to a run about which nothing was decided here, and to no other
+      // (see `restoreBackup`): so they hold for a stored run that has no note, under its own
+      // name or the page copy's, and carries no choice itself (but for one given it just now).
+      // They are the backup's notes: a choice that its copy of the run carries without a note
+      // of it is not passed on to a run that is here, as at a restore with storage working.
+      const noted = decisions[mine.id];
+      const brought = noted && !noted.removed ? decisionOf(mine) : {};
+      const undecided = (storedCopy: Activity) =>
+        !(storedCopy.id in before) &&
+        !(mine.id in before) &&
+        (given.has(storedCopy.id) || !Object.keys(decisionOf(storedCopy)).length);
       let next: Activity;
       if (same && mine.cachedAt !== undefined && same.cachedAt !== undefined) {
         // A synced run fetched afresh: the new copy, as a sync would have refreshed it in place.
         next = { ...withChoicesOf(mine, same), importedAt: same.importedAt };
+        if (undecided(same)) next = withAdded(next, brought);
       } else {
         const decision = mergeDecision(lite, known);
         if (decision.action === 'skip') {
-          // The stored copy is as good and stays. Only what the user chose about the run on the
-          // page is taken over from here.
+          // The stored copy is as good and stays. Taken over from the page are what the user
+          // chose about the run by hand, and what a backup says about a run nobody decided about.
           const kept = byId.get(decision.existingId);
-          if (!kept || !choice) continue;
-          next = kept;
+          if (!kept) continue;
+          const takes = kept.id === mine.id && Object.keys(brought).length > 0 && undecided(kept);
+          if (!takes && !choice) continue;
+          next = takes ? withAdded(kept, brought) : kept;
         } else if (decision.action === 'replace') {
           const old = byId.get(decision.existingId);
-          next = old ? withChoicesOf(mine, old) : mine;
+          if (!old) next = mine;
+          else if (undecided(old)) next = withAdded(withChoicesOf(mine, old), brought);
+          else {
+            next = withChoicesOf(mine, old);
+            // What was decided about the stored copy goes with the run to its new name, also
+            // when it was to take a choice back (noted as that below, see `agreeing`).
+            if (!(mine.id in notes)) notes[mine.id] = {};
+          }
           if (old && old.id !== mine.id) {
             byId.delete(old.id);
             loops.delete(old.id);
@@ -428,14 +711,40 @@ async function adoptStored(): Promise<boolean> {
   }
 
   decisions = agreeing(notes, byId.values());
+  /** Still here, and counting as it did on the page. */
+  const asItWas = (mine: Activity): boolean => {
+    const now = byId.get(mine.id);
+    return (
+      !!now &&
+      !now.excluded === !mine.excluded &&
+      !now.forceClose === !mine.forceClose &&
+      now.sport === mine.sport
+    );
+  };
   setState({
     activities: sortActivities([...byId.values()]),
     loops,
     selectedId: s.selectedId !== null && byId.has(s.selectedId) ? s.selectedId : null,
-    // "New ground" was said of a page that did not know the stored runs: it may not be new.
-    gain: unsaved.cleared || !stored.activities.length ? s.gain : null,
+    // "New ground" was said of a page that did not know the stored runs. It stays up only when
+    // it is still true: nothing was stored, no run of the page was left out just now (one
+    // deleted before) or counts differently (set aside before it was cleared, say), and the
+    // settings it was worked out under are the ones still in use.
+    gain:
+      (unsaved.cleared || !stored.activities.length) && !countsAnew && s.activities.every(asItWas)
+        ? s.gain
+        : null,
   });
+  if (ownSettingsBack) {
+    // The map and the lists change under the user's eyes: say why.
+    toast(
+      'Runs were already stored on this device, so its own settings are in use again, not the backup’s.',
+      'info',
+      10_000,
+    );
+  }
   loaded = true;
+  // The page is now the stored library with this session merged in, and none of that is saved.
+  if (!unsaved.cleared) oweMerge(stored, storedDecisions);
   meanwhile.choices.clear();
   meanwhile.unasked.clear();
   meanwhile.forgotDeleted.clear();
@@ -444,10 +753,49 @@ async function adoptStored(): Promise<boolean> {
 }
 
 /**
+ * The page has just been merged with what was read from storage (see `adoptStored`): owe what
+ * the merge changed against what was read, and nothing else. The rest of the page is what is
+ * stored already, or was a moment ago: written again, it would undo whatever another tab stores
+ * between the read and the save. That can be a long while when the first save fails.
+ *
+ * After "Delete all runs" there is nothing to compare with: the whole page is written then.
+ */
+function oweMerge(
+  stored: { activities: readonly Activity[]; loops: readonly ActivityLoops[] },
+  storedNotes: Readonly<Record<string, Decision>>,
+): void {
+  const s = getState();
+  const was = new Map(stored.activities.map((a) => [a.id, a]));
+  const here = new Map(s.activities.map((a) => [a.id, a]));
+  const loopsWere = new Map(stored.loops.map((l) => [l.activityId, l]));
+  // Told apart by identity: a stored run or its loops that the merge left alone is the very
+  // object that was read.
+  const fresh = s.activities.filter((a) => !was.has(a.id));
+  const altered = s.activities.filter((a) => was.has(a.id) && was.get(a.id) !== a);
+  const notes = new Map<string, NoteMarks>();
+  for (const id of new Set([...Object.keys(storedNotes), ...Object.keys(decisions)])) {
+    const before = storedNotes[id];
+    const now = decisions[id];
+    if (JSON.stringify(before) === JSON.stringify(now)) continue;
+    // Where the merge took "deleted" off a run, the run is back on purpose (see `layNote`).
+    notes.set(id, { yields: false, back: !!before?.removed && !now?.removed, withRun: false });
+  }
+  owe({
+    removes: stored.activities.filter((a) => !here.has(a.id)).map((a) => a.id),
+    puts: fresh.map((a) => a.id),
+    changed: altered.map((a) => a.id),
+    loops: [...s.loops].flatMap(([id, l]) => (loopsWere.get(id) !== l ? [id] : [])),
+    notes,
+    forgot: [...meanwhile.forgotDeleted],
+  });
+}
+
+/**
  * The notes of this session laid over the stored ones. What the user decided here by hand is
  * the newer word. What merely came with a backup file gives way to what is stored, as at any
- * restore. And a deletion noted before is not overruled by a choice: only by the run itself, put
- * back on the page on purpose (see `agreeing`).
+ * restore, and holds where nothing is stored about the run (for the run itself, see `brought`
+ * in `adoptStored`). And a deletion noted before is not overruled by a choice: only by the run
+ * itself, put back on the page on purpose (see `agreeing`).
  */
 function notesOver(before: Readonly<Record<string, Decision>>): Record<string, Decision> {
   const out = { ...before };
@@ -464,18 +812,16 @@ export async function retrySaving(): Promise<boolean> {
   // Never read: what is stored is brought in first, and only then is anything written.
   if (!loaded) unsaved.any = true;
   if (!unsaved.any) {
-    // Nothing failed to be written (storage could not be opened at all, say): see whether it can now.
+    // Nothing failed to be written: see whether storage takes a write now. One that changes
+    // nothing, since nothing is owed and this tab's picture may be older than what is stored.
     try {
-      const s = getState();
-      await resave(
-        { activities: s.activities, loops: [...s.loops.values()], kv: { decisions } },
-        [],
-        false,
+      await kvUpdate<Notes>('decisions', (stored) =>
+        stored && typeof stored === 'object' ? stored : {},
       );
       storageWarned = false;
       setState({ storageError: null });
-      toast('Storage is working again. Everything you see here is saved.', 'success');
       announceChange();
+      await sayOnceRead();
       return true;
     } catch (err) {
       setState({ storageError: message(err) });
@@ -483,7 +829,10 @@ export async function retrySaving(): Promise<boolean> {
       return false;
     }
   }
-  await catchUp();
+  // A pass that began before this press, while storage still refused perhaps, says nothing
+  // about now: it is waited for, and if it left anything unsaved this press tries afresh.
+  await passEnded;
+  if (unsaved.any) await catchUp();
   const whole = !unsaved.any;
   if (whole) return true;
   if (!loaded && isBusy()) {
@@ -566,12 +915,21 @@ function scheduleReload(delayMs: number): void {
       scheduleReload(1500);
       return;
     }
-    reloadWanted = false;
     void reloadFromStorage();
   }, delayMs);
 }
 
+/** How long to wait before storage is read again after a read that failed: longer each time. */
+let rereadMs = 1500;
+
+/**
+ * Put what is stored on the page in place of what the page holds. When it could not be done
+ * (the read failed, or this tab was at work meanwhile) it is tried again by itself, later.
+ */
 async function reloadFromStorage(): Promise<void> {
+  // This read answers every wish for one made up to now. One that comes while it runs (the
+  // other tab stores something more) is for a later read.
+  reloadWanted = false;
   // What the other tab stored was worked out under its settings: go by the same ones.
   adoptSettings();
   const before = changesHere;
@@ -579,9 +937,15 @@ async function reloadFromStorage(): Promise<void> {
   try {
     stored = await readStored();
   } catch (err) {
-    console.error('Could not read what another tab stored', err);
+    console.error('Could not read what is stored', err);
+    // The page stays as it is, perhaps behind what is stored: nothing is said about it, and
+    // the read is tried again.
+    reloadWanted = true;
+    scheduleReload(rereadMs);
+    rereadMs = Math.min(rereadMs * 2, 60_000);
     return;
   }
+  rereadMs = 1500;
   if (changesHere !== before || isBusy() || refreshing || unsaved.any) {
     // Something was done in this tab while storage was being read (a run set aside, an import
     // begun). What was read may lack it, and put on the page it would undo it there. It is
@@ -591,7 +955,16 @@ async function reloadFromStorage(): Promise<void> {
     return;
   }
   showStored(stored);
-  await refreshTerritory();
+  // Not waited for: with many runs it can take long, and no caller depends on it. The sentence
+  // does: the map and the figures above it are part of what the user sees, and they show a run
+  // that is gone until the territory has been worked out without it. If another read is wanted
+  // by then, that one says it.
+  void refreshTerritory().then(() => {
+    if (!sayWhenRead || reloadWanted) return;
+    if (signatureOf(territoryInputs()) !== territorySignature) return;
+    sayWhenRead = false;
+    toast(STORAGE_WORKS, 'success');
+  });
 }
 
 function existing(
@@ -607,6 +980,8 @@ function existing(
     if (a.excluded) e.excluded = true;
     if (a.forceClose) e.forceClose = true;
     if (a.sportEdited) e.userSport = a.sport;
+    // So that an import says when one of its files is a copy of such a run (see `runIngest`).
+    if (meanwhile.unasked.has(a.id)) e.unasked = true;
     return e;
   });
   if (withDeleted) {
@@ -641,22 +1016,64 @@ function unmarkDeleted(ids: readonly string[]): void {
  * also leave alone whatever storage already holds about the same run.
  */
 function noteDecisions(changes: Readonly<Record<string, Decision | null>>, yielding = false): void {
-  const apply = (notes: Readonly<Record<string, Decision>>, yields: boolean) => {
-    const next = { ...notes };
-    for (const [id, d] of Object.entries(changes)) {
-      if (yields && id in next) continue;
-      if (d) next[id] = d;
-      else delete next[id];
-    }
-    return next;
-  };
-  decisions = apply(decisions, false);
-  void persist(() =>
-    kvUpdate<Record<string, Decision>>('decisions', (stored) =>
-      apply(stored && typeof stored === 'object' ? stored : {}, yielding),
-    ),
+  const here = { ...decisions };
+  for (const [id, d] of Object.entries(changes)) {
+    if (d) here[id] = d;
+    else delete here[id];
+  }
+  decisions = here;
+  const marks = new Map(
+    Object.entries(changes).map(([id, d]) => [
+      id,
+      { yields: yielding, back: d === null, withRun: false },
+    ]),
+  );
+  void persist(
+    () =>
+      kvUpdate<Notes>('decisions', (stored) => {
+        const next = { ...(stored && typeof stored === 'object' ? stored : {}) };
+        for (const [id, d] of Object.entries(changes)) {
+          // A note this tab dropped earlier and could not store yet counts with this one.
+          const back = d === null || droppedHere(id);
+          layNote(next, id, d, { yields: yielding, back, withRun: false }, NO_RUNS);
+        }
+        return next;
+      }),
+    { notes: marks },
   );
 }
+
+/**
+ * Put one note of this tab into the stored notes (`note` null: nothing is noted any more), by
+ * the rules that keep two tabs from undoing each other.
+ *
+ *  - A note that came with a backup leaves alone whatever is stored about the run.
+ *  - A choice does not overrule "deleted". This tab's picture has no run that it knows to be
+ *    deleted, so a stored "deleted" under a run it makes a choice about was noted by another
+ *    tab since this one last read: the run is gone, and stays gone. Only when this tab itself
+ *    dropped the note, because the run was put back on purpose, does its word count.
+ *  - A choice about one of the user's own runs (`withRun`) is noted only where storage holds
+ *    the run: `held` names the runs it does. Where it does not, another tab has deleted the
+ *    run since this one last read, perhaps with "Delete all runs", which leaves no note that
+ *    says so. A note left behind would set the run aside again when its file is imported
+ *    afresh. (A synced run is another matter: what is decided about it is noted for its
+ *    return, also while it is cleared for being a week old.)
+ */
+function layNote(
+  stored: Notes,
+  id: string,
+  note: Decision | null,
+  marks: NoteMarks,
+  held: ReadonlySet<string>,
+): void {
+  if (marks.yields && id in stored) return;
+  if (note && !note.removed && stored[id]?.removed && !marks.back) return;
+  if (marks.withRun && note && !note.removed && !held.has(id)) return;
+  if (note) stored[id] = note;
+  else delete stored[id];
+}
+
+const NO_RUNS: ReadonlySet<string> = new Set();
 
 /** The notes, less those that say "deleted" about a run of one of these sources. */
 function withoutDeleted(
@@ -688,10 +1105,12 @@ export function forgetDeletedRuns(source: Activity['source']): void {
     if (!had) return;
   }
   // Every such note goes, also one that another tab wrote and this one has not read yet.
-  void persist(() =>
-    kvUpdate<Record<string, Decision>>('decisions', (stored) =>
-      withoutDeleted(stored && typeof stored === 'object' ? stored : {}, sources),
-    ),
+  void persist(
+    () =>
+      kvUpdate<Notes>('decisions', (stored) =>
+        withoutDeleted(stored && typeof stored === 'object' ? stored : {}, sources),
+      ),
+    { forgot: [source] },
   );
 }
 
@@ -723,13 +1142,12 @@ function agreeing(
   return out;
 }
 
-/** Note what the user has just decided about a run: also that nothing is chosen any more. */
-function saveDecision(activity: Activity): void {
-  noteDecisions({ [activity.id]: decisionOf(activity) });
+function withDecision(activity: Activity): Activity {
+  return withAdded(activity, decisions[activity.id]);
 }
 
-function withDecision(activity: Activity): Activity {
-  const d = decisions[activity.id];
+/** `activity` with these choices added to those it carries itself. */
+function withAdded(activity: Activity, d: Decision | undefined): Activity {
   if (!d) return activity;
   const next = { ...activity };
   if (d.excluded) next.excluded = true;
@@ -1113,7 +1531,7 @@ async function applyLoops(items: ActivityLoops[]): Promise<void> {
   }
   if (!fresh.length) return;
   setState({ loops });
-  await persist(() => writeLoops(fresh));
+  await persist(() => writeLoops(fresh), { loops: fresh.map((l) => l.activityId) });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1159,6 +1577,17 @@ function withChoice(activity: Activity, choice: Choice | undefined): Activity {
   return next;
 }
 
+/** A note about a run with what the user chose by hand put on top of what it says. */
+function noteWithChoice(note: Decision, choice: Choice): Decision {
+  const next = { ...note };
+  if (choice.excluded === true) next.excluded = true;
+  else if (choice.excluded === false) delete next.excluded;
+  if (choice.forceClose === true) next.forceClose = true;
+  else if (choice.forceClose === false) delete next.forceClose;
+  if (choice.sport !== undefined) next.sport = choice.sport;
+  return next;
+}
+
 async function applyIngested(items: IngestedActivity[], unasked: boolean): Promise<void> {
   const s = getState();
   const params = s.settings.loopParams;
@@ -1167,6 +1596,7 @@ async function applyIngested(items: IngestedActivity[], unasked: boolean): Promi
   const put: Activity[] = [];
   const remove: string[] = [];
   const putLoops: ActivityLoops[] = [];
+  const carried: Record<string, Decision> = {};
   for (const item of items) {
     let activity = item.activity;
     // The copy of this run the page holds right now. The worker went by a list made when the job
@@ -1179,6 +1609,16 @@ async function applyIngested(items: IngestedActivity[], unasked: boolean): Promi
     }
     // A run we have no copy of may still carry an earlier decision (see `Decision`).
     activity = held ? withChoicesOf(activity, held) : withDecision(activity);
+    if (
+      held &&
+      held.id !== activity.id &&
+      (held.id in decisions || Object.keys(decisionOf(held)).length)
+    ) {
+      // Something was decided about the copy that gives way (a choice, or one taken back). It
+      // is noted under the new name as well, so that a backup restored later knows that the
+      // run was decided about here (see `restoreBackup`).
+      carried[activity.id] = decisionOf(activity);
+    }
     arrivedMeanwhile(activity.id, item.replaces, unasked);
     byId.set(activity.id, activity);
     put.push(activity);
@@ -1195,7 +1635,12 @@ async function applyIngested(items: IngestedActivity[], unasked: boolean): Promi
   setState({ activities: sortActivities([...byId.values()]), loops });
   // A deleted run that arrives from a file again was imported on purpose: it is wanted again.
   unmarkDeleted(put.filter((a) => a.cachedAt === undefined).map((a) => a.id));
-  await persist(() => writeActivities(put, remove, putLoops), [], remove);
+  if (Object.keys(carried).length) noteDecisions(carried);
+  await persist(() => writeActivities(put, remove, putLoops), {
+    puts: put.map((a) => a.id),
+    loops: putLoops.map((l) => l.activityId),
+    replaced: remove,
+  });
 }
 
 type IngestRequest = Extract<WorkerRequest, { kind: 'importFiles' | 'ingest' | 'demo' }>;
@@ -1310,6 +1755,119 @@ const sumOf = <T>(items: readonly T[], value: (item: T) => number): number =>
   items.reduce((sum, item) => sum + value(item), 0);
 
 /**
+ * After a sync that also brought cleared runs back: whether the ground the `named` runs are
+ * credited with is ground that nothing else on the map covers, so that it is what they added.
+ *
+ * Runs are credited oldest first, each with the ground no older run had. A named run's credit
+ * can therefore hold ground that a younger run covers as well, one that was here all along or
+ * is back now, and that ground is not new. It shows in the younger run: it encloses more than
+ * it is credited with. When no run after a named one does that lies within reach of it, apart
+ * from those this job brought new (`fresh`), the credit of the named runs is their own. (Two
+ * regular routes that overlap each other at the other end of town say nothing about a new run
+ * here.)
+ *
+ * Not said of a better copy (its gain is measured against the copy it took the place of), nor
+ * while a cleared run is still missing: it may have held the same ground and come back later.
+ */
+function claimsAlone(
+  named: readonly string[],
+  fresh: readonly string[],
+  cleared: ReadonlySet<string>,
+  tally: IngestTally,
+): boolean {
+  if (!named.length || named.some((id) => tally.tookPlaceOf.has(id))) return false;
+  if (!allHere(cleared)) return false;
+  const s = getState();
+  const runs = new Map(s.activities.map((a) => [a.id, a]));
+  // Ground is sealed across gaps of up to `gapM` between loops, so that is how far one run's
+  // ground can have to do with another's beyond where they went.
+  const reachM = 2 * s.settings.loopParams.gapM + 10;
+  const older: Activity[] = [];
+  let shared = 0;
+  for (const c of s.territory.contributions) {
+    const run = runs.get(c.activityId);
+    if (named.includes(c.activityId)) {
+      if (!run) return false;
+      older.push(run);
+    } else if (older.length && !fresh.includes(c.activityId)) {
+      const uncredited = Math.max(0, c.loopAreaM2 - c.gainedM2);
+      if (uncredited > 0 && (!run || older.some((n) => within(n.bbox, run.bbox, reachM)))) {
+        shared += uncredited;
+      }
+    }
+  }
+  return older.length > 0 && shared <= 1;
+}
+
+function allHere(ids: ReadonlySet<string>): boolean {
+  const here = new Set(getState().activities.map((a) => a.id));
+  for (const id of ids) if (!here.has(id)) return false;
+  return true;
+}
+
+/** Whether two runs' bounding boxes come within `reachM` metres of each other. */
+function within(a: Activity['bbox'], b: Activity['bbox'], reachM: number): boolean {
+  if (![...a, ...b].every(Number.isFinite) || a[0] > a[2] || b[0] > b[2]) return true;
+  const latitude = Math.min(89, Math.max(...[a[1], a[3], b[1], b[3]].map(Math.abs)));
+  const northM = Math.max(b[1] - a[3], a[1] - b[3]) * 111_320;
+  // The shorter way round the globe: runs on either side of the date line are neighbours.
+  const apart = Math.max(b[0] - a[2], a[0] - b[2]);
+  const round = 360 - (Math.max(a[2], b[2]) - Math.min(a[0], b[0]));
+  const eastM = Math.min(apart, round) * 111_320 * Math.cos((latitude * Math.PI) / 180);
+  return northM <= reachM && eastM <= reachM;
+}
+
+/**
+ * How much ground the map would show without these runs: the territory of the others, built
+ * once more by the engine. Null when that cannot be said (the build failed, or runs or rules
+ * changed in the meantime).
+ *
+ * The build takes a refresh's turn, so that the engine never works on two territories at once;
+ * the territory on screen and everything stored stay as they are.
+ */
+async function areaWithout(without: ReadonlySet<string>): Promise<number | null> {
+  while (refreshing) await refreshing;
+  const s = getState();
+  const inputs = territoryInputs(s);
+  if (dirty || signatureOf(inputs) !== territorySignature) return null;
+  const rest = inputs.filter((input) => !without.has(input.activityId));
+  if (rest.length === inputs.length) return s.territory.areaM2;
+  if (!rest.length) return 0;
+  let area: number | null = null;
+  const build = buildTerritory(rest, s.settings.loopParams.gapM).then(
+    (territory) => {
+      area = territory.areaM2;
+    },
+    (err: unknown) => console.error('The territory without the new runs could not be built', err),
+  );
+  const turn: Promise<void> = build.then(async () => {
+    if (refreshing === turn) refreshing = null;
+    // Whatever asked for a refresh meanwhile gets it now.
+    if (dirty) await refreshTerritory();
+  });
+  refreshing = turn;
+  await build;
+  return dirty || signatureOf(territoryInputs()) !== territorySignature ? null : area;
+}
+
+/**
+ * Of the runs a job brought, those that were not merely cleared and fetched again (`fresh`), and
+ * those of them that are credited with more ground now than they, or the copy they took the
+ * place of, were before the job (`named`, by `adds`).
+ */
+function creditedNew(
+  tally: IngestTally,
+  held: IngestOptions['heldBefore'],
+): { adds(id: string): number; fresh: string[]; named: string[] } {
+  const { contributions } = getState();
+  const adds = (id: string) =>
+    (contributions.get(id)?.gainedM2 ?? 0) -
+    (tally.before.get(tally.tookPlaceOf.get(id) ?? id)?.gainedM2 ?? 0);
+  const fresh = [...tally.brought].filter((id) => !held?.ids.has(id));
+  return { adds, fresh, named: fresh.filter((id) => adds(id) > 0.5) };
+}
+
+/**
  * Put up the report of what a job did and, when it added ground, the banner that says so. Called
  * by `runIngest` for a job in one part; a job in several parts calls it itself at the end.
  */
@@ -1317,6 +1875,11 @@ export function reportIngest(
   title: string,
   tally: IngestTally,
   held?: IngestOptions['heldBefore'],
+  /**
+   * With `held`: the ground the map would show without the runs this job brought new, where the
+   * banner needs it (see `withoutNewRuns`); null when it was needed and could not be found out.
+   */
+  withoutNew?: number | null,
 ): void {
   const { summary, brought } = tally;
   setState({ importReport: { title, at: Date.now(), summary: { ...summary } } });
@@ -1328,16 +1891,26 @@ export function reportIngest(
   if (summary.added + summary.replaced > 0) {
     // Only some of the runs that came in went round anything new: the banner names those. A
     // run is one of them when it adds more to the map now than it, or the copy it took the
-    // place of, did before the job.
-    const { contributions } = getState();
-    const adds = (id: string) =>
-      (contributions.get(id)?.gainedM2 ?? 0) -
-      (tally.before.get(tally.tookPlaceOf.get(id) ?? id)?.gainedM2 ?? 0);
-    const ids = grew > 0.5 ? [...brought].filter((id) => !held?.ids.has(id) && adds(id) > 0.5) : [];
+    // place of, did before the job (see `creditedNew`).
+    const { adds, fresh, named } = creditedNew(tally, held);
     // With cleared runs coming back, how much the map grew cannot tell their ground from what
-    // was added while they were away (a file imported in between, announced then). The named
-    // runs' own share is the most this job can have added.
-    const gained = held ? Math.min(grew, sumOf(ids, adds)) : grew;
+    // was added while they were away (a file imported in between, announced then), and it says
+    // nothing at all when a run was deleted in that time. The named runs' own share is the
+    // most this job can have added. Where it is theirs alone it is exactly that; where a run
+    // that was here already shares it, the engine was asked what the map would show without
+    // the new runs (see `runIngest`), and the difference is what they added. Where that could
+    // not be found out, nothing is announced: a figure that may be wrong is worse than none.
+    const alone = held !== undefined && claimsAlone(named, fresh, held.ids, tally);
+    const ids = alone || withoutNew !== undefined || grew > 0.5 ? named : [];
+    const gained = !held
+      ? grew
+      : alone
+        ? sumOf(ids, adds)
+        : withoutNew === null
+          ? 0
+          : withoutNew !== undefined
+            ? territory.areaM2 - withoutNew
+            : Math.min(grew, sumOf(ids, adds));
     if (gained > 0.5 && (ids.length || !held)) {
       // "from 2 of 5 new runs" is said of new runs only: with a better copy among the named
       // ones, the banner leaves the count of new runs out.
@@ -1355,6 +1928,26 @@ export function reportIngest(
     if (getState().persistent === null)
       void requestPersistence().then((persistent) => setState({ persistent }));
   }
+}
+
+/**
+ * For the banner after a sync that brought cleared runs back: the ground the map would show
+ * without the runs the sync brought new. Asked of the engine only where the banner needs it:
+ * new runs are credited with ground, and a run that was here already shares it (see
+ * `claimsAlone`).
+ *
+ * Not asked with a better copy among them: without it the map would lack the copy it took the
+ * place of as well, which says nothing about what the better one added. Nor while a cleared
+ * run is still missing: its ground was on the map before, and would be taken for new.
+ */
+async function withoutNewRuns(
+  tally: IngestTally,
+  held: NonNullable<IngestOptions['heldBefore']>,
+): Promise<number | null | undefined> {
+  const { fresh, named } = creditedNew(tally, held);
+  if (!named.length || fresh.some((id) => tally.tookPlaceOf.has(id))) return undefined;
+  if (!allHere(held.ids) || claimsAlone(named, fresh, held.ids, tally)) return undefined;
+  return areaWithout(new Set(fresh));
 }
 
 /** Run one ingest job in the worker. Returns null when it failed (the user has been told). */
@@ -1407,9 +2000,20 @@ async function runIngest(
   // Abandoned: the runs it brought were dropped, so there is nothing to report.
   if (!summary || epoch !== ingestEpoch) return null;
 
+  // A file the user imported was a copy of a run that a sync had fetched by itself while the
+  // stored library was unread. Nothing arrived, the copy that is here stays: but from now on
+  // the run is here because the user wants it, whatever was deleted before.
+  if (!unasked) for (const id of summary.met ?? []) meanwhile.unasked.delete(id);
+
   addToTally(tally, summary);
   // A job in several parts reports once, at its end.
-  if (!options.tally) reportIngest(options.title, tally, options.heldBefore);
+  if (!options.tally) {
+    const held = options.heldBefore;
+    const withoutNew = held && (await withoutNewRuns(tally, held));
+    // Thrown away while that was found out ("Delete all runs"): nothing to report, as above.
+    if (epoch !== ingestEpoch) return null;
+    reportIngest(options.title, tally, held, withoutNew);
+  }
   return summary;
 }
 
@@ -1578,7 +2182,7 @@ export async function removeActivities(ids: readonly string[], forget = true): P
     }
     if (Object.keys(changes).length) noteDecisions(changes);
   }
-  await persist(() => writeActivities([], [...gone]), [...gone]);
+  await persist(() => writeActivities([], [...gone]), { removes: [...gone] });
   await refreshTerritory();
 }
 
@@ -1616,8 +2220,37 @@ export async function updateActivity(
     meanwhile.choices.set(id, choice);
   }
   setState({ activities: s.activities.map((a) => (a.id === id ? next : a)) });
-  saveDecision(next);
-  await persist(() => writeActivities([next]));
+  // Noted is what the run now carries: also that nothing is chosen any more.
+  const note = decisionOf(next);
+  decisions = { ...decisions, [id]: note };
+  // The run and the note about it are stored together, and only where the run still is: if
+  // another tab has deleted it since this one last read, a choice made here about the copy
+  // that is still on screen does not bring it back, and leaves no note behind either. Not so
+  // for a run this tab has yet to store for the first time, nor for a synced one.
+  const marks: NoteMarks = {
+    yields: false,
+    back: false,
+    withRun: next.cachedAt === undefined && !putOwed(id),
+  };
+  await persist(
+    () =>
+      mend({
+        remove: [],
+        put: [],
+        update: [next],
+        loops: [],
+        ask: [id],
+        kv: {
+          decisions: (stored, held) => {
+            const notes = { ...(stored && typeof stored === 'object' ? (stored as Notes) : {}) };
+            // A note this tab dropped earlier and could not store yet counts with this one.
+            layNote(notes, id, note, { ...marks, back: droppedHere(id) }, held);
+            return notes;
+          },
+        },
+      }),
+    { changed: [id], notes: new Map([[id, marks]]) },
+  );
   await refreshTerritory();
 }
 
@@ -1629,7 +2262,11 @@ export function updateSettings(patch: Partial<Settings>): void {
   const before = getState().settings;
   const settings = sanitizeSettings({ ...before, ...patch });
   setState({ settings });
-  saveSettings(settings);
+  // While a backup's settings are on trial (see `meanwhile.settingsOnTrial`) they are not
+  // stored: only this change is, on top of the settings stored before.
+  saveSettings(
+    meanwhile.settingsOnTrial ? sanitizeSettings({ ...loadSettings(), ...patch }) : settings,
+  );
   const loopRulesChanged =
     JSON.stringify(before.loopParams) !== JSON.stringify(settings.loopParams);
   // A search under the old rules is void from here on: stop it rather than let it run out.
@@ -1901,6 +2538,8 @@ export async function restoreBackup(file: File): Promise<void> {
   const here = new Map(getState().activities.map((a) => [a.id, a]));
   const put: Activity[] = [];
   const remove: string[] = [];
+  /** Copies from the backup that took the place of a run about which something was decided here. */
+  const decidedHere: string[] = [];
   let duplicates = 0;
   let broken = 0;
   for (const raw of b.activities) {
@@ -1913,6 +2552,8 @@ export async function restoreBackup(file: File): Promise<void> {
     const decision = mergeDecision(lite, known);
     if (decision.action === 'skip') {
       duplicates++;
+      // Here already, but perhaps only because a sync fetched it: now the user wants it too.
+      meanwhile.unasked.delete(decision.existingId);
       continue;
     }
     if (decision.action === 'replace') {
@@ -1921,9 +2562,18 @@ export async function restoreBackup(file: File): Promise<void> {
       // (not counted, closed by hand, another type) is newer than the backup, and stays.
       const current = here.get(decision.existingId);
       if (current) activity = withChoicesOf(activity, current);
+      if (current && (current.id in decisions || Object.keys(decisionOf(current)).length)) {
+        decidedHere.push(activity.id);
+      }
       remove.push(decision.existingId);
       const at = known.findIndex((k) => k.id === decision.existingId);
       if (at >= 0) known.splice(at, 1);
+    } else {
+      // Not here just now, but something may have been decided here about a run of this name:
+      // a synced run, cleared since for being a week old, whose note is kept for its return.
+      // That is newer than the backup as well, and stands over what the backup's copy carries.
+      const noted = decisions[activity.id];
+      if (noted && !noted.removed) activity = withChoices(activity, noted);
     }
     arrivedMeanwhile(
       activity.id,
@@ -1941,12 +2591,22 @@ export async function restoreBackup(file: File): Promise<void> {
   const loops = new Map(s.loops);
   for (const id of gone) loops.delete(id);
   const hadRuns = s.activities.length > 0;
-  // An app whose stored runs have not been read yet is not known to be empty.
-  const empty = loaded && !hadRuns;
+  // Settings come along only into an empty app; otherwise the current ones stay. An app whose
+  // stored runs have not been read yet is not known to be empty. With no runs on the page the
+  // backup's settings are put to use all the same, so that its runs count as they did where it
+  // was made, but nothing is stored until it is known (see `meanwhile.settingsOnTrial`).
+  if (!hadRuns && b.settings) {
+    setState({ settings: sanitizeSettings(b.settings) });
+    if (loaded) saveSettings(getState().settings);
+    else meanwhile.settingsOnTrial = { emptied: unsaved.cleared };
+  }
   setState({ activities: sortActivities([...byId.values()]), loops });
   // A deleted run that is restored was put back on purpose: it is wanted again.
   unmarkDeleted(put.map((a) => a.id));
-  await persist(() => writeActivities(put, remove), [], remove);
+  await persist(() => writeActivities(put, remove), {
+    puts: put.map((a) => a.id),
+    replaced: remove,
+  });
 
   const restored = sanitizeDecisions(b.decisions);
   // The backup may remember a run as deleted that is here now (imported again since, or in the
@@ -1954,7 +2614,16 @@ export async function restoreBackup(file: File): Promise<void> {
   for (const [id, decision] of Object.entries(restored)) {
     if (decision.removed && byId.has(id)) delete restored[id];
   }
-  // What was decided here is newer than the backup, and that includes taking a choice back.
+  // What was decided here is newer than the backup, and that includes taking a choice back. It
+  // goes with the run when the backup's copy takes its place under another name (the watch's
+  // file for the preview from a sync): noted under that name too, it is not undone by what the
+  // backup says about the run, now or when an older backup is restored later.
+  const carried: Record<string, Decision> = {};
+  for (const id of decidedHere) {
+    const run = byId.get(id);
+    if (run && !(id in decisions)) carried[id] = decisionOf(run);
+  }
+  if (Object.keys(carried).length) noteDecisions(carried);
   const fresh = new Set(Object.keys(restored).filter((id) => !(id in decisions)));
   if (fresh.size) {
     noteDecisions(Object.fromEntries([...fresh].map((id) => [id, restored[id]!])), true);
@@ -1969,14 +2638,10 @@ export async function restoreBackup(file: File): Promise<void> {
     });
     if (changed.length) {
       setState({ activities: next });
-      await persist(() => writeActivities(changed));
+      await persist(() => writeActivities([], [], [], changed), {
+        changed: changed.map((a) => a.id),
+      });
     }
-  }
-  // Settings come along only into an empty app; otherwise the current ones stay.
-  if (empty && b.settings) {
-    const settings = sanitizeSettings(b.settings);
-    setState({ settings });
-    saveSettings(settings);
   }
   await refreshTerritory();
   if (!hadRuns && put.length) focus(getState().territory.bbox ? 'territory' : 'everything');
@@ -2067,8 +2732,11 @@ export async function deleteEverything(): Promise<void> {
     s.strava.connected ? s.activities.filter((a) => a.cachedAt !== undefined).map((a) => a.id) : [],
   );
   decisions = Object.fromEntries(Object.entries(decisions).filter(([id]) => returning.has(id)));
-  // The same goes for the stored runs when they have not been read yet (see `adoptStored`).
-  meanwhile.choices.clear();
+  // The same goes for the stored runs when they have not been read yet (see `adoptStored`), and
+  // there what the user chose by hand about a run that will return is the newer word.
+  for (const id of [...meanwhile.choices.keys()]) {
+    if (!returning.has(id)) meanwhile.choices.delete(id);
+  }
   meanwhile.unasked.clear();
   meanwhile.forgotDeleted.clear();
   meanwhile.syncedReturn = s.strava.connected;
@@ -2079,8 +2747,14 @@ export async function deleteEverything(): Promise<void> {
     gain: null,
     importReport: null,
   });
-  await persist(() => clearAll(), 'all');
-  if (Object.keys(decisions).length) await persist(() => kvSet('decisions', decisions));
+  await persist(() => clearAll(), { removes: 'all' });
+  if (Object.keys(decisions).length) {
+    await persist(() => kvSet('decisions', decisions), {
+      notes: new Map(
+        Object.keys(decisions).map((id) => [id, { yields: false, back: false, withRun: false }]),
+      ),
+    });
+  }
   await refreshTerritory();
   toast('All runs deleted from this device.');
 }
