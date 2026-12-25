@@ -114,8 +114,6 @@ describe('keepRecordedTimes', () => {
     ['a schedule that starts in 1970', [3600, 3660, 3720]],
     ['the year 1025', [Date.UTC(1025, 4, 1) / 1000, Date.UTC(1025, 4, 1) / 1000 + 5]],
     ['next month', [(NOW + 30 * DAY) / 1000, (NOW + 30 * DAY) / 1000 + 5]],
-    ['one time that is not a number', [RUN_S, NaN, RUN_S + 2]],
-    ['one damaged year among good times', [RUN_S, RUN_S + 1, RUN_S - 1000 * 365 * 86_400]],
   ])('strips every time of a segment holding %s', (_what, times) => {
     const seg = segment(times);
     const verdict = keepRecordedTimes([seg], NOW);
@@ -123,6 +121,35 @@ describe('keepRecordedTimes', () => {
     expect(verdict.advancing).toBe(false);
     expect(verdict.startMs).toBeUndefined();
     expect(seg).not.toHaveProperty('time');
+  });
+
+  it.each([
+    ['one time that is not a number', [RUN_S, NaN, RUN_S + 2]],
+    ['one damaged year among good times', [RUN_S, RUN_S + 1, RUN_S - 1000 * 365 * 86_400]],
+    ['a first fix stamped 1980, before the clock was set', [315_964_800, RUN_S, RUN_S + 3]],
+    ['a last time far in the future', [RUN_S, RUN_S + 3, (NOW + 30 * DAY) / 1000]],
+  ])('strips every time of a segment holding %s, and still sees a recording', (_what, times) => {
+    // The clock was wrong once, so nothing may judge speed by the times of this segment. The
+    // others still move forward: the file is a recording, and keeps its date.
+    const seg = segment(times);
+    expect(keepRecordedTimes([seg], NOW)).toEqual({
+      hadTimes: true,
+      advancing: true,
+      startMs: undefined,
+      firstStatedMs: RUN_S * 1000,
+    });
+    expect(seg).not.toHaveProperty('time');
+  });
+
+  it('is not talked into a recording by one damaged time among stamps', () => {
+    // A planner's stamp on every point, one of them damaged: passing the damaged one over
+    // leaves nothing that moves.
+    const seg = segment([RUN_S, 0, RUN_S, RUN_S]);
+    expect(keepRecordedTimes([seg], NOW).advancing).toBe(false);
+    expect(seg).not.toHaveProperty('time');
+    // The step is taken across the damaged time, from the one before it to the one after.
+    const back = segment([RUN_S + 9, 0, RUN_S + 5, NaN, RUN_S]);
+    expect(keepRecordedTimes([back], NOW).advancing).toBe(false);
   });
 
   it('judges the range segment by segment, and forward movement for the file as a whole', () => {
@@ -216,22 +243,30 @@ describe('keepRecordedTimes', () => {
     const mostlyBack = [RUN_S + 50, RUN_S + 40, RUN_S + 30, RUN_S + 20];
     expect(keepRecordedTimes([kept], NOW, [mostlyBack]).advancing).toBe(false);
     expect(kept).not.toHaveProperty('time');
-    // A time that cannot be real among them costs their say, as it would cost a segment its times.
+    // A time that cannot be real among them is passed over; the others have their say.
     const damaged = keepRecordedTimes([segment(undefined, 4)], NOW, [[0, RUN_S, RUN_S + 5]]);
     expect(damaged).toEqual({
       hadTimes: true,
-      advancing: false,
+      advancing: true,
       startMs: undefined,
       firstStatedMs: RUN_S * 1000,
     });
+    expect(keepRecordedTimes([segment(undefined, 4)], NOW, [[0, RUN_S, RUN_S]]).advancing).toBe(
+      false,
+    );
   });
 
   it('accepts a time up to two days ahead of the clock, for clocks and time zones that are off', () => {
     const ahead = (NOW + FUTURE_SLACK_MS) / 1000;
     const seg = segment([ahead - 2, ahead - 1, ahead]);
     expect(keepRecordedTimes([seg], NOW).advancing).toBe(true);
-    const tooFar = segment([ahead - 1, ahead, ahead + 1]);
+    const tooFar = segment([ahead + 1, ahead + 2, ahead + 3]);
     expect(keepRecordedTimes([tooFar], NOW).advancing).toBe(false);
+    expect(tooFar).not.toHaveProperty('time');
+    // One second beyond costs the segment its times all the same.
+    const justOver = segment([ahead - 1, ahead, ahead + 1]);
+    keepRecordedTimes([justOver], NOW);
+    expect(justOver).not.toHaveProperty('time');
   });
 
   it('is linear work on a long recording: one pass, and the same answer again', () => {
@@ -336,6 +371,30 @@ describe('settleTimes', () => {
     settleTimes(a, { stated: [RUN_S * 1000], loose: [[RUN_S, RUN_S + 5, RUN_S + 9]] }, NOW);
     expect(a.startTime).toBe(RUN_S * 1000);
     expect(a).not.toHaveProperty('startApprox');
+  });
+
+  it('starts a recording exactly even when one of its points carries a time that cannot be real', () => {
+    // A logger that stamps its first fix with 1980 (the clock was not set yet): the file states
+    // that as the start. The recording begins at its first believable time instead.
+    const early = 315_964_800;
+    const first = activity(segment([early, RUN_S + 3, RUN_S + 6, RUN_S + 9]));
+    settleTimes(first, { stated: [early * 1000] }, NOW);
+    expect(first.startTime).toBe((RUN_S + 3) * 1000);
+    expect(first).not.toHaveProperty('startApprox');
+    expect(first.segments[0]).not.toHaveProperty('time');
+
+    // One damaged time in the middle: the stated start is the recording's own, and stays.
+    const middle = activity(segment([RUN_S, RUN_S + 3, 0, RUN_S + 9]));
+    settleTimes(middle, { stated: [RUN_S * 1000] }, NOW);
+    expect(middle.startTime).toBe(RUN_S * 1000);
+    expect(middle).not.toHaveProperty('startApprox');
+    expect(middle.segments[0]).not.toHaveProperty('time');
+
+    // A stamp on every other point does not become a start that way: approximate, as before.
+    const stamped = activity(segment([early, RUN_S, RUN_S, RUN_S]));
+    settleTimes(stamped, { stated: [early * 1000] }, NOW);
+    expect(stamped.startTime).toBe(RUN_S * 1000);
+    expect(stamped.startApprox).toBe(true);
   });
 
   it('falls back from 1970 point times to the date of the file, as an approximate start', () => {

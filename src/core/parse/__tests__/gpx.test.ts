@@ -766,6 +766,38 @@ describe('parseGpx: times that are not those of a recording', () => {
     expect(stamped.startApprox).toBe(true);
   });
 
+  it('still dates a recording exactly when one of its points carries a time that cannot be real', () => {
+    // A logger that stamps its first fix with 1980, the clock not yet set: the run starts at
+    // its first believable time. The segment loses its times (the clock was wrong once).
+    const first = only(
+      parseGpx(
+        points([
+          '1980-01-06T00:00:00Z',
+          '2023-05-01T14:00:03Z',
+          '2023-05-01T14:00:06Z',
+          '2023-05-01T14:00:09Z',
+        ]),
+      ),
+    );
+    expect(first.segments[0]).not.toHaveProperty('time');
+    expect(first.startTime).toBe(Date.UTC(2023, 4, 1, 14, 0, 3));
+    expect(first).not.toHaveProperty('startApprox');
+    // One damaged year in the middle of the only segment.
+    const middle = only(
+      parseGpx(
+        points([
+          '2023-05-01T14:00:00Z',
+          '2023-05-01T14:00:03Z',
+          '1023-05-01T14:00:06Z',
+          '2023-05-01T14:00:09Z',
+        ]),
+      ),
+    );
+    expect(middle.segments[0]).not.toHaveProperty('time');
+    expect(middle.startTime).toBe(Date.UTC(2023, 4, 1, 14, 0, 0));
+    expect(middle).not.toHaveProperty('startApprox');
+  });
+
   it('prefers nothing over 1970, and the date of the file over nothing', () => {
     const zero = '1970-01-01T00:00:00Z';
     const dated = points(

@@ -638,9 +638,10 @@ describe('parseFit', () => {
       const activity = only(parseFit(w.file()));
       expect(activity.segments[0]!.lat).toHaveLength(4);
       expect(activity.segments[0]).not.toHaveProperty('time');
-      // Nothing believable shows time passing any more, so the start is only approximate.
+      // The other records still show time passing: the run keeps its date, and loses only the
+      // times that speed can no longer be judged by.
       expect(activity.startTime).toBe(Date.parse(T0));
-      expect(activity.startApprox).toBe(true);
+      expect(activity).not.toHaveProperty('startApprox');
     });
 
     it('passes over a first record whose time is far from the recording itself', () => {

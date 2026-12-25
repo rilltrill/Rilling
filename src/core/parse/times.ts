@@ -66,12 +66,16 @@ export interface TrackTimes {
  *
  * - A segment with any time outside the believable range loses all of its times: `time` is all or
  *   nothing by contract, and a clock that was wrong once is not trusted for the rest.
- * - If the times that remain do not move forward (every point stamped with the same moment, or a
+ * - If the believable times do not move forward (every point stamped with the same moment, or a
  *   track written back to front), all segments lose their times. "Forward" is judged by majority,
- *   from one point to the next: real recordings contain the odd repeated or out-of-order second.
- *   The step from the last point of one segment to the first of the next counts like any other:
- *   a recording cut into segments of a single point each (some converters wrap every point in a
- *   track of its own) moves forward nowhere else.
+ *   from one believable time to the next: real recordings contain the odd repeated or
+ *   out-of-order second. The step from the last point of one segment to the first of the next
+ *   counts like any other: a recording cut into segments of a single point each (some converters
+ *   wrap every point in a track of its own) moves forward nowhere else.
+ * - A time that cannot be real is passed over in this, like a point without a time: the others
+ *   of its segment still show whether the file is a recording. One damaged time (a logger that
+ *   stamps its first fix with 1980, a flipped bit) costs a run the times of that segment, not
+ *   its date.
  *
  * `loose` holds the times of segments that could not keep them because some point had none (one
  * list per such segment, the times of its other points in order). There is nothing to remove from
@@ -89,15 +93,13 @@ export function keepRecordedTimes(
   let firstStatedS: number | undefined;
   let forward = 0;
   let backward = 0;
-  /** The last time of the believable list judged before, while the lists follow one another. */
-  let previousEndS: number | undefined;
+  /** The believable time seen last, while the lists follow one another along the track. */
+  let previousS: number | undefined;
 
   /** Takes the times of one segment into account; false when one of them is not believable. */
   const judge = (time: readonly number[]): boolean => {
     if (time.length > 0) hadTimes = true;
     let believable = true;
-    let ahead = 0;
-    let back = 0;
     for (let i = 0; i < time.length; i++) {
       const t = time[i] as number;
       // Written so that NaN fails too.
@@ -106,22 +108,12 @@ export function keepRecordedTimes(
         continue;
       }
       firstStatedS ??= t;
-      if (i > 0) {
-        const before = time[i - 1] as number;
-        if (t > before) ahead++;
-        else if (t < before) back++;
+      // One step along the track: from the believable time before this one, wherever that was.
+      if (previousS !== undefined) {
+        if (t > previousS) forward++;
+        else if (t < previousS) backward++;
       }
-    }
-    if (believable && time.length > 0) {
-      forward += ahead;
-      backward += back;
-      // From the end of the list before into this one: one more step along the track.
-      const first = time[0] as number;
-      if (previousEndS !== undefined) {
-        if (first > previousEndS) forward++;
-        else if (first < previousEndS) backward++;
-      }
-      previousEndS = time[time.length - 1];
+      previousS = t;
     }
     return believable;
   };
@@ -130,7 +122,7 @@ export function keepRecordedTimes(
     if (segment.time && !judge(segment.time)) delete segment.time;
   }
   // Where the loose lists lay among the segments is not known: they only follow each other.
-  previousEndS = undefined;
+  previousS = undefined;
   for (const time of loose) judge(time);
 
   const advancing = forward > 0 && forward > backward;
@@ -169,7 +161,8 @@ export interface StartCandidates {
  * the activity held there.
  *
  * - A track whose times move forward is a recording. It starts at the first stated start that is
- *   believable and agrees with the track to within a day, else at its own first time.
+ *   believable and agrees with the track to within a day, else at its own first time (the first
+ *   believable time of a point, where no segment could keep its times).
  * - A track without any times says nothing against what the file states, so a believable stated
  *   start is taken as it is (a TCX activity's `<Id>` is its start by definition). A track of
  *   which only some points have a time is judged by those: it has times.
@@ -194,7 +187,11 @@ export function settleTimes(
     const exact =
       stated.find(
         (ms) => trackStart === undefined || Math.abs(ms - trackStart) <= MAX_START_DISAGREEMENT_MS,
-      ) ?? trackStart;
+      ) ??
+      trackStart ??
+      // No segment kept its times and nothing believable is stated: the first believable time
+      // of a point, in a track that is a recording all the same.
+      (track.advancing ? track.firstStatedMs : undefined);
     if (exact !== undefined) {
       activity.startTime = Math.round(exact);
       return;

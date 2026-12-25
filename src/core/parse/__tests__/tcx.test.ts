@@ -505,6 +505,40 @@ describe('parseTcx: sport, name and start time', () => {
     expect(stamped.startApprox).toBe(true);
   });
 
+  it('still dates a recording exactly when one trackpoint carries a time that cannot be real', () => {
+    const point = (i: number, time: string) =>
+      `<Trackpoint><Time>${time}</Time><Position><LatitudeDegrees>${10 + i / 1000}</LatitudeDegrees><LongitudeDegrees>20</LongitudeDegrees></Position></Trackpoint>`;
+    const parsed = (id: string, times: string[]) =>
+      only(
+        parseTcx(
+          doc(
+            'Sport="Running"',
+            `<Id>${id}</Id><Lap><Track>${times.map((t, i) => point(i, t)).join('')}</Track></Lap>`,
+          ),
+        ),
+      );
+    // One damaged year in the middle of the only track: <Id> is still the start.
+    const middle = parsed('2022-03-04T05:06:07Z', [
+      '2022-03-04T05:06:07Z',
+      '2022-03-04T05:06:17Z',
+      '1022-03-04T05:06:27Z',
+      '2022-03-04T05:06:37Z',
+    ]);
+    expect(middle.segments[0]).not.toHaveProperty('time');
+    expect(middle.startTime).toBe(Date.UTC(2022, 2, 4, 5, 6, 7));
+    expect(middle).not.toHaveProperty('startApprox');
+    // A watch whose clock was not set when the activity began: <Id> and the first trackpoint
+    // say 1980. The recording starts at its first believable time.
+    const first = parsed('1980-01-06T00:00:00Z', [
+      '1980-01-06T00:00:00Z',
+      '2022-03-04T05:06:17Z',
+      '2022-03-04T05:06:27Z',
+    ]);
+    expect(first.segments[0]).not.toHaveProperty('time');
+    expect(first.startTime).toBe(Date.UTC(2022, 2, 4, 5, 6, 17));
+    expect(first).not.toHaveProperty('startApprox');
+  });
+
   it('believes <Id> when the points carry no times at all', () => {
     const untimed = POINTS.replace(/<Time>[^<]*<\/Time>/g, '');
     const a = only(

@@ -1006,28 +1006,25 @@ function settleExpected(
   let backward = 0;
   // The segments that keep their times first, then the times of those that cannot. Within each
   // of the two groups the lists follow one another along the track, so the step from the end
-  // of one list to the start of the next counts as well.
+  // of one list to the start of the next counts as well. A time that cannot be real is passed
+  // over like a point without one: the step is from the real time before it to the one after.
   const groups = [
     expected.segments.filter((segment) => segment.time),
     expected.segments.filter((segment) => segment.loose),
   ];
   for (const group of groups) {
-    let endS: number | undefined;
+    const realTimes: number[] = [];
     for (const segment of group) {
       const time = (segment.time ?? segment.loose) as number[];
       hadTimes = true;
       firstRealPointS ??= time.find(real);
+      realTimes.push(...time.filter(real));
       // One time that cannot be real costs the segment all of its times.
-      if (!time.every(real)) {
-        delete segment.time;
-        continue;
-      }
-      const steps = endS === undefined ? time : [endS, ...time];
-      for (let i = 1; i < steps.length; i++) {
-        if ((steps[i] as number) > (steps[i - 1] as number)) forward++;
-        else if ((steps[i] as number) < (steps[i - 1] as number)) backward++;
-      }
-      endS = time[time.length - 1];
+      if (!time.every(real)) delete segment.time;
+    }
+    for (let i = 1; i < realTimes.length; i++) {
+      if ((realTimes[i] as number) > (realTimes[i - 1] as number)) forward++;
+      else if ((realTimes[i] as number) < (realTimes[i - 1] as number)) backward++;
     }
   }
   // A recording moves forward in time, from one point to the next, more often than not.
@@ -1040,7 +1037,8 @@ function settleExpected(
   if (advancing || !hadTimes) {
     startS =
       stated.find((t) => trackStartS === undefined || Math.abs(t - trackStartS) <= 86_400) ??
-      trackStartS;
+      trackStartS ??
+      (advancing ? firstRealPointS : undefined);
   }
   if (startS === undefined) {
     startS = [...stated, writtenS, firstRealPointS].find(real);
