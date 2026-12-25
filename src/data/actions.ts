@@ -374,13 +374,15 @@ async function adoptStored(): Promise<boolean> {
     const known = [...byId.values()].map(toLite);
     for (const mine of s.activities) {
       const lite = toLite(mine);
-      if (
-        meanwhile.unasked.has(mine.id) &&
-        deletedBefore.some((gone) => gone.id === mine.id || isSameRun(gone, lite))
-      ) {
+      const deleted = deletedBefore.filter((gone) => gone.id === mine.id || isSameRun(gone, lite));
+      if (meanwhile.unasked.has(mine.id)) {
         // Fetched by a sync that could not know the run had been deleted: left out now, as a
         // sync leaves it out when the page knows.
-        continue;
+        if (deleted.length) continue;
+      } else {
+        // Put here by the user, so no longer a deleted run: also not under the name it had when
+        // it was deleted (its file then, the same workout from Apple Health now).
+        for (const gone of deleted) if (notes[gone.id] === before[gone.id]) delete notes[gone.id];
       }
       const choice = meanwhile.choices.get(mine.id);
       const same = byId.get(mine.id);
@@ -607,6 +609,8 @@ function existing(
     if (a.excluded) e.excluded = true;
     if (a.forceClose) e.forceClose = true;
     if (a.sportEdited) e.userSport = a.sport;
+    // So that an import says when one of its files is a copy of such a run (see `runIngest`).
+    if (meanwhile.unasked.has(a.id)) e.unasked = true;
     return e;
   });
   if (withDeleted) {
@@ -1407,6 +1411,11 @@ async function runIngest(
   // Abandoned: the runs it brought were dropped, so there is nothing to report.
   if (!summary || epoch !== ingestEpoch) return null;
 
+  // A file the user imported was a copy of a run that a sync had fetched by itself while the
+  // stored library was unread. Nothing arrived, the copy that is here stays: but from now on
+  // the run is here because the user wants it, whatever was deleted before.
+  if (!unasked) for (const id of summary.met ?? []) meanwhile.unasked.delete(id);
+
   addToTally(tally, summary);
   // A job in several parts reports once, at its end.
   if (!options.tally) reportIngest(options.title, tally, options.heldBefore);
@@ -1909,6 +1918,8 @@ export async function restoreBackup(file: File): Promise<void> {
     const decision = mergeDecision(lite, known);
     if (decision.action === 'skip') {
       duplicates++;
+      // Here already, but perhaps only because a sync fetched it: now the user wants it too.
+      meanwhile.unasked.delete(decision.existingId);
       continue;
     }
     if (decision.action === 'replace') {

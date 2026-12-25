@@ -961,6 +961,65 @@ describe('a start at which storage could not be opened', () => {
       expect((await stored()).decisions).toEqual({});
     });
 
+    /** Apple Health in the iPhone app hands over a workout it read by itself. */
+    const fromHealth = (items: ParsedActivity[]) =>
+      actions.ingestParsed(items, 'apple-health', {
+        title: 'Apple Health',
+        label: 'Reading',
+        keepDeleted: true,
+      });
+
+    it('is back when Apple Health read it first and its file, imported after, was only a copy', async () => {
+      await fromFile([recorded('14000000001', 0), recorded('14000000002', 2000, T0 + DAY)]);
+      await actions.removeActivities(['strava:14000000001']);
+
+      await openAppBlind();
+      // Apple Health reads the workout with every point: the file that follows brings nothing
+      // the page lacks, and is reported as already here.
+      expect(await fromHealth([recorded('morning', 0, T0 + 20_000)])).toMatchObject({ added: 1 });
+      expect(await fromFile([recorded('14000000001', 0)])).toMatchObject({
+        added: 0,
+        duplicates: 1,
+      });
+      await storageBack();
+      expect(runs()).toEqual(['apple-health:morning full', 'strava:14000000002 full']);
+      // It is no longer noted as deleted either, though it is here under another name.
+      expect(await stored()).toEqual({
+        runs: ['apple-health:morning full', 'strava:14000000002 full'],
+        decisions: {},
+      });
+      await openApp();
+      expect(runs()).toEqual(['apple-health:morning full', 'strava:14000000002 full']);
+    });
+
+    it('is back as well when a backup that holds it was restored after Apple Health read it', async () => {
+      await fromFile([recorded('14000000001', 0), recorded('14000000002', 2000, T0 + DAY)]);
+      const file = new File(
+        [JSON.stringify({ app: 'rilling', version: 1, activities: store.getState().activities })],
+        'rilling-backup.json',
+      );
+      await actions.removeActivities(['strava:14000000001']);
+
+      await openAppBlind();
+      await fromHealth([recorded('morning', 0, T0 + 20_000)]);
+      await actions.restoreBackup(file);
+      expect(store.getState().toasts.at(-1)?.text).toBe('1 run restored · 1 already here');
+      await storageBack();
+      expect(runs()).toEqual(['apple-health:morning full', 'strava:14000000002 full']);
+    });
+
+    it('stays deleted when Apple Health read it by itself and nobody asked for it', async () => {
+      await fromFile([recorded('14000000001', 0), recorded('14000000002', 2000, T0 + DAY)]);
+      await actions.removeActivities(['strava:14000000001']);
+
+      await openAppBlind();
+      await fromHealth([recorded('morning', 0, T0 + 20_000)]);
+      // Another file is imported, which has nothing to do with the deleted run.
+      await fromFile([recorded('14000000003', 4000, T0 + 2 * DAY)]);
+      await storageBack();
+      expect(runs()).toEqual(['strava:14000000002 full', 'strava:14000000003 full']);
+    });
+
     it('stays deleted whatever was decided about the copy the sync fetched', async () => {
       await fromFile([recorded('14000000001', 0), recorded('14000000002', 2000, T0 + DAY)]);
       await actions.removeActivities(['strava:14000000001']);
