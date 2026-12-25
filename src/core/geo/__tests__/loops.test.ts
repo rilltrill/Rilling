@@ -928,6 +928,59 @@ describe('findLoops: start/finish forgiveness', () => {
     expect(area / 300000).toBeCloseTo(1, 1);
     expect(res.bridge).not.toBeNull();
   });
+  it('gives a three-sided run the same answer with or without a warm-up there and back', () => {
+    const rules: LoopParams = { gapM: 25, finishSnapM: 200, minAreaM2: 1000 };
+    const run = (shape: XY[], noise: number) =>
+      total([noise ? jitter(densify(shape), noise, 3) : densify(shape)], rules);
+    // Three sides of a 100 x 145 m block: the ends are 100 m apart, a little over a quarter of
+    // the 390 m run, so they are not joined. A few metres up the street and back, before the
+    // start or after the finish, make the route longer and the loop no more of a loop.
+    for (const [w, h] of [
+      [100, 145],
+      [150, 215],
+    ] as const) {
+      const threeSides: XY[] = [
+        [0, 0],
+        [0, h],
+        [w, h],
+        [w, 0],
+      ];
+      for (const noise of [0, 4]) {
+        const plain = run(threeSides, noise);
+        expect(plain.area, `${w} x ${h}, noise ${noise}`).toBe(0);
+        expect(plain.res.unjoined, `${w} x ${h}, noise ${noise}`).toBe('long');
+        for (const warmUp of [10, 20, 40, 60, 80, 120]) {
+          const atStart: XY[] = [[0, 0], [-warmUp, 0], ...threeSides];
+          const atFinish: XY[] = [...threeSides, [w, -warmUp], [w, 0]];
+          for (const shape of [atStart, atFinish]) {
+            const label = `${w} x ${h}, noise ${noise}, ${warmUp} m at the ${
+              shape === atStart ? 'start' : 'finish'
+            }`;
+            const { area, res } = run(shape, noise);
+            expect(area, label).toBe(0);
+            expect(res.bridge, label).toBeNull();
+            // Left apart either way; with the warm-up the line is no longer a quarter of the
+            // whole route, only of the way round.
+            expect(['long', 'passed'], label).toContain(res.unjoined);
+          }
+        }
+      }
+    }
+    // Three sides of a 190 x 290 m block, where the missing side is just under a quarter: joined
+    // without a warm-up, and with a short one.
+    const closes: XY[] = [
+      [0, 0],
+      [0, 290],
+      [190, 290],
+      [190, 0],
+    ];
+    for (const warmUp of [0, 15, 40, 60]) {
+      const shape: XY[] = warmUp ? [[0, 0], [0, -warmUp], ...closes] : closes;
+      const { area, res } = run(shape, 0);
+      expect(area / 55100, `${warmUp}`).toBeCloseTo(1, 2);
+      expect(res.bridge, `${warmUp}`).not.toBeNull();
+    }
+  });
   it('closes a lollipop that stops on its own stem only as far as the route did', () => {
     // Up a 400 m stem, round a 300 m block, back down the stem, stopping 120 m short of the start.
     const run = [

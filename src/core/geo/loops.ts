@@ -181,6 +181,19 @@ const HEADING_SLACK = 0.15;
 const AHEAD_HALF_WIDTH_M = 8;
 /** Stepping across counts as the route's own way while it skips at most this many reaches of it. */
 const OWN_WINDOW = 3;
+/**
+ * The route doubles back between two places when it is more than this many times as far from one
+ * to the other along the route as it is straight across. (Round a street corner it is 1.4 times
+ * as far, along a wobbling line hardly more than once.)
+ */
+const DOUBLED_BACK = 2;
+
+/**
+ * Where one may step across between two places of the route that are within reach of each other:
+ * anywhere; anywhere, with ground the route covers more than once counting nothing towards the
+ * length; or only where the route doubles back (see `RouteGraph.distancesFrom`).
+ */
+type Across = 'any' | 'once' | 'back';
 
 /**
  * The route as a network of places: where one can get to from where, and how far it is.
@@ -200,6 +213,8 @@ class RouteGraph {
   readonly finish: number;
   /** Length of the route, in the paths' units. */
   readonly total: number;
+  /** What the ways from place to place along the route add up to: its length, near enough. */
+  private readonly linked: number;
   /** The samples in the order they were run: where each one is, and which place it fell in. */
   readonly sx: number[] = [];
   readonly sy: number[] = [];
@@ -210,6 +225,7 @@ class RouteGraph {
   private readonly pieceAt: number[] = [];
   private readonly places = new Map<number, number>();
   private twice: Uint8Array | null = null;
+  private passes: { first: Float64Array; last: Float64Array } | null = null;
   /** Edges along the route, as linked lists per place. */
   private readonly head: number[] = [];
   private readonly to: number[] = [];
@@ -223,6 +239,7 @@ class RouteGraph {
     private readonly reach: number,
   ) {
     let total = 0;
+    let linked = 0;
     let last = -1;
     const sample = (x: number, y: number, place: number) => {
       this.sx.push(x);
@@ -247,7 +264,11 @@ class RouteGraph {
           const x = a.x + ((b.x - a.x) * k) / steps;
           const y = a.y + ((b.y - a.y) * k) / steps;
           const to = this.place(x, y);
-          if (to !== at) this.link(at, to, Math.hypot(x - px, y - py));
+          if (to !== at) {
+            const length = Math.hypot(x - px, y - py);
+            this.link(at, to, length);
+            linked += length;
+          }
           at = to;
           px = x;
           py = y;
@@ -258,6 +279,7 @@ class RouteGraph {
       last = at;
     }
     this.total = total;
+    this.linked = linked;
     this.start = this.place(paths[0]![0]!.x, paths[0]![0]!.y);
     this.finish = last;
     const size = Math.max(1, reach);
@@ -296,12 +318,20 @@ class RouteGraph {
   }
 
   /**
-   * The shortest way from `source` to every place (Infinity where there is none). With `once`,
-   * only ground the route covers a single time counts towards the length: a street run there and
-   * back leads somewhere, but going along it is not going round anything.
+   * The shortest way from `source` to every place (Infinity where there is none).
+   *
+   * With `once`, only ground the route covers a single time counts towards the length: a street
+   * run there and back leads somewhere, but going along it is not going round anything.
+   *
+   * With `back`, one may step across only where the route doubles back on itself or comes by
+   * again: between two places that are much further apart along the route than they are straight
+   * across (`DOUBLED_BACK`). No street corner is cut that way and no wobble straightened, so
+   * the way found is as long as the route is where it follows the route, and leaves out only
+   * what the route does besides: a stretch run there and back, a lap on the side.
    */
-  distancesFrom(source: number, once = false): Float64Array {
-    const twice = once ? this.coveredTwice() : null;
+  distancesFrom(source: number, across: Across = 'any'): Float64Array {
+    const twice = across === 'once' ? this.coveredTwice() : null;
+    const passes = across === 'back' ? this.passedAt() : null;
     const n = this.x.length;
     const best = new Float64Array(n).fill(Infinity);
     best[source] = 0;
@@ -368,6 +398,12 @@ class RouteGraph {
             const ay = this.y[j]! - y;
             const d2 = ax * ax + ay * ay;
             if (d2 > reach2) continue;
+            if (passes) {
+              const apart =
+                Math.max(passes.last[i]!, passes.last[j]!) -
+                Math.min(passes.first[i]!, passes.first[j]!);
+              if (apart <= DOUBLED_BACK * Math.sqrt(d2)) continue;
+            }
             const through = twice?.[i] && twice[j] ? d : d + Math.sqrt(d2);
             if (through < best[j]!) {
               best[j] = through;
@@ -380,13 +416,9 @@ class RouteGraph {
     return best;
   }
 
-  /**
-   * Which places lie on ground the route covers at another time as well: within reach of a place
-   * the route is at more than `OWN_WINDOW` reaches of running earlier or later. Both legs of an
-   * out-and-back are such ground, a street run once is not.
-   */
-  private coveredTwice(): Uint8Array {
-    if (this.twice) return this.twice;
+  /** How far along the route it is when it first comes to each place, and when it last does. */
+  private passedAt(): { first: Float64Array; last: Float64Array } {
+    if (this.passes) return this.passes;
     const n = this.x.length;
     const first = new Float64Array(n).fill(Infinity);
     const last = new Float64Array(n).fill(-Infinity);
@@ -396,6 +428,19 @@ class RouteGraph {
       if (along < first[place]!) first[place] = along;
       if (along > last[place]!) last[place] = along;
     }
+    this.passes = { first, last };
+    return this.passes;
+  }
+
+  /**
+   * Which places lie on ground the route covers at another time as well: within reach of a place
+   * the route is at more than `OWN_WINDOW` reaches of running earlier or later. Both legs of an
+   * out-and-back are such ground, a street run once is not.
+   */
+  private coveredTwice(): Uint8Array {
+    if (this.twice) return this.twice;
+    const n = this.x.length;
+    const { first, last } = this.passedAt();
     const twice = new Uint8Array(n);
     const size = Math.max(1, this.reach);
     const reach2 = this.reach * this.reach;
@@ -421,6 +466,21 @@ class RouteGraph {
     }
     this.twice = twice;
     return twice;
+  }
+
+  /**
+   * How much of the route is not on the way from finish to start: what it runs there and back
+   * on the way (a warm-up up the street, a look into a side street), or does on the side. Taken
+   * as the difference between the route and the shortest way back along it without cutting
+   * corners (`back`), so for a route that only leads from start to finish it is nothing at all.
+   * (Where a stretch run there and back hangs off a street corner, that one corner is cut with
+   * it: some ten metres too much.) Less than one step of the graph counts as nothing, and so
+   * does a route in pieces with no such way from one piece to the next.
+   */
+  doubledBack(): number {
+    const way = this.distancesFrom(this.finish, 'back')[this.start]!;
+    const besides = this.linked - way;
+    return Number.isFinite(besides) && besides > GRAPH_STEP ? besides : 0;
   }
 
   /**
@@ -670,7 +730,8 @@ interface Closing {
  * past its start and went on round the corner it is the short way back along the street, and the
  * line would claim the buildings on the corner: no. (Stepping across also cuts every street
  * corner a little. A way round that is shorter than the route for that reason alone is the route
- * itself, and the line is then judged against the whole of it.)
+ * itself, and the line is then judged against the whole of it, less whatever the route runs
+ * there and back on the way: a warm-up up the street and back is no part of the way round.)
  *
  * When that line is refused although the two ends are near enough, the runner did come home, and
  * may still have stopped just short of closing a loop: round the block and 40 m before the street
@@ -755,8 +816,15 @@ function closeEnds(
   // already found to be at most a quarter of that. This lets a line through that the measure
   // above refused, so it is settled with a longer reach: a route that passes itself within the
   // width that never counts as ground (`strip`) does have a shorter way back.
+  //
+  // "The route" is then the route less what it runs there and back or does on the side: a
+  // warm-up up the street and back makes the route longer, not the loop, and must not get a
+  // line through that is refused without it.
   const wide = new RouteGraph(paths, Math.max(reach, strip));
-  if (wide.distancesFrom(wide.finish)[wide.start]! >= NO_SHORTCUT * wide.ownLength()) {
+  if (
+    wide.distancesFrom(wide.finish)[wide.start]! >= NO_SHORTCUT * wide.ownLength() &&
+    endGap <= MAX_BRIDGE_FRACTION * (total - wide.doubledBack())
+  ) {
     return { lines: [direct], bridged: true, joins: [] };
   }
 
@@ -794,7 +862,7 @@ function closeEnds(
   // covers once: a ring of streets that were each run there and back was not gone round. (A place
   // there is no way round to is on another piece of the route; a line to it would close nothing.)
   const worth = (join: Ahead) => {
-    const way = graph.distancesFrom(join.own, true)[join.place]!;
+    const way = graph.distancesFrom(join.own, 'once')[join.place]!;
     return Number.isFinite(way) && join.length <= MAX_BRIDGE_FRACTION * way;
   };
   const add = (join: Ahead) => {
