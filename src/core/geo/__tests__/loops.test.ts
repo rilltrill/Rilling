@@ -1208,7 +1208,11 @@ describe('findLoops: a route that came without its start or its finish', () => {
     expect(asIfWhole).toBeGreaterThanOrEqual(30);
   });
 
-  it('claims nothing for generated out-and-backs, whatever is hidden of them', () => {
+  it('claims nothing for generated roads of a few long legs run there and back, whatever is hidden of them', () => {
+    // Legs of 150 m to 1.6 km that bend by up to a right angle or so: roads that seldom fold
+    // back on themselves. These claimed nothing before the loop finder knew of hidden ends, so
+    // this guards what was right already. Roads that do fold back, where the two ends of the
+    // line come to lie across a leg from each other, are the zigzags further down.
     const r = rng(20261225);
     const hide = [0, 50, 100, 200, 400, 800, 1600];
     let tried = 0;
