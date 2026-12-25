@@ -148,8 +148,11 @@ const meanwhile = {
   choices: new Map<string, Choice>(),
   /** Runs a sync brought by itself. It could not know which runs had been deleted before. */
   unasked: new Set<string>(),
-  /** Deleted runs were forgotten (Strava was disconnected): the stored notes go as well. */
-  forgotDeleted: false,
+  /**
+   * The sources whose deleted runs were forgotten (Strava, when it was disconnected): the stored
+   * notes about their runs go as well.
+   */
+  forgotDeleted: new Set<string>(),
   /** "Delete all runs" was used while Strava was connected, so its runs come back. */
   syncedReturn: false,
 };
@@ -345,8 +348,8 @@ async function adoptStored(): Promise<boolean> {
       if (found && found.key === loopCacheKey(next, params)) loops.set(next.id, found);
     }
   } else {
-    const before = meanwhile.forgotDeleted
-      ? Object.fromEntries(Object.entries(storedDecisions).filter(([, d]) => !d.removed))
+    const before = meanwhile.forgotDeleted.size
+      ? withoutDeleted(storedDecisions, meanwhile.forgotDeleted)
       : storedDecisions;
     notes = notesOver(before);
     const deletedBefore = Object.entries(before).flatMap(([id, d]) =>
@@ -435,7 +438,7 @@ async function adoptStored(): Promise<boolean> {
   loaded = true;
   meanwhile.choices.clear();
   meanwhile.unasked.clear();
-  meanwhile.forgotDeleted = false;
+  meanwhile.forgotDeleted.clear();
   meanwhile.syncedReturn = false;
   return true;
 }
@@ -655,24 +658,39 @@ function noteDecisions(changes: Readonly<Record<string, Decision | null>>, yield
   );
 }
 
+/** The notes, less those that say "deleted" about a run of one of these sources. */
+function withoutDeleted(
+  notes: Readonly<Record<string, Decision>>,
+  sources: ReadonlySet<string>,
+): Record<string, Decision> {
+  const forgotten = (id: string) => sources.has(id.slice(0, id.indexOf(':')));
+  return Object.fromEntries(
+    Object.entries(notes).filter(([id, d]) => !(d.removed && forgotten(id))),
+  );
+}
+
 /**
- * Forget which runs were deleted. Called when Strava is disconnected: connecting again starts
- * from scratch, with everything Strava lists.
+ * Forget which runs of a source were deleted. Called when Strava is disconnected: connecting
+ * again starts from scratch, with everything Strava lists.
+ *
+ * Only the runs that were that source's own when they were deleted: a run deleted as a workout
+ * from Apple Health or as a file is a decision about a run that was here for good, and it holds
+ * when Strava, connected again, lists the same run.
  */
-export function forgetDeletedRuns(): void {
-  const kept = (notes: Readonly<Record<string, Decision>>) =>
-    Object.fromEntries(Object.entries(notes).filter(([, d]) => !d.removed));
-  const known = Object.values(decisions).some((d) => d.removed);
-  decisions = kept(decisions);
+export function forgetDeletedRuns(source: Activity['source']): void {
+  const sources = new Set<string>([source]);
+  const known = Object.keys(withoutDeleted(decisions, sources)).length;
+  const had = Object.keys(decisions).length !== known;
+  decisions = withoutDeleted(decisions, sources);
   if (!loaded) {
     // The notes in storage are not known yet: they are dropped when it is read.
-    meanwhile.forgotDeleted = true;
-    if (!known) return;
+    meanwhile.forgotDeleted.add(source);
+    if (!had) return;
   }
   // Every such note goes, also one that another tab wrote and this one has not read yet.
   void persist(() =>
     kvUpdate<Record<string, Decision>>('decisions', (stored) =>
-      kept(stored && typeof stored === 'object' ? stored : {}),
+      withoutDeleted(stored && typeof stored === 'object' ? stored : {}, sources),
     ),
   );
 }
@@ -2045,7 +2063,7 @@ export async function deleteEverything(): Promise<void> {
   // The same goes for the stored runs when they have not been read yet (see `adoptStored`).
   meanwhile.choices.clear();
   meanwhile.unasked.clear();
-  meanwhile.forgotDeleted = false;
+  meanwhile.forgotDeleted.clear();
   meanwhile.syncedReturn = s.strava.connected;
   setState({
     activities: [],

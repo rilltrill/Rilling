@@ -91,8 +91,9 @@ to it. Two things to know first:
   for seven days. Rilling re-fetches at every sync and clears synced runs after a week without one,
   or when you disconnect. Runs imported from files are permanent and replace their synced copies.
   The routes Strava's API provides are also simplified previews, so edges are slightly approximate.
-- **A run you delete stays deleted.** A sync does not fetch it again. Importing its file again, or
-  disconnecting and connecting again, brings it back.
+- **A run you delete stays deleted.** A sync does not fetch it again. Importing its file again
+  brings it back; so does disconnecting and connecting again, for a run that was a synced copy
+  when you deleted it. (One deleted as a file or as a workout from Apple Health stays away.)
 - **A start or finish that Strava hides is left open.** With a privacy zone around your home,
   Strava's preview stops short of it, and Rilling does not guess the missing part: such a run
   claims nothing until you press **Close the loop** on its card, or import the export, whose

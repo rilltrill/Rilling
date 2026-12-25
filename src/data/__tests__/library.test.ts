@@ -348,9 +348,28 @@ describe('a run the user deleted', () => {
   it('comes back with everything else once Strava is disconnected and connected again', async () => {
     await fromFile([recorded('14000000001', 0)]);
     await actions.removeActivities(['strava:14000000001']);
-    actions.forgetDeletedRuns();
+    actions.forgetDeletedRuns('strava');
     await sync([listed('14000000001', 0)]);
     expect(ids()).toEqual(['strava:14000000001']);
+  });
+
+  it("stays deleted through a disconnect when it was not Strava's run that was deleted", async () => {
+    // The watch's workout, read from Apple Health and deleted; Strava lists the same run.
+    await fromFile([recorded('A1B2', 0)], 'apple-health');
+    await fromFile([recorded('morning.gpx', 2000, T0 + DAY)], 'file');
+    await actions.removeActivities(['apple-health:A1B2', 'file:morning.gpx']);
+    actions.forgetDeletedRuns('strava');
+    const summary = await sync([
+      listed('14000000001', 0, T0 + 20_000),
+      listed('14000000002', 2000, T0 + DAY + 20_000),
+    ]);
+    expect(summary).toMatchObject({ added: 0, deleted: 2 });
+    expect(ids()).toEqual([]);
+    // And the notes are still in storage for the next start.
+    expect(Object.keys((await stored()).decisions).sort()).toEqual([
+      'apple-health:A1B2',
+      'file:morning.gpx',
+    ]);
   });
 
   it('is forgotten by "Delete all runs"', async () => {
@@ -947,7 +966,7 @@ describe('a start at which storage could not be opened', () => {
       await actions.removeActivities(['strava:14000000001']);
 
       await openAppBlind();
-      actions.forgetDeletedRuns();
+      actions.forgetDeletedRuns('strava');
       await storageBack();
       expect((await stored()).decisions).toEqual({});
       // Connecting again starts from scratch: everything Strava lists comes in.
@@ -1378,7 +1397,7 @@ describe('two tabs open at once', () => {
     const second = await openTab();
     await second.actions.removeActivities(['strava:14000000001']);
     // The first tab has not read storage again when Strava is disconnected in it.
-    first.actions.forgetDeletedRuns();
+    first.actions.forgetDeletedRuns('strava');
     await vi.waitFor(async () => expect((await stored()).decisions).toEqual({}));
 
     // Connecting again starts from scratch: everything Strava lists comes in.

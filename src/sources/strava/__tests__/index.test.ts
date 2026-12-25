@@ -205,8 +205,8 @@ vi.mock('../../../data/actions', () => ({
     app.removed.push([...ids]);
     app.state.activities = app.state.activities.filter((a) => !ids.includes(a.id));
   },
-  forgetDeletedRuns: () => {
-    app.forgotDeleted++;
+  forgetDeletedRuns: (source: string) => {
+    if (source === 'strava') app.forgotDeleted++;
   },
 }));
 

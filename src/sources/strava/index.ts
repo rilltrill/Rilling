@@ -742,9 +742,10 @@ async function signOut(forgetKeys: boolean): Promise<void> {
   savePending(null);
   const ids = cachedStravaIds();
   await removeActivities(ids, false);
-  // Connecting again starts from scratch: every run Strava lists comes in, also those that were
-  // deleted here before.
-  forgetDeletedRuns();
+  // Connecting again starts from scratch: every run Strava lists comes in, also those of its
+  // runs that were deleted here before. (A run deleted as a workout from Apple Health or as a
+  // file stays deleted: that was a decision about a run that was here for good.)
+  forgetDeletedRuns('strava');
   publish({ ...NO_ERROR, syncing: false });
   // This device has forgotten the sign-in. Whether Strava has too cannot always be told from a
   // page, so say so unless Strava confirmed it. The keys are needed for the asking, which is why
