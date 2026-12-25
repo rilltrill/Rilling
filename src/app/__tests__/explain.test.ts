@@ -1585,47 +1585,84 @@ describe('how long the card gets', () => {
     ['apart, passed', { endGapM: 150, unjoined: 'passed', wayRoundM: 480, byHandM2: 9000 }, {}],
   ];
 
-  it('takes 55 words at most for the ground and the two ends, and a dozen or so for each note', () => {
-    let longest = 0;
+  it('takes 58 words at most for loops and the two ends, and a dozen or so for each note', () => {
+    // Every way of saying what the loops added: nothing, part, all, nearly all, more (a figure,
+    // or "a little more than that" where the figure would read the same as the loop's).
+    const HEADS = [
+      [40_000, 0],
+      [40_000, 12_500],
+      [40_000, 40_000],
+      [40_000, 43_000],
+      [159_982, 158_435],
+      [159_982, 164_695],
+    ] as const;
+    let longest = '';
     for (const [, base] of BOTH) {
       for (const settings of [base, off(base)]) {
         for (const [name, patch, run] of ENDS) {
           for (const count of [1, 3]) {
-            for (const gained of [0, 12_500, 40_000, 43_000]) {
+            for (const [areaM2, gained] of HEADS) {
               const told = (more: Partial<Activity>) => {
                 const activity = runOf({ ...run, ...more });
-                const loops = loopsFor(activity, settings, { count, ...patch });
+                const loops = loopsFor(activity, settings, { count, areaM2, ...patch });
                 return explainRun(activity, loops, gain(activity, loops, gained), settings).detail;
               };
               const plain = told({});
-              expect(words(plain), `${name}: ${plain}`).toBeLessThanOrEqual(55);
-              longest = Math.max(longest, words(plain));
+              expect(words(plain), `${name}: ${plain}`).toBeLessThanOrEqual(58);
+              if (words(plain) > words(longest)) longest = plain;
               const noted = told({
                 trackDetail: 'summary',
                 sportGuessed: true,
                 sport: 'trail-run',
               });
-              expect(words(noted) - words(plain), noted).toBeLessThanOrEqual(12 + 15);
+              expect(words(noted) - words(plain), noted).toBe(12 + 15);
             }
-          }
-        }
-        // Without a loop: the reason, what little the route does go round, the offer.
-        for (const gap of [0, 150, 260, 2600]) {
-          for (const tooSmallM2 of [0, 420]) {
-            const activity = runOf({ distanceM: 500 });
-            const loops = {
-              ...noLoops(activity, settings, gap),
-              ...(tooSmallM2 ? { tooSmallM2 } : {}),
-            };
-            const { detail } = explainRun(activity, loops, undefined, settings);
-            expect(words(detail), detail).toBeLessThanOrEqual(55);
-            longest = Math.max(longest, words(detail));
           }
         }
       }
     }
     // The bound is the longest there is, not a round number above it.
-    expect(longest).toBe(55);
+    expect(longest).toBe(
+      'One loop around 0.16 km². It added a little more than that: gaps under 25 m wide, such as a street, are filled in. Start and finish, 150 m apart, were not joined: that is more than a quarter of the way between them along the route. If you went round more, you can close it by hand.',
+    );
+    expect(words(longest)).toBe(58);
+  });
+
+  it('takes 61 words at most without a loop', () => {
+    // The reason, what little the route does go round, the offer.
+    let longest = '';
+    for (const [, base] of BOTH) {
+      for (const settings of [base, off(base)]) {
+        const coarse: Settings = {
+          ...settings,
+          loopParams: { ...settings.loopParams, minAreaM2: 25_000 },
+        };
+        for (const [rules, tooSmallM2] of [
+          [settings, 0],
+          [settings, 420],
+          [coarse, 24_996],
+        ] as const) {
+          for (const [, patch] of [['touching', { endGapM: 6 }, {}] as const, ...ENDS.slice(6)]) {
+            for (const endGapM of [patch.endGapM!, 10 * patch.endGapM!]) {
+              const activity = runOf();
+              const loops = loopsFor(activity, rules, {
+                count: 0,
+                ...patch,
+                endGapM,
+                ...(tooSmallM2 ? { tooSmallM2 } : {}),
+              });
+              const { detail } = explainRun(activity, loops, undefined, rules);
+              expect(words(detail), detail).toBeLessThanOrEqual(61);
+              if (words(detail) > words(longest)) longest = detail;
+            }
+          }
+        }
+      }
+    }
+    expect(longest).toBe(
+      'Start and finish, 150 m apart, were not joined: that is more than a quarter of the way between them along the route. On the way the route goes round just under 2.50 ha, and loops smaller than 2.50 ha are left out (“Smallest loop” in Settings). If you did go all the way round, you can close it by hand.',
+    );
+    expect(words(longest)).toBe(61);
   });
 
   it('says a block across a street from old ground, its ends left apart, in 46 words', () => {
