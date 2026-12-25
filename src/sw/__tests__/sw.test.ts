@@ -59,6 +59,10 @@ let cacheStorage: FakeCacheStorage;
 /** What the host answers for each path; a missing path is a 404. */
 let host: Map<string, string>;
 let requested: { url: string; cache: string | undefined }[];
+/** Paths the host answers by first sending the browser on to another address. */
+let redirected: Set<string>;
+/** The answers the host gave, by address, as the worker received them. */
+let sent: Map<string, Response>;
 let claimed: number;
 let skippedWaiting: number;
 
@@ -101,6 +105,8 @@ beforeEach(() => {
   cacheStorage = new FakeCacheStorage();
   host = new Map(Object.entries(BUILD));
   requested = [];
+  redirected = new Set();
+  sent = new Map();
   claimed = 0;
   skippedWaiting = 0;
   vi.stubGlobal('self', {
@@ -121,9 +127,15 @@ beforeEach(() => {
     requested.push({ url: request.url, cache: request.cache });
     const path = request.url.slice(SCOPE.length);
     const body = request.url.startsWith(SCOPE) ? host.get(path) : undefined;
-    return body === undefined
-      ? new Response('<h1>404</h1>', { status: 404 })
-      : new Response(body, { status: 200 });
+    const response =
+      body === undefined
+        ? new Response('<h1>404</h1>', { status: 404 })
+        : new Response(body, { status: 200, headers: { 'content-type': 'text/x-test' } });
+    // What a browser hands over after following a redirect: the file, marked as having come by
+    // way of one.
+    if (redirected.has(path)) Object.defineProperty(response, 'redirected', { value: true });
+    sent.set(request.url, response);
+    return response;
   });
 });
 
@@ -144,6 +156,33 @@ describe('installing a version', () => {
       .get('rilling-shell-/Rilling/-v2')!
       .match(`${SCOPE}index.html`);
     expect(await page!.text()).toBe(BUILD['index.html']);
+  });
+
+  it('stores a page that came by way of a redirect as a plain answer, which a browser will open', async () => {
+    // Some hosts answer index.html by sending the browser on to the folder's address. A browser
+    // refuses to open a page from an answer that is marked as redirected.
+    redirected.add('index.html');
+    await startWorker('v2', BUILD);
+    await dispatch('install');
+    const cache = cacheStorage.stores.get('rilling-shell-/Rilling/-v2')!;
+    const page = (await cache.match(`${SCOPE}index.html`))!;
+    expect(page.redirected).toBe(false);
+    // The same file, with the same status and headers.
+    expect(page.status).toBe(200);
+    expect(page.headers.get('content-type')).toBe('text/x-test');
+    expect(await page.clone().text()).toBe(BUILD['index.html']);
+    // Files that came straight are stored as the very answers the host gave.
+    const script = `${SCOPE}assets/index-NEW.js`;
+    expect(await cache.match(script)).toBe(sent.get(script));
+    expect(await cache.match(`${SCOPE}index.html`)).not.toBe(sent.get(`${SCOPE}index.html`));
+  });
+
+  it('checks a page that came by way of a redirect like any other', async () => {
+    redirected.add('index.html');
+    host.set('index.html', PREVIOUS_PAGE);
+    await startWorker('v2', BUILD);
+    await expect(dispatch('install')).rejects.toThrow(/index\.html/);
+    expect(stored()).toEqual({});
   });
 
   it('refuses the whole version when the host still hands out the previous page', async () => {
