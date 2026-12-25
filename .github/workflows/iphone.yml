@@ -63,8 +63,8 @@ jobs:
     name: Build and try in the iOS Simulator
     # An Apple-silicon Mac. These are sometimes all taken (see the note at the top): the two
     # jobs after this one then put the same steps on an Intel Mac.
-    runs-on: macos-latest
-    timeout-minutes: 45
+    runs-on: macos-26-intel
+    timeout-minutes: 75
     # A newer push makes the check of an older one pointless.
     concurrency:
       group: iphone-simulator-${{ github.ref }}
