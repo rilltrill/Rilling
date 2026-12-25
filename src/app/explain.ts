@@ -202,14 +202,24 @@ function worthClosing(activity: Activity, loops: ActivityLoops, rules: LoopParam
  */
 const OPEN_LOOP_SHARE = 0.4;
 
+/**
+ * See `alongShare`: how long the line has to stay beside the route to count as running along it,
+ * in times the distance that counts as beside. (A route that leaves the line at an angle of 30
+ * degrees or more is not beside it for this long. A diagonal across a long block is, at both of
+ * its ends, and a higher figure loses that to a few metres of GPS wobble.)
+ */
+const ALONG_RUN = 2;
+
 /** Per track: the distance that counted as "along" when it was last asked for, and the answer. */
 const alongShares = new WeakMap<readonly string[], [nearM: number, share: number]>();
 
 /**
  * The share of the straight line from finish to start that runs along the route: that has some
- * of the route within `nearM` beside it. (A stretch of the route covers the piece of the line it
- * lies beside, so a street that crosses the line covers next to nothing of it, and the two
- * stretches that lead up to the line's ends cover only what they run along.) Tracks never change
+ * of the route within `nearM` beside it, for at least `ALONG_RUN` times that distance on end. (A
+ * stretch of the route covers the piece of the line it lies beside, so a street that crosses the
+ * line covers next to nothing of it. Every route is beside the line where it leaves it, at the
+ * two ends, for a few metres: that is not running along it, and without the least length it
+ * would make the missing piece of any route a little shorter than the line.) Tracks never change
  * once stored, so the answer is kept per track.
  */
 function alongShare(activity: Pick<Activity, 'track'>, nearM: number): number {
@@ -253,14 +263,22 @@ function alongShare(activity: Pick<Activity, 'track'>, nearM: number): number {
         [t0, d0] = [t1, d1];
       }
     }
+    // The pieces joined up where they meet or overlap; those long enough count.
     beside.sort((a, b) => a[0] - b[0]);
     let covered = 0;
-    let reach = 0;
+    let from = 0;
+    let reach = -1;
+    const count = () => {
+      if (reach - from >= ALONG_RUN * nearM) covered += reach - from;
+    };
     for (const [lo, hi] of beside) {
-      if (hi <= reach) continue;
-      covered += hi - Math.max(lo, reach);
-      reach = hi;
+      if (lo > reach) {
+        count();
+        from = lo;
+      }
+      if (hi > reach) reach = hi;
     }
+    count();
     if (length > 0) share = Math.min(1, covered / length);
   }
   alongShares.set(activity.track, [nearM, share]);

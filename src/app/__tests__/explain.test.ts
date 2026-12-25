@@ -2512,6 +2512,42 @@ describe('checked against the real loop finder', () => {
       expect(pressed('more', arc(0.55)).open.verdict.canForceClose).toBe(true);
     });
 
+    it('is not made for half a circle however small: leaving the line is not running along it', () => {
+      // Every route is beside the line from finish to start for a few metres at each end. Counted
+      // as "along the route", those metres made the missing piece of a small half circle shorter
+      // than the line, and the button was offered at a low "Start and finish".
+      const arc = (radiusM: number, turn: number) => {
+        const shape: XY[] = [];
+        const steps = Math.round((2 * Math.PI * radiusM * turn) / 10);
+        for (let i = 0; i <= steps; i++) {
+          const a = (2 * Math.PI * turn * i) / steps;
+          shape.push(pt(radiusM * Math.cos(a), radiusM * Math.sin(a)));
+        }
+        return shape;
+      };
+      for (const [radiusM, finishSnapM] of [
+        [60, 100],
+        [60, 0],
+        [120, 200],
+        [120, 0],
+        [500, 200],
+      ] as const) {
+        const name = `radius ${radiusM} m, start and finish ${finishSnapM} m`;
+        const settings: Settings = { ...METRIC, loopParams: { ...METRIC.loopParams, finishSnapM } };
+        const { open, addedM2 } = pressed('half', arc(radiusM, 0.5), settings);
+        expect(open.loops.unjoined, name).toBe('far');
+        expect(addedM2, name).toBeGreaterThan(0.37 * open.loops.endGapM ** 2);
+        expect(addedM2, name).toBeLessThan(0.4 * open.loops.endGapM ** 2);
+        expect(open.verdict.canForceClose, name).toBe(false);
+      }
+      // Two streets at a right angle, where the line leaves both at 45 degrees: no button either.
+      for (const legM of [150, 400]) {
+        const { open } = pressed('corner', [pt(0, 0), pt(legM, 0), pt(legM, legM)]);
+        expect(open.loops.unjoined).toBe('far');
+        expect(open.verdict.canForceClose).toBe(false);
+      }
+    });
+
     it('is not made for a way from A to B that the line would run back along', () => {
       // 3 km along a road with a lap of a park on the way, ending a little to one side of the
       // road; a kilometre along a road and 60 m up a side street; a start up a side street, out
