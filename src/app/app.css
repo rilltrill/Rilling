@@ -1043,6 +1043,21 @@ details.more[open] > summary {
   }
 }
 
+/* A low window too narrow for the card to stand beside the map (half of a split screen) has some
+   130 px for the card across it, below the map buttons. There the name keeps to one line and the
+   head is set closer, so that the three tiles are in view under it: with a name of two lines 40 px
+   were left, and the tiles were out of sight. The rest is read by scrolling. */
+@media (max-width: 439px) and (max-height: 380px) {
+  .runcard .sheet-head {
+    padding-top: 8px;
+    padding-bottom: 4px;
+  }
+  .runcard-title h2 {
+    -webkit-line-clamp: 1;
+    line-clamp: 1;
+  }
+}
+
 .verdict {
   margin: 12px 0 0;
   padding: 2px 0 2px 12px;

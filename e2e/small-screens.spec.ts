@@ -1,5 +1,15 @@
 import { expect, test, type Locator, type Page } from '@playwright/test';
-import { connectSlowStrava, dock, isPhoneLayout, openApp, openSection, subline } from './helpers';
+import {
+  connectSlowStrava,
+  dock,
+  gpxFile,
+  importFiles,
+  isPhoneLayout,
+  openApp,
+  openSection,
+  settled,
+  subline,
+} from './helpers';
 
 /*
  * Things that must fit where they are shown, on the smallest phones as on a desk: nothing cut
@@ -200,6 +210,38 @@ for (const size of [
     }
   });
 }
+
+test('in a low window too narrow for a card beside the map, the tiles of a run with a long name are in view', async ({
+  page,
+}) => {
+  test.skip(!isPhoneLayout(page), 'This is about the phone layout');
+  // Half of a split screen: the card lies across it, below the map buttons, some 140 px high.
+  await page.setViewportSize({ width: 360, height: 330 });
+  await openApp(page);
+  const name = 'Lunch run along the canal and back again with Sam and the dog, slowly';
+  await importFiles(page, [
+    gpxFile({ lat: 51.5, lon: -0.12, sizeM: 400, start: '2026-04-03T07:00:00Z', name }),
+  ]);
+  await expect(subline(page)).toHaveText('1 loop from 1 run', { timeout: 30_000 });
+  await settled(page);
+  await openSection(page, 'Runs');
+  await page.locator('.run-row', { hasText: name }).first().click();
+  const card = page.locator('.runcard');
+  await expect(card).toBeVisible();
+  await expect(card.locator('.tile dt')).toHaveText(['New ground', 'Enclosed', 'Loops']);
+
+  // The name keeps to one line here. (On two lines it left 50 px under the card's head, and the
+  // tiles are 60 px high.) Measured once the card has slid into place.
+  await card.evaluate((el) => Promise.all(el.getAnimations().map((a) => a.finished)));
+  const body = await boxOf(card.locator('.sheet-body'));
+  const row = await boxOf(card.locator('.tiles'));
+  const where = `tiles ${row.top}..${row.bottom}, the card's body ${body.top}..${body.bottom}`;
+  expect(row.top, where).toBeGreaterThanOrEqual(body.top);
+  expect(row.bottom, where).toBeLessThanOrEqual(body.bottom + 0.5);
+  // The card's own buttons are still there to be pressed.
+  await card.getByRole('button', { name: 'Close', exact: true }).click();
+  await expect(card).toHaveCount(0);
+});
 
 // ------------------------------------------------------------------ the territory colours
 
