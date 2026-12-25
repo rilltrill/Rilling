@@ -91,8 +91,8 @@ const JOIN_MARK_PICTURE: Record<MapTheme, string> = {
  * The selected run: the outline of its loops lies under everything else of it. Along the route it
  * is hidden by the route, and along a closing line by that line's dark band, on which the dashes
  * are drawn. (Drawn above them, as it once was, it filled the gaps between the dashes: the line
- * the run's card calls dashed looked solid.) The band lies under the route so that it takes no
- * bite out of the route where the two meet.
+ * that closes the loop looked like more of the route.) The band lies under the route so that it
+ * takes no bite out of the route where the two meet.
  */
 const LAYERS: maplibregl.AddLayerObject[] = [
   { id: 'rl-heat', type: 'fill', source: SOURCES.loops, paint: { 'fill-antialias': false } },
@@ -469,11 +469,11 @@ export class MapController {
   }
 
   /**
-   * A closing line has to be seen as the dashed line the run's card says it is, also when a whole
-   * run is fitted on a phone and the line is a dozen pixels long. So at zooms where it is short
-   * on screen its dashes are finer, and the start and finish dots give way to it: they are drawn
-   * smaller and step back from it (see `dotLook`). Without such a line the dots are simply drawn
-   * at their usual size.
+   * A closing line (the run's card says it is drawn on the map) has to be told from the route by
+   * its dashes, also when a whole run is fitted on a phone and the line is a dozen pixels long. So
+   * at zooms where it is short on screen its dashes are finer, and the start and finish dots give
+   * way to it: they are drawn smaller and step back from it (see `dotLook`). Without such a line
+   * the dots are simply drawn at their usual size.
    *
    * Zoomed out further the line is too short for any of that: two or three pixels, under the dots.
    * There the dot at its end gets a ring of dashes round it instead, or nothing on the map would
