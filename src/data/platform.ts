@@ -8,7 +8,10 @@ export function isNative(): boolean {
   if (!Capacitor.isNativePlatform()) return false;
   // The app serves its pages from an address of its own. Another app's built-in browser can
   // look like a native shell to the check above while showing the website; that is no app.
-  // (localhost: the app's pages served from a development machine.)
+  // (localhost: the shell on Android, and pages served to the Simulator from the same Mac.
+  // Pages served to a real iPhone from a development machine come from that machine's network
+  // address and count as the website here: to try Apple Health on a phone, build the pages
+  // into the app with `npx cap sync`.)
   return location.protocol === 'capacitor:' || location.hostname === 'localhost';
 }
 

@@ -317,8 +317,9 @@ private final class RoutePoints {
 /// So when the app is started there with RILLING_SAMPLE_WORKOUTS=1, the permission sheet also
 /// asks to write, and three small workouts are saved before the first read: two outdoor runs
 /// round a block each, and a treadmill run. The check then reads them back through the same
-/// code a real iPhone uses. (Asking to write needs NSHealthUpdateUsageDescription in Info.plist;
-/// the workflow adds it for its own build.)
+/// code a real iPhone uses. (Asking to write needs NSHealthUpdateUsageDescription in Info.plist.
+/// It is there in every build, worded for the app as it ships, which never asks to write; so in
+/// this check, and only there, the sheet shows "does not save anything" beside a request to save.)
 enum SampleWorkouts {
     static var wanted: Bool {
         ProcessInfo.processInfo.environment["RILLING_SAMPLE_WORKOUTS"] == "1"

@@ -4,8 +4,13 @@
 #               and has a UI test connect Apple Health and read workouts from it. Then builds
 #               the app for a real iPhone, unsigned, and keeps that file with the run.
 #   testflight  optional: a signed build, uploaded to TestFlight, from where it installs on your
-#               iPhone. Runs on pushes to main and from "Run workflow", and only when the four
-#               secrets below exist. See "iPhone app" in the README.
+#               iPhone. Runs on pushes to main (once the simulator job has passed) and from
+#               "Run workflow", and only when the four secrets below exist. See "iPhone app" in
+#               the README.
+#
+# When no Mac is free, GitHub gives up after about 15 minutes and the run fails with "The job was
+# not acquired by Runner of type hosted even after multiple attempts". Nothing was built then:
+# "Re-run failed jobs" on the run's page tries again.
 #
 # Secrets for TestFlight (Settings → Secrets and variables → Actions):
 #   APPLE_TEAM_ID                     the 10-character Team ID
@@ -38,21 +43,21 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: iphone-${{ github.ref }}
-  cancel-in-progress: true
-
 env:
+  # Also in capacitor.config.ts, the Xcode project and the UI test.
   BUNDLE_ID: io.github.rilltrill.rilling
 
 jobs:
   simulator:
     name: Build and try in the iOS Simulator
-    # An Apple-silicon Mac. (On GitHub's Intel Macs the Simulator has no graphics card to draw
-    # the map with, and the test below crawls.) These are sometimes all taken for a while; the
-    # job then waits in the queue.
+    # An Apple-silicon Mac. (On GitHub's Intel Macs the test below crawls.) These are sometimes
+    # all taken; see the note at the top.
     runs-on: macos-latest
     timeout-minutes: 45
+    # A newer push makes the check of an older one pointless.
+    concurrency:
+      group: iphone-simulator-${{ github.ref }}
+      cancel-in-progress: true
     steps:
       - uses: actions/checkout@v7
 
@@ -69,7 +74,8 @@ jobs:
 
       # Without the map: the Simulator on a cloud Mac has no graphics card, and the web view's
       # drawing process crashes over and over when the map starts. Everything else is the app
-      # as it ships. (The TestFlight build below is built with the map.)
+      # as it ships. (The TestFlight build below is built with the map; no run of this
+      # workflow ever starts that build, so the map inside the app is not covered here.)
       - name: Build the web app
         run: npx vite build
         env:
@@ -124,6 +130,13 @@ jobs:
           xcrun simctl bootstatus "$UDID" -b > /dev/null
           xcrun simctl install "$UDID" build/Build/Products/Debug-iphonesimulator/App.app
           echo "installed"
+          # Start it once and close it again. The first start of an app in a Simulator that has
+          # just booted can take longer than the UI test is willing to wait; this one changes
+          # nothing in the app (nothing is pressed) and leaves everything warm for the test.
+          xcrun simctl launch "$UDID" "$BUNDLE_ID" > /dev/null 2>&1 || echo "::warning::The warm-up start did not work"
+          sleep 30
+          xcrun simctl terminate "$UDID" "$BUNDLE_ID" > /dev/null 2>&1 || true
+          echo "warmed up"
 
       # A UI test taps through the app like a person would. First the app as it ships: Connect
       # Apple Health, Apple's permission sheet (reading only), and an empty Health. Then the
@@ -146,15 +159,36 @@ jobs:
               sleep 0.3
             done ) &
           photographer=$!
-          xcodebuild test \
-            -project ios/SmokeTest/SmokeTest.xcodeproj \
-            -scheme SmokeTest \
-            -destination "id=$UDID" \
-            -derivedDataPath build-smoke \
-            CODE_SIGN_IDENTITY=- \
-            > smoke.log 2>&1 && passed=yes || passed=no
+          ui_test() {
+            xcodebuild test \
+              -project ios/SmokeTest/SmokeTest.xcodeproj \
+              -scheme SmokeTest \
+              -destination "id=$UDID" \
+              -derivedDataPath build-smoke \
+              CODE_SIGN_IDENTITY=- \
+              > smoke.log 2>&1
+          }
+          ui_test && passed=yes || passed=no
+          # A slow cloud Mac sometimes does not get the app started in time ("Failed to launch"),
+          # before the test has touched anything. That says nothing about the app, and nothing
+          # has changed yet, so the test is run once more. Any later failure counts as it is.
+          if [ "$passed" = no ] && grep -q 'Failed to launch' smoke.log && ! grep -q 'SMOKE: the page is up' smoke.log; then
+            echo "::warning::The Simulator did not start the app in time; running the UI test once more"
+            cp smoke.log smoke-first-try.log
+            xcrun simctl terminate "$UDID" "$BUNDLE_ID" > /dev/null 2>&1 || true
+            sleep 20
+            ui_test && passed=yes || passed=no
+          fi
           kill "$photographer" 2> /dev/null || true
           grep -E 'SMOKE:|Test Case|error:|XCTAssert|failed|TEST SUCCEEDED|TEST FAILED' smoke.log | cut -c1-600 | head -60
+          # A pass has to show what it did: territory from workouts that came out of Health.
+          if [ "$passed" = yes ] && ! grep -q 'SMOKE: territory drawn from workouts read out of Apple Health' smoke.log; then
+            echo "::error::The UI test ended without reaching the territory from Apple Health"
+            passed=no
+          fi
+          # The look at the Apple Health card under Add runs is an extra: said, not required.
+          grep -q 'SMOKE: the card counts 3 workouts, 2 with a route' smoke.log \
+            || echo "::warning::The UI test did not see the workout count on the Apple Health card"
           if [ "$passed" = no ]; then
             echo "----- the end of the test log -----"
             tail -n 700 smoke.log | cut -c1-220
@@ -172,7 +206,9 @@ jobs:
           xcrun simctl io "$UDID" screenshot pictures/9-at-the-end.png > /dev/null 2>&1 || true
           for png in pictures/*.png; do
             [ -f "$png" ] || continue
-            sips -Z 1100 -s format jpeg -s formatOptions 45 "$png" --out "${png%.png}.jpg" > /dev/null
+            # A picture that cannot be read (an empty file from a screenshot that failed) is
+            # left out; pictures never fail the job.
+            sips -Z 1100 -s format jpeg -s formatOptions 45 "$png" --out "${png%.png}.jpg" > /dev/null 2>&1 || continue
             echo "-----BEGIN PICTURE $(basename "${png%.png}")-----"
             base64 -i "${png%.png}.jpg" | fold -w 2000
             echo
@@ -196,6 +232,7 @@ jobs:
           path: |
             xcodebuild.log
             smoke.log
+            smoke-first-try.log
             pictures/*.png
           retention-days: 7
           if-no-files-found: ignore
@@ -246,11 +283,13 @@ jobs:
           ls -lh Rilling-unsigned.ipa
           sleep 5
 
+      # Not packed into a zip: the download is the .ipa itself, as sideloading tools want it.
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:
           name: rilling-iphone-unsigned
           path: Rilling-unsigned.ipa
+          archive: false
           retention-days: 30
           if-no-files-found: ignore
 
@@ -285,26 +324,42 @@ jobs:
   #
   # NOT YET RUN FOR REAL: this job needs a paid Apple developer account, which the build check
   # does not have. It follows Apple's documented flow, but expect to adjust it at the first run.
+  #
+  # A push to main uploads only a build that passed the simulator job. "Run workflow" uploads
+  # whatever that job says (it is the way to get a build out when no Mac was free for the
+  # check), but waits for it to end. An upload under way is never cancelled by a newer push.
   testflight:
     name: Signed build to TestFlight
-    needs: [signing-check]
+    needs: [signing-check, simulator]
     if: >-
+      always() &&
       needs.signing-check.outputs.enabled == 'true' &&
-      ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      ((github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+        needs.simulator.result == 'success') ||
        (github.event_name == 'workflow_dispatch' && inputs.testflight))
     runs-on: macos-latest
     timeout-minutes: 90
+    concurrency:
+      group: iphone-testflight
+      cancel-in-progress: false
     env:
-      BUILD_NUMBER: ${{ github.run_number }}
+      # Running the same run again must not upload the same build number twice: App Store
+      # Connect refuses a number it has seen.
+      BUILD_NUMBER: ${{ github.run_number }}.${{ github.run_attempt }}
       APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
       KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
       ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
     steps:
       - uses: actions/checkout@v7
 
-      - uses: maxim-lobanov/setup-xcode@v1
-        with:
-          xcode-version: latest-stable
+      # The newest released Xcode on this Mac, picked by hand: the job that holds the signing
+      # key runs no action from outside GitHub's own.
+      - name: Pick Xcode
+        run: |
+          newest=$(ls -d /Applications/Xcode_*.app | grep -viE 'beta|candidate|_rc' | sort -V | tail -n 1)
+          echo "Using $newest"
+          sudo xcode-select -s "$newest/Contents/Developer"
+          xcodebuild -version
 
       - uses: actions/setup-node@v7
         with:

@@ -153,8 +153,9 @@ territory is drawn either way).
   recorded it or an app that saves to Health. After that Rilling asks Health for what is new each
   time you open it, so a run is on the map moments after your watch has synced. (A watch hands
   over the workout first and its route a little later; Rilling keeps asking for the route for
-  three days before it files the workout as one without.) Workouts are only read, never changed,
-  and nothing leaves the phone. A run you delete in Rilling is not read again; **Read everything
+  three days before it files the workout as one without. That holds for every sport, and for
+  a route Health could not hand over just then.) Workouts are only read, never changed, and
+  nothing leaves the phone. A run you delete in Rilling is not read again; **Read everything
   again** brings it back. A workout you delete in Health stays in Rilling until you delete it
   there too.
 - Strava's sign-in returns to the app by itself, backups are handed to the iOS share sheet
@@ -179,15 +180,28 @@ npm run ios          # builds the pages, copies them into ios/, opens Xcode
 
 In Xcode select the **App** target, open **Signing & Capabilities** and choose your team (a free
 Apple ID works). If Xcode says the bundle identifier is taken, change it to one of your own.
-Connect the iPhone, pick it at the top of the window and press Run. With a free Apple ID the app
-stops opening after seven days and has to be run from Xcode again; with a paid membership it
-lasts a year, or use TestFlight as below.
+Connect the iPhone, pick it at the top of the window and press Run. Two things iOS asks for the
+first time: **Developer Mode** has to be switched on (Settings → Privacy & Security → Developer
+Mode, then a restart), and with a free Apple ID the app only opens once you have trusted
+yourself as its developer (Settings → General → VPN & Device Management). With a free Apple ID
+the app stops opening after seven days and has to be run from Xcode again; with a paid
+membership it lasts a year, or use TestFlight as below.
 
 ### Without a Mac: built in the cloud
 
 The **iPhone app** workflow (`.github/workflows/iphone.yml`) builds the app on GitHub's Macs. It
 compiles the app, starts it in the iOS Simulator and has a test tap through it: Connect Apple
 Health, Apple's permission sheet, then territory from sample workouts read back out of Health.
+
+Two limits of that check:
+
+- **It covers everything but the map.** The Simulator on a cloud Mac has no graphics card, so
+  the check builds the pages without the map. The build with the map is compiled for a real
+  iPhone on every run, but nothing starts it: the map inside the app is untested until someone
+  opens it on a phone. (The same map code runs on the website, where it is tested.)
+- **GitHub does not always have a Mac free.** A run that fails after about 15 minutes with "The
+  job was not acquired by Runner of type hosted" built nothing; open the run and press **Re-run
+  failed jobs**.
 
 Given an Apple Developer Program membership it can also sign the app and send it to TestFlight,
 from where it installs on your iPhone like any app. Two things to know first:
@@ -200,26 +214,31 @@ from where it installs on your iPhone like any app. Two things to know first:
 
 1. In [App Store Connect](https://appstoreconnect.apple.com) open **Users and Access →
    Integrations → App Store Connect API** and create a team key with the **Admin** role (the
-   build creates its own signing certificate with it). Note the Key ID and the Issuer ID and
-   download the `.p8` file; it can be downloaded only once.
+   build creates its own signing certificate with it). The first time, that page shows a
+   **Request Access** button instead, which the account holder has to press once. Note the Key
+   ID and the Issuer ID and download the `.p8` file; it can be downloaded only once.
 2. Under [Identifiers](https://developer.apple.com/account/resources/identifiers/list) register
    an App ID with the bundle identifier `io.github.rilltrill.rilling` and tick **HealthKit**.
-   Then in App Store Connect create the app (**Apps → + → New App**): platform iOS, any name
-   that is still free (the name on the Home Screen stays "Rilling"), that bundle identifier, and
-   anything for the SKU, for instance `rilling`. For an identifier of your own, change it in
-   four places: `appId` in `capacitor.config.ts`, `PRODUCT_BUNDLE_IDENTIFIER` (twice) in
-   `ios/App/App.xcodeproj/project.pbxproj`, `BUNDLE_ID` in `.github/workflows/iphone.yml` and
-   the identifier in `ios/SmokeTest/Sources/SmokeTest.swift`.
+   An identifier belongs to whoever registers it first, across all of Apple's developers: if
+   Apple says this one is not available, pick one of your own (for instance
+   `io.github.yourname.rilling`) and change it in `appId` in `capacitor.config.ts`,
+   `PRODUCT_BUNDLE_IDENTIFIER` (twice) in `ios/App/App.xcodeproj/project.pbxproj`, and, for the
+   Simulator check, `BUNDLE_ID` in `.github/workflows/iphone.yml` and the identifier in
+   `ios/SmokeTest/Sources/SmokeTest.swift`. Then in App Store Connect create the app (**Apps →
+   - → New App**): platform iOS, any name that is still free (the name on the Home Screen stays
+     "Rilling"), that bundle identifier, and anything for the SKU, for instance `rilling`.
 3. In the repository's **Settings → Secrets and variables → Actions** add four secrets:
    `APPLE_TEAM_ID` (ten characters, shown under Membership details),
    `APP_STORE_CONNECT_API_KEY_ID`, `APP_STORE_CONNECT_API_ISSUER_ID` and
    `APP_STORE_CONNECT_API_KEY_BASE64`: the `.p8` file as one line of base64, which
    `base64 -w0 AuthKey_XXXX.p8` prints on Linux, `base64 -i AuthKey_XXXX.p8` on a Mac, and
-   `[Convert]::ToBase64String([IO.File]::ReadAllBytes("AuthKey_XXXX.p8"))` in Windows
-   PowerShell.
+   `[Convert]::ToBase64String([IO.File]::ReadAllBytes((Resolve-Path .\AuthKey_XXXX.p8)))` in
+   Windows PowerShell, run in the folder the file is in.
 4. Run the workflow: **Actions → iPhone app → Run workflow**. That button only appears once the
    workflow file is on the default branch (`main`); a push to `main` that touches the app starts
-   it as well. About a quarter of an hour after it finishes the build appears in App Store
+   it as well, and then uploads only a build that passed the Simulator check. (Run workflow
+   uploads whatever the check says, after waiting for it: the way out when no Mac was free.)
+   About a quarter of an hour after it finishes the build appears in App Store
    Connect under **TestFlight**. Create an internal testing group there, add yourself, and
    install the build with the TestFlight app on the iPhone. A TestFlight build works for 90
    days; run the workflow again for a fresh one.
@@ -230,15 +249,18 @@ secrets are missing.
 ### Without a Mac and without the membership: sideloading
 
 Every run of the workflow also builds the app for a real iPhone and keeps it with the run as
-`Rilling-unsigned.ipa` (**Actions → iPhone app →** the latest run **→ Artifacts →
-rilling-iphone-unsigned**; GitHub keeps it for 30 days). An iPhone will not open that file as it
-is: it has to be signed first. Sideloading tools such as AltStore or Sideloadly do that from a
-Windows PC or a Mac with a free Apple ID and put the app on the iPhone. Such an install lasts
-seven days, then the tool has to sign it again, and you hand the tool your Apple ID to do it.
+`Rilling-unsigned.ipa` (**Actions → iPhone app →** the latest run **→ Artifacts**; GitHub keeps
+it for 30 days). Downloading it needs a GitHub sign-in, and if what arrives is a `.zip`, unpack
+it once: the `.ipa` is inside. An iPhone will not open that file as it is: it has to be signed
+first. Sideloading tools such as AltStore or Sideloadly do that from a Windows PC or a Mac with
+a free Apple ID and put the app on the iPhone. Such an install lasts seven days, then the tool
+has to sign it again, and you hand the tool your Apple ID to do it. The iPhone asks for
+Developer Mode and for trusting the developer, as described under "With a Mac".
 
 **Not tried.** In particular it depends on the tool whether the permission to read Apple Health
-survives the signing. Without it, Connect Apple Health says that Health could not be read, and
-everything else (files, Strava, the map) works as on the website.
+survives the signing. Without it, Connect Apple Health says that this copy of the app was put
+together without that permission, and everything else (files, the Health export, Strava, the
+map) works as on the website.
 
 The app keeps its runs in its own storage, separate from Safari and from the website installed
 to the Home Screen. To move over, save a backup there (**Settings → Save a backup**) and add
