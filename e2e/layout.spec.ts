@@ -1,5 +1,13 @@
 import { expect, test, type Page } from '@playwright/test';
-import { importFiles, isPhoneLayout, openApp, openSection, settled, subline } from './helpers';
+import {
+  connectSlowStrava,
+  importFiles,
+  isPhoneLayout,
+  openApp,
+  openSection,
+  settled,
+  subline,
+} from './helpers';
 
 /*
  * What can be seen of a selected run: the run itself next to its card, on small and odd screens
@@ -209,6 +217,12 @@ for (const size of [
   { width: 390, height: 664 },
   { width: 390, height: 844 },
   { width: 320, height: 568 },
+  // Too low for a card below all the map buttons (a small phone inside a browser's own bars):
+  // the run has the strip beside the two buttons that stay, some 100 px high. On a phone 320 px
+  // wide the headline once took all but 45 px of that strip, and the run was drawn under its card.
+  { width: 320, height: 480, low: true },
+  { width: 320, height: 441, low: true },
+  { width: 360, height: 460, low: true },
 ]) {
   test(`on a ${size.width}x${size.height} phone a long thin run is shown above its card, whichever way it lies`, async ({
     page,
@@ -229,10 +243,45 @@ for (const size of [
       expect(seen.run.right, name).toBeLessThan(size.width);
       expect(seen.run.top, name).toBeGreaterThan(0);
       const long = Math.max(seen.run.right - seen.run.left, seen.run.bottom - seen.run.top);
-      expect(long, name).toBeGreaterThan(100);
+      // In the low strip a run that lies north to south has some 80 px to itself.
+      expect(long, name).toBeGreaterThan(size.low ? 60 : 100);
     }
   });
 }
+
+test('on a low phone a run is in view above its card while a progress bar is up, and when the bar has gone', async ({
+  page,
+}) => {
+  test.skip(!isPhoneLayout(page), 'This is about the phone layout');
+  await page.setViewportSize({ width: 360, height: 460 });
+  await openApp(page);
+  await importFiles(page, [CANAL, RIVER]);
+  await expect(subline(page)).toHaveText('2 loops from 2 runs', { timeout: 30_000 });
+  await settled(page);
+  // A sync with Strava that does not end. With a card open its bar stands where the headline
+  // stood, beside the two map buttons: in the strip the run would have had.
+  const strava = await connectSlowStrava(page);
+  // Messages drop in over the top of the screen for a few seconds: let them go first.
+  const messages = page.locator('.toast');
+
+  for (const name of ['Canal', 'River north']) {
+    await openRun(page, name);
+    await expect(page.locator('.statcard')).toBeHidden();
+    await expect(messages).toHaveCount(0, { timeout: 15_000 });
+    const seen = await runInView(page, `${name} with the bar up`);
+    expect(seen.run.bottom, name).toBeLessThan(seen.card.top);
+  }
+
+  // The bar goes: the card takes its room back, and the run moves to the strip that is free now.
+  const withBar = (await page.locator('.runcard').boundingBox())!;
+  await page.locator('.jobbar').getByRole('button', { name: 'Stop' }).click();
+  await expect(page.locator('.jobbar')).toHaveCount(0);
+  await expect(messages).toHaveCount(0, { timeout: 15_000 });
+  const seen = await runInView(page, 'the bar gone');
+  expect(seen.card.top).toBeLessThan(withBar.y - 30);
+  expect(seen.run.bottom).toBeLessThan(seen.card.top);
+  strava.answer();
+});
 
 // ------------------------------------------------------------------ the screen changes shape
 

@@ -256,6 +256,17 @@ test('on a narrow phone the progress bar and its Stop button keep clear of the m
   await expect(page.getByRole('button', { name: 'Show the routes of my runs' })).toBeVisible();
   expect(await progressBar(page), 'nothing open').toEqual(fine);
 
+  // With a run's card open on a low screen the headline is gone, and the bar stands at the top,
+  // beside the two buttons that stay. (A message drops in over the top of the screen for a few
+  // seconds, as it does over the headline: the one about Strava has to go first.)
+  await page.setViewportSize({ width: 320, height: 480 });
+  await openSection(page, 'Runs');
+  await page.locator('.run-row', { hasText: 'Almost made it round' }).first().click();
+  await expect(page.locator('.runcard')).toBeVisible();
+  await expect(page.locator('.statcard')).toBeHidden();
+  await expect(page.locator('.toast')).toHaveCount(0, { timeout: 15_000 });
+  expect(await progressBar(page), 'a card open on a low screen').toEqual(fine);
+
   // And Stop stops it.
   await bar.getByRole('button', { name: 'Stop' }).click();
   await expect(bar).toHaveCount(0);

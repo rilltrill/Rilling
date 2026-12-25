@@ -564,26 +564,32 @@ code {
   }
 }
 
-/* A phone held sideways has no room for a card below all the buttons: there the lower ones step
-   aside for a card as they do for a sheet, and the card stops below the two that stay. */
+/* A low screen (a phone held sideways, a small phone inside a browser's own bars) has no room for
+   a card below all the buttons: there the lower ones step aside for a card as they do for a
+   sheet, and the card stops below the two that stay. The strip of map beside those two is then
+   all the map there is for the run, and the headline lies in it: on a phone 320 px wide it left
+   45 px, too little to draw a run in, and the run ended up under its own card. So the headline
+   gives way to an open card as well. */
 @media (max-width: 699px) and (max-height: 520px) {
   .card-open {
     --mapctl-h: 90px;
   }
   .card-open .mapctl-layers,
-  .card-open .zoom-buttons {
-    display: none;
-  }
-}
-
-/* A small phone held sideways is too low for the headline, a run's card and the dock one above
-   the other: some 60 px were left for everything the card says. There the headline gives way to
-   an open card, and the card stands beside the map rather than across it, so that the run it is
-   about still has map to be seen on. */
-@media (max-width: 699px) and (max-height: 440px) {
+  .card-open .zoom-buttons,
   .card-open .statcard {
     display: none;
   }
+  /* A progress bar stands where the headline stood for as long as it is up, in the run's strip.
+     The card then stops lower by the height of the bar, and the run is shown under the bar. */
+  .card-open.job-up {
+    --mapctl-h: 158px;
+  }
+}
+
+/* A small phone held sideways is too low even so for a run's card and the dock one above the
+   other: some 60 px were left for everything the card says. There the card stands beside the map
+   rather than across it, so that the run it is about still has map to be seen on. */
+@media (max-width: 699px) and (max-height: 440px) {
   .card-open .column-body {
     width: min(66%, 360px);
     max-height: none;

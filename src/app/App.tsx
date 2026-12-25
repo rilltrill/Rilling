@@ -110,6 +110,7 @@ export function App() {
   const empty = useApp((s) => s.activities.length === 0);
   const color = useApp((s) => s.settings.color);
   const stranded = useApp((s) => s.strava.strandedCode);
+  const busy = useApp((s) => s.job !== null);
   const [dropping, setDropping] = useState(false);
   const [mapFailed, setMapFailed] = useState(false);
   const noteMapFailed = useCallback(() => setMapFailed(true), []);
@@ -171,8 +172,11 @@ export function App() {
   // does not: it stops below them, so the run it describes can be seen above it.
   const covered = welcome || (panel !== 'none' && !selectedId);
 
+  // What is open, and whether the progress bar is up: the style sheet lays the screen out by these.
+  const state = `${covered ? ' sheet-open' : ''}${selectedId ? ' card-open' : ''}${busy ? ' job-up' : ''}`;
+
   return (
-    <main className={`app${covered ? ' sheet-open' : ''}${selectedId ? ' card-open' : ''}`}>
+    <main className={`app${state}`}>
       <ErrorBoundary fallback={() => <MapUnavailable onShown={noteMapFailed} />}>
         <Suspense fallback={<div className="map map-loading" />}>
           <MapView />
