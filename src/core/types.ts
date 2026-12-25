@@ -92,6 +92,13 @@ export interface Activity {
    * newer copy replaces this one.
    */
   cleaner?: number;
+  /**
+   * Metres of the recording that the cleaner cut out as driven (not part of `distanceM`). With
+   * it, a copy of the same run that nothing could be cut from is still recognised: the two are
+   * the same length as recorded. Absent when nothing was cut, and on runs stored before this was
+   * kept.
+   */
+  drivenM?: number;
   externalUrl?: string;
   /**
    * Set (epoch ms) only for records fetched through the Strava API. Strava's API terms allow such
@@ -116,6 +123,7 @@ export type ActivityLite = Pick<
   | 'trackDetail'
   | 'importedAt'
   | 'cleaner'
+  | 'drivenM'
 > & {
   /**
    * The route itself (`track`), carried only by a run nobody recorded a start for. Such a run has

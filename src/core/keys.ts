@@ -67,7 +67,8 @@ export function loopCacheKey(
  * example an Apple Watch run that Strava also imported).
  *
  * Two copies that started in the very same second are the same recording whatever their lengths:
- * a newer cleaner may have cut a drive out of one of them.
+ * a newer cleaner may have cut a drive out of one of them. Seconds apart, a copy with a drive cut
+ * out of it is compared by the length it had before the cut (`drivenM`).
  *
  * Routes nobody recorded a start for have no time to go by. Those are recognised by their content
  * (see the id) and, failing that, by being the same line on the ground, which is what the same
@@ -91,9 +92,13 @@ export function isSameRun(a: ActivityLite, b: ActivityLite): boolean {
   }
   const apart = Math.abs(a.startTime - b.startTime);
   if (apart > 120_000) return false;
-  const longer = Math.max(a.distanceM, b.distanceM);
-  if (apart >= 1000 && longer > 0 && Math.abs(a.distanceM - b.distanceM) / longer > 0.2) {
-    return false;
+  if (apart >= 1000 && !similar(a.distanceM, b.distanceM)) {
+    // One of them may be shorter only because a drive was cut out of it, which cannot be done to
+    // the other (the line Strava hands out has no times). Then they agree as they were recorded.
+    const cut = (a.drivenM ?? 0) + (b.drivenM ?? 0);
+    if (!(cut > 0) || !similar(a.distanceM + (a.drivenM ?? 0), b.distanceM + (b.drivenM ?? 0))) {
+      return false;
+    }
   }
   return (
     a.bbox[0] <= b.bbox[2] &&
@@ -101,6 +106,12 @@ export function isSameRun(a: ActivityLite, b: ActivityLite): boolean {
     a.bbox[1] <= b.bbox[3] &&
     b.bbox[1] <= a.bbox[3]
   );
+}
+
+/** Two lengths within a fifth of the longer one. */
+function similar(a: number, b: number): boolean {
+  const longer = Math.max(a, b);
+  return !(longer > 0) || Math.abs(a - b) / longer <= 0.2;
 }
 
 const SAME_ROUTE_LENGTH = 0.02;
@@ -205,6 +216,7 @@ export function toLite(a: Activity): ActivityLite {
     trackDetail: a.trackDetail,
     importedAt: a.importedAt,
     ...(a.cleaner !== undefined ? { cleaner: a.cleaner } : {}),
+    ...(a.drivenM !== undefined ? { drivenM: a.drivenM } : {}),
   };
 }
 

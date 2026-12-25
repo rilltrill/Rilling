@@ -42,6 +42,11 @@ export interface CleanedTrack {
    * timestamps.
    */
   onFootS: number | null;
+  /**
+   * Metres of the recording that were cut out as driven: the lift home with the watch still on.
+   * Not part of `distanceM`. 0 when nothing was cut.
+   */
+  drivenM: number;
 }
 
 export interface CleanOptions {
@@ -394,7 +399,12 @@ export function cleanTrack(
   pieces = settle(pieces, isJump, reachMps);
 
   const speeds = pieces.map(windowSpeeds);
-  if (foot) pieces = cutDriven(pieces, speeds);
+  let drivenM = 0;
+  if (foot) {
+    const whole = wayM(pieces);
+    pieces = cutDriven(pieces, speeds);
+    drivenM = Math.max(0, whole - wayM(pieces));
+  }
   let peak = 0;
   for (const sustained of speeds) {
     if (sustained) for (const v of sustained) if (v > peak) peak = v;
@@ -451,7 +461,17 @@ export function cleanTrack(
     cruiseSpeedMps: profile.cruiseMps,
     beyondRunning: profile.beyondRunning,
     onFootS: profile.onFootS,
+    drivenM,
   };
+}
+
+/** The way along all the pieces, from sample to sample, in metres. */
+function wayM(pieces: readonly Sample[][]): number {
+  let sum = 0;
+  for (const piece of pieces) {
+    for (let i = 1; i < piece.length; i++) sum += haversineM(piece[i - 1]!.p, piece[i]!.p);
+  }
+  return sum;
 }
 
 /**

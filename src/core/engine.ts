@@ -94,6 +94,7 @@ export function ingestActivity(
     bbox: cleaned.bbox,
     importedAt: now,
     cleaner: CLEANER_VERSION,
+    ...(cleaned.drivenM >= 1 ? { drivenM: Math.round(cleaned.drivenM) } : {}),
     ...(parsed.externalUrl ? { externalUrl: parsed.externalUrl } : {}),
   };
 }

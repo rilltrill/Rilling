@@ -515,10 +515,62 @@ describe('duplicates', () => {
     expect(before.distanceM).toBeGreaterThan(2 * today.distanceM);
     expect(before.id).not.toBe(today.id);
     expect(isSameRun(toLite(before), toLite(today))).toBe(true);
-    // ...but a second apart, such a difference means two recordings.
-    expect(isSameRun(toLite(before), { ...toLite(today), startTime: today.startTime + 1000 })).toBe(
-      false,
+    // ...but a second apart, such a difference means two recordings, unless it is known to be
+    // a drive that was cut out of one of them (see the next test).
+    const unknown = { ...toLite(today), startTime: today.startTime + 1000 };
+    delete unknown.drivenM;
+    expect(isSameRun(toLite(before), unknown)).toBe(false);
+  });
+
+  it('knows a copy with its drive cut out from the copy nothing could be cut from', () => {
+    // A run round a block and 3 km home by car, the watch still on. The file has the drive cut
+    // out. The line Strava hands out for the same run has no times: the drive stays in it. Its
+    // start is the moment the watch was started, a second or more before the first position.
+    const drive = densify(
+      [
+        [0, 0],
+        [0, -3000],
+      ],
+      15,
     );
+    const route = densify(rect(400, 300), 3).concat(drive.slice(1));
+    const file = ingestActivity({ segments: [raw(route)], sport: 'run' }, 'file', NOW)!;
+    expect(file.distanceM).toBeLessThan(1500);
+    expect(file.drivenM! / 3000).toBeCloseTo(1, 1);
+    const ll = place(route, NYC);
+    const summary = (secondsBefore: number) =>
+      ingestActivity(
+        {
+          segments: [{ lat: ll.map((p) => p[1]), lng: ll.map((p) => p[0]) }],
+          startTime: 1_700_000_000_000 - secondsBefore * 1000,
+          sport: 'run',
+          sourceId: '77',
+          detail: 'summary',
+        },
+        'strava',
+        NOW,
+      )!;
+    for (const secondsBefore of [1, 2, 30]) {
+      const strava = summary(secondsBefore);
+      expect(strava.drivenM).toBeUndefined();
+      expect(strava.distanceM / (file.distanceM + file.drivenM!)).toBeCloseTo(1, 1);
+      expect(isSameRun(toLite(strava), toLite(file))).toBe(true);
+      // The file is the better copy whichever arrives first.
+      expect(mergeDecision(toLite(file), [toLite(strava)])).toEqual({
+        action: 'replace',
+        existingId: strava.id,
+      });
+      expect(mergeDecision(toLite(strava), [toLite(file)]).action).toBe('skip');
+    }
+    // A recording that really was that much shorter is another recording: a second watch that
+    // gave up after the first lap, say. Nothing was cut out of it.
+    const lap = ingestActivity(
+      { segments: [raw(densify(rect(400, 300), 3), NYC, 1_700_000_002)], sport: 'run' },
+      'file',
+      NOW,
+    )!;
+    expect(lap.drivenM).toBeUndefined();
+    expect(isSameRun(toLite(summary(0)), toLite(lap))).toBe(false);
   });
 });
 

@@ -1421,6 +1421,9 @@ function sanitizeActivity(raw: unknown): Activity | null {
   // one, and importing its file again would replace it for nothing.
   if (typeof r.cleaner === 'number' && Number.isInteger(r.cleaner) && r.cleaner >= 1)
     activity.cleaner = r.cleaner;
+  // How much of the recording was cut out as driven: a twin of the run is told by it.
+  if (typeof r.drivenM === 'number' && Number.isFinite(r.drivenM) && r.drivenM > 0)
+    activity.drivenM = r.drivenM;
   return activity;
 }
 
