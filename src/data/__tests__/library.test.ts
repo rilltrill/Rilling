@@ -895,6 +895,41 @@ describe('a start at which storage could not be opened', () => {
     expect(store.getState().gain).toMatchObject({ runs: 3 });
   });
 
+  it('takes the banner down when a run it names is left out as one that was deleted', async () => {
+    // Nothing is stored but the note that the one run was deleted.
+    await fromFile([recorded('14000000001', 0)]);
+    await actions.removeActivities(['strava:14000000001']);
+    expect((await stored()).runs).toEqual([]);
+
+    await openAppBlind();
+    await sync([
+      listed('14000000001', 0),
+      listed('14000000002', 2000, T0 + DAY),
+      listed('14000000003', 4000, T0 + 2 * DAY),
+    ]);
+    expect(store.getState().gain).toMatchObject({ runs: 3 });
+    expect(store.getState().gain!.ids).toContain('strava:14000000001');
+    await storageBack();
+    expect(ids()).toEqual(['strava:14000000002', 'strava:14000000003']);
+    // "See it on the map" would have pointed at a run that is gone.
+    expect(store.getState().gain).toBeNull();
+  });
+
+  it('takes the banner down when a run it names turns out to have been set aside', async () => {
+    // A synced run was set aside and then cleared for being a week old: only the note is left.
+    await sync([listed('14000000001', 0)], { cachedAt: T0 });
+    await actions.updateActivity('strava:14000000001', { excluded: true });
+    await actions.removeActivities(['strava:14000000001'], false);
+
+    await openAppBlind();
+    await sync([listed('14000000001', 0)]);
+    expect(store.getState().gain).toMatchObject({ runs: 1, ids: ['strava:14000000001'] });
+    await storageBack();
+    expect(runs()).toEqual(['strava:14000000001 excluded summary synced']);
+    expect(area()).toBe(0);
+    expect(store.getState().gain).toBeNull();
+  });
+
   describe('and a run that was deleted before', () => {
     it('is not brought back by the sync that ran while the page knew nothing of it', async () => {
       await fromFile([recorded('14000000001', 0), recorded('14000000002', 2000, T0 + DAY)]);

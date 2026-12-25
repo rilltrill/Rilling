@@ -430,12 +430,25 @@ async function adoptStored(): Promise<boolean> {
   }
 
   decisions = agreeing(notes, byId.values());
+  /** Still here, and counting as it did on the page. */
+  const asItWas = (mine: Activity): boolean => {
+    const now = byId.get(mine.id);
+    return (
+      !!now &&
+      !now.excluded === !mine.excluded &&
+      !now.forceClose === !mine.forceClose &&
+      now.sport === mine.sport
+    );
+  };
   setState({
     activities: sortActivities([...byId.values()]),
     loops,
     selectedId: s.selectedId !== null && byId.has(s.selectedId) ? s.selectedId : null,
-    // "New ground" was said of a page that did not know the stored runs: it may not be new.
-    gain: unsaved.cleared || !stored.activities.length ? s.gain : null,
+    // "New ground" was said of a page that did not know the stored runs. It stays up only when
+    // it is still true: nothing was stored, and no run of the page was left out just now (one
+    // deleted before) or counts differently (set aside before it was cleared, say).
+    gain:
+      (unsaved.cleared || !stored.activities.length) && s.activities.every(asItWas) ? s.gain : null,
   });
   loaded = true;
   meanwhile.choices.clear();
