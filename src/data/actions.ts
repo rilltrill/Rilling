@@ -595,6 +595,22 @@ async function adoptStored(): Promise<boolean> {
       byId.set(a.id, a);
     }
     for (const l of stored.loops) if (byId.has(l.activityId)) loops.set(l.activityId, l);
+    // A backup restored meanwhile noted its choices by run, also for runs the page did not
+    // hold under that name: it held another copy of the run (the same workout as Apple Health
+    // or the watch's file gave it), or none. As at any restore, such a note holds for the
+    // stored run of that name when nothing was decided about it here (see `restoreBackup`).
+    // What the user chose by hand since goes on top of it, further down.
+    const given = new Set<string>();
+    for (const [id, d] of Object.entries(decisions)) {
+      if (d.removed || !Object.keys(d).length || id in before || meanwhile.choices.has(id))
+        continue;
+      const run = byId.get(id);
+      if (!run || Object.keys(decisionOf(run)).length) continue;
+      const chosen = withAdded(run, d);
+      byId.set(id, chosen);
+      given.add(id);
+      if (loops.get(id)?.key !== loopCacheKey(chosen, params)) loops.delete(id);
+    }
     const known = [...byId.values()].map(toLite);
     for (const mine of s.activities) {
       const lite = toLite(mine);
@@ -613,12 +629,15 @@ async function adoptStored(): Promise<boolean> {
       // What the page's copy carries and the user did not choose by hand came with a backup. A
       // backup gives its choices to a run about which nothing was decided here, and to no other
       // (see `restoreBackup`): so they hold for a stored run that has no note, under its own
-      // name or the page copy's, and carries no choice itself.
-      const brought = decisionOf(mine);
+      // name or the page copy's, and carries no choice itself (but for one given it just now).
+      // They are the backup's notes: a choice that its copy of the run carries without a note
+      // of it is not passed on to a run that is here, as at a restore with storage working.
+      const noted = decisions[mine.id];
+      const brought = noted && !noted.removed ? decisionOf(mine) : {};
       const undecided = (storedCopy: Activity) =>
         !(storedCopy.id in before) &&
         !(mine.id in before) &&
-        !Object.keys(decisionOf(storedCopy)).length;
+        (given.has(storedCopy.id) || !Object.keys(decisionOf(storedCopy)).length);
       let next: Activity;
       if (same && mine.cachedAt !== undefined && same.cachedAt !== undefined) {
         // A synced run fetched afresh: the new copy, as a sync would have refreshed it in place.

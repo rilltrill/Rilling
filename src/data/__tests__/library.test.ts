@@ -993,6 +993,14 @@ describe('a start at which storage could not be opened', () => {
     expect(ids()).toEqual(['strava:14000000001', 'strava:14000000002', 'strava:14000000003']);
   });
 
+  /** Apple Health in the iPhone app hands over a workout it read by itself. */
+  const fromHealth = (items: ParsedActivity[]) =>
+    actions.ingestParsed(items, 'apple-health', {
+      title: 'Apple Health',
+      label: 'Reading',
+      keepDeleted: true,
+    });
+
   /** Storage answers again; wait until the page has taken the stored library in and saved. */
   async function storageBack(): Promise<void> {
     blocked = false;
@@ -1118,14 +1126,6 @@ describe('a start at which storage could not be opened', () => {
       expect(runs()).toEqual(['strava:14000000001 full', 'strava:14000000002 full']);
       expect((await stored()).decisions).toEqual({});
     });
-
-    /** Apple Health in the iPhone app hands over a workout it read by itself. */
-    const fromHealth = (items: ParsedActivity[]) =>
-      actions.ingestParsed(items, 'apple-health', {
-        title: 'Apple Health',
-        label: 'Reading',
-        keepDeleted: true,
-      });
 
     it('is back when Apple Health read it first and its file, imported after, was only a copy', async () => {
       await fromFile([recorded('14000000001', 0), recorded('14000000002', 2000, T0 + DAY)]);
@@ -1547,6 +1547,101 @@ describe('a start at which storage could not be opened', () => {
         runs: ['strava:14000000001 excluded hike full'],
         decisions: { 'strava:14000000001': { excluded: true, sport: 'hike' } },
       });
+    });
+
+    /** A backup that holds the one stored run set aside; nothing was decided about it here. */
+    async function backupSetsAside(): Promise<File> {
+      await fromFile([recorded('14000000001', 0)]);
+      await actions.updateActivity('strava:14000000001', { excluded: true });
+      const file = await backupNow();
+      await actions.deleteEverything();
+      await fromFile([recorded('14000000001', 0)]);
+      expect(await stored()).toEqual({ runs: ['strava:14000000001 full'], decisions: {} });
+      return file;
+    }
+    const setAside = {
+      runs: ['strava:14000000001 excluded full'],
+      decisions: { 'strava:14000000001': { excluded: true } },
+    };
+
+    it('gives them to a stored run that Apple Health had read under its own name before the restore', async () => {
+      const file = await backupSetsAside();
+      await openAppBlind();
+      // In the iPhone app this is the ordinary order: Health is read as the app opens.
+      await fromHealth([recorded('morning', 0, T0 + 20_000)]);
+      await actions.restoreBackup(file);
+      expect(runs()).toEqual(['apple-health:morning full']);
+      await storageBack();
+      expect(runs()).toEqual(setAside.runs);
+      expect(area()).toBe(0);
+      expect(await stored()).toEqual(setAside);
+
+      // As with storage working, where Health finds the run here already.
+      await actions.deleteEverything();
+      await fromFile([recorded('14000000001', 0)]);
+      await fromHealth([recorded('morning', 0, T0 + 20_000)]);
+      await actions.restoreBackup(file);
+      expect(await stored()).toEqual(setAside);
+    });
+
+    it('gives them to it when the user had imported the watch’s file of the run before, and what was chosen by hand goes on top', async () => {
+      const file = await backupSetsAside();
+      await openAppBlind();
+      await fromFile([recorded('watch.gpx', 0, T0 + 5000)], 'file');
+      await actions.restoreBackup(file);
+      await actions.updateActivity('file:watch.gpx', { forceClose: true });
+      await storageBack();
+      expect(runs()).toEqual(['strava:14000000001 excluded closed full']);
+      expect(await stored()).toMatchObject({
+        runs: ['strava:14000000001 excluded closed full'],
+        decisions: { 'strava:14000000001': { excluded: true, forceClose: true } },
+      });
+    });
+
+    it('gives them to a stored run of which the page held no copy at all', async () => {
+      await backupSetsAside();
+      // A backup made where the run was a synced one: it holds the note, not the run.
+      const notes = new File(
+        [
+          JSON.stringify({
+            app: 'rilling',
+            version: 1,
+            activities: [],
+            decisions: setAside.decisions,
+          }),
+        ],
+        'rilling-backup.json',
+      );
+      await openAppBlind();
+      await actions.restoreBackup(notes);
+      await storageBack();
+      expect(runs()).toEqual(setAside.runs);
+      expect(await stored()).toEqual(setAside);
+    });
+
+    it('does not pass on a choice that the backup’s copy of a run carries without a note of it', async () => {
+      // With storage working such a copy is one that is here already, and is left out whole.
+      const undecided = { runs: ['strava:14000000001 full'], decisions: {} };
+      await fromFile([recorded('14000000001', 0)]);
+      const file = new File(
+        [
+          JSON.stringify({
+            app: 'rilling',
+            version: 1,
+            activities: store.getState().activities.map((a) => ({ ...a, excluded: true })),
+          }),
+        ],
+        'rilling-backup.json',
+      );
+      await actions.restoreBackup(file);
+      expect(await stored()).toEqual(undecided);
+
+      await openAppBlind();
+      await actions.restoreBackup(file);
+      expect(runs()).toEqual(['strava:14000000001 excluded full']);
+      await storageBack();
+      expect(runs()).toEqual(undecided.runs);
+      expect(await stored()).toEqual(undecided);
     });
 
     it('does not undo "Count this run" on a stored run that its copy replaces under another name', async () => {
