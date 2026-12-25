@@ -645,9 +645,21 @@ function noteDecisions(changes: Readonly<Record<string, Decision | null>>, yield
  * from scratch, with everything Strava lists.
  */
 export function forgetDeletedRuns(): void {
-  // The notes in storage are not known yet: they are dropped when it is read.
-  if (!loaded) meanwhile.forgotDeleted = true;
-  unmarkDeleted(Object.keys(decisions));
+  const kept = (notes: Readonly<Record<string, Decision>>) =>
+    Object.fromEntries(Object.entries(notes).filter(([, d]) => !d.removed));
+  const known = Object.values(decisions).some((d) => d.removed);
+  decisions = kept(decisions);
+  if (!loaded) {
+    // The notes in storage are not known yet: they are dropped when it is read.
+    meanwhile.forgotDeleted = true;
+    if (!known) return;
+  }
+  // Every such note goes, also one that another tab wrote and this one has not read yet.
+  void persist(() =>
+    kvUpdate<Record<string, Decision>>('decisions', (stored) =>
+      kept(stored && typeof stored === 'object' ? stored : {}),
+    ),
+  );
 }
 
 /** The user's choices as a run carries them, in the form in which they are kept apart from it. */

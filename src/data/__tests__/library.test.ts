@@ -1368,6 +1368,23 @@ describe('two tabs open at once', () => {
     expect(runs()).toEqual(['strava:14000000002 excluded full']);
   });
 
+  it('forgets every deleted run when Strava is disconnected, also one deleted in the other tab', async () => {
+    const first = await openTab();
+    await fromFile([recorded('14000000001', 0), recorded('14000000002', 2000, T0 + DAY)]);
+    const second = await openTab();
+    await second.actions.removeActivities(['strava:14000000001']);
+    // The first tab has not read storage again when Strava is disconnected in it.
+    first.actions.forgetDeletedRuns();
+    await vi.waitFor(async () => expect((await stored()).decisions).toEqual({}));
+
+    // Connecting again starts from scratch: everything Strava lists comes in.
+    await openApp();
+    const summary = await sync([listed('14000000001', 0), listed('14000000002', 2000, T0 + DAY)]);
+    expect(summary).toMatchObject({ added: 1 });
+    expect(summary?.deleted ?? 0).toBe(0);
+    expect(ids()).toEqual(['strava:14000000001', 'strava:14000000002']);
+  });
+
   /** The other tab stored something: wait until this tab is in the middle of reading it. */
   async function readingAgain(tab: Tab): Promise<() => void> {
     let release = (): void => undefined;
