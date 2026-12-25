@@ -463,6 +463,17 @@ function endsText(
       return ' You closed this one by hand, but that added no ground to speak of.';
     }
     if (!line) return '';
+    // A run that came without its start or finish gets, when it is closed by hand, the lines to
+    // a street that a whole run would have got as well: they are on the map, so they are told.
+    const joins = loops.joins ?? [];
+    if (joins.length) {
+      const lengths = joins.map((j) => shortLengthText(j.lengthM, u));
+      const gaps =
+        joins.length === 1
+          ? `so was a ${lengths[0]} gap`
+          : `so were gaps of ${lengths.join(' and ')}`;
+      return ` You closed this one by hand: the ${shortLengthText(gap, u)} ${between} was joined with a straight line, and ${gaps} to ground the route covers at another time (${joins.length === 1 ? 'both' : 'all'} drawn on the map).`;
+    }
     return ` You closed this one by hand: the ${shortLengthText(gap, u)} ${between} was joined with a straight line ${drawn}.`;
   }
   if (loops.bridge) {

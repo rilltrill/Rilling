@@ -1570,6 +1570,21 @@ describe('a run that came from Strava without its start or its finish', () => {
     expect(
       told(METRIC, { endGapM: 950, bridge: BRIDGE, byHandM2: 31_000 }, { forceClose: true }).detail,
     ).toBe(`${loop} You closed this one by hand: the 950 m between the route’s ends ${drawn}.`);
+    // Closed by hand, such a route also gets the lines to a street that a whole run would have
+    // got: every line on the map is told.
+    const join = (end: 'finish' | 'start', lengthM: number) => ({ end, line: BRIDGE, lengthM });
+    const byHand = (joins: ReturnType<typeof join>[], settings = METRIC) =>
+      told(
+        settings,
+        { endGapM: 270, bridge: BRIDGE, byHandM2: 31_000, joins },
+        { forceClose: true },
+      ).detail;
+    expect(byHand([join('finish', 58)])).toBe(
+      `${loop} You closed this one by hand: the 270 m between the route’s ends was joined with a straight line, and so was a 58 m gap to ground the route covers at another time (both drawn on the map).`,
+    );
+    expect(byHand([join('start', 41), join('finish', 58)])).toBe(
+      `${loop} You closed this one by hand: the 270 m between the route’s ends was joined with a straight line, and so were gaps of 41 m and 58 m to ground the route covers at another time (all drawn on the map).`,
+    );
     expect(
       told(METRIC, { endGapM: 180, bridge: BRIDGE, byHandM2: 0 }, { forceClose: true }).detail,
     ).toBe(`${loop} The route’s ends are joined on the map; closing by hand is not needed.`);
@@ -2306,6 +2321,19 @@ describe('checked against the real loop finder', () => {
         expect(verdict.canForceClose).toBe(true);
         expect(verdict.detail).toBe(
           `The route’s ends, 157 m apart, were not joined. If you did go all the way round, you can close it by hand. Strava’s preview lacks the ${hiddenEnds}; your Strava export has it.`,
+        );
+        // Closed by hand, the route also gets the line to the street that the whole run got, and
+        // the card tells of both lines that are now on the map.
+        const closed = replay(
+          [{ ...hiddenRun('home', [...shape], hiddenEnds), forceClose: true }],
+          METRIC,
+        );
+        expect(closed.loops.bridge).not.toBeNull();
+        expect(closed.loops.joins).toHaveLength(1);
+        // (To the nearer side of the street, which the route ran up and down 5 m apart.)
+        expect(closed.loops.joins![0]!.lengthM).toBeCloseTo(40, 0);
+        expect(closed.verdict.detail).toBe(
+          `One loop around 2.34 ha, all of it new ground. You closed this one by hand: the 157 m between the route’s ends was joined with a straight line, and so was a 40 m gap to ground the route covers at another time (both drawn on the map). Strava’s preview lacks the ${hiddenEnds}; your Strava export has it.`,
         );
       }
     });

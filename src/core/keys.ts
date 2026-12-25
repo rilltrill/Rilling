@@ -8,7 +8,7 @@ import { decodePolyline } from './geo/polyline';
  */
 
 /** Bump when the loop algorithm changes in a way that should invalidate cached results. */
-export const ENGINE_VERSION = 5;
+export const ENGINE_VERSION = 6;
 
 /**
  * Bump when the cleaning of raw tracks (`geo/clean.ts`) changes what a file is stored as. A
@@ -16,7 +16,7 @@ export const ENGINE_VERSION = 5;
  * not kept; when the same run arrives again, a copy made by a newer cleaner replaces it. Runs
  * stored before the version was recorded count as version 1.
  */
-export const CLEANER_VERSION = 3;
+export const CLEANER_VERSION = 4;
 
 export const TRACK_PRECISION = 6;
 
