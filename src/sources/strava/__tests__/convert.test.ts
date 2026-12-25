@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest';
+import { computeLoops, ingestActivity } from '../../../core/engine';
+import { DEFAULT_LOOP_PARAMS } from '../../../core/types';
 import { convertStravaActivity, type Converted, type StravaActivity } from '../convert';
 
 /*
@@ -8,7 +10,8 @@ import { convertStravaActivity, type Converted, type StravaActivity } from '../c
  *  - `map.summary_polyline` is Google's "encoded polyline" with five decimals, latitude first;
  *  - activities without GPS carry `null` or `""` there, and `[]` or `null` as start/end position;
  *  - the preview line is often cut short at both ends by the athlete's privacy settings, while
- *    `start_latlng` / `end_latlng` ([latitude, longitude]) still hold the true positions;
+ *    `start_latlng` / `end_latlng` ([latitude, longitude]) still hold the true positions. The
+ *    line is taken as it is: what the loop finder makes of it is checked with the real engine;
  *  - ids outgrow what a JavaScript number can hold from June 2027, so `id_str` is the id to use;
  *  - virtual activities carry coordinates of a place the athlete never was.
  *
@@ -436,100 +439,152 @@ describe('activity ids', () => {
 // Start and finish cut off by privacy settings
 // ---------------------------------------------------------------------------------------------
 
-describe('start and end repair', () => {
-  it('closes a loop from home whose first and last 200 m Strava left out of the line', () => {
-    const loop = squareLoop(MUNICH, 1000, 50);
-    const trimmed = loop.slice(4, -4);
-    const out = convertStravaActivity(
+describe('a start or finish that Strava left out of the line', () => {
+  const HOME = MUNICH;
+
+  /** What the loop finder makes of a converted run, under the rules the app starts with. */
+  function claimed(out: Converted, forceClose = false) {
+    const activity = ingestActivity(parsedOf(out).parsed, 'strava', Date.UTC(2026, 11, 1))!;
+    expect(activity).not.toBeNull();
+    if (forceClose) activity.forceClose = true;
+    const loops = computeLoops(activity, DEFAULT_LOOP_PARAMS);
+    return {
+      areaM2: Math.round(loops.areaM2),
+      loops: loops.polygons.length,
+      unjoined: loops.unjoined,
+    };
+  }
+
+  /** A route through `corners` (metres north and east of home), a point every `stepM` metres. */
+  function along(corners: readonly [north: number, east: number][], stepM = 40): LatLng[] {
+    const points: LatLng[] = [offset(HOME, ...corners[0]!)];
+    for (let i = 1; i < corners.length; i++) {
+      const [aN, aE] = corners[i - 1]!;
+      const [bN, bE] = corners[i]!;
+      const steps = Math.max(1, Math.round(Math.hypot(bN - aN, bE - aE) / stepM));
+      for (let k = 1; k <= steps; k++) {
+        points.push(offset(HOME, aN + ((bN - aN) * k) / steps, aE + ((bE - aE) * k) / steps));
+      }
+    }
+    return points;
+  }
+
+  /** The corners of a route with `metres` of road taken off each end, as Strava's hiding does. */
+  function hidden(corners: readonly [number, number][], metres: number): [number, number][] {
+    const cut = (route: [number, number][]): [number, number][] => {
+      let left = metres;
+      const out = route.slice();
+      while (out.length > 1) {
+        const [aN, aE] = out[0]!;
+        const [bN, bE] = out[1]!;
+        const length = Math.hypot(bN - aN, bE - aE);
+        if (length > left) {
+          out[0] = [aN + ((bN - aN) * left) / length, aE + ((bE - aE) * left) / length];
+          return out;
+        }
+        left -= length;
+        out.shift();
+      }
+      return out;
+    };
+    return cut(cut(corners.slice()).reverse()).reverse();
+  }
+
+  /** The run as Strava lists it: `line` is what it shows, start and finish are where they were. */
+  const listedAs = (line: LatLng[], start: LatLng, end: LatLng) =>
+    convertStravaActivity(
       run({
-        map: { summary_polyline: encode5(trimmed) },
-        start_latlng: [...MUNICH],
-        end_latlng: [...MUNICH],
+        map: { summary_polyline: encode5(line) },
+        start_latlng: [...start],
+        end_latlng: [...end],
       }),
     );
+
+  it('adds nothing to the line, and notices that the ends are missing', () => {
+    // A loop from home whose first and last 200 m Strava left out.
+    const loop = squareLoop(HOME, 1000, 50);
+    const trimmed = loop.slice(4, -4);
+    const out = listedAs(trimmed, HOME, HOME);
     const track = trackOf(out);
-    expect(track).toHaveLength(trimmed.length + 2);
+    expect(track).toHaveLength(trimmed.length);
     // [latitude, longitude] in, latitude and longitude out: swapped, Munich lands off Somalia.
-    expectSamePoint(track[0], MUNICH);
-    expectSamePoint(track[track.length - 1], MUNICH);
-    for (let i = 0; i < trimmed.length; i++) expectSamePoint(track[i + 1], trimmed[i]!);
+    for (let i = 0; i < trimmed.length; i++) expectSamePoint(track[i], trimmed[i]!);
+    expect(parsedOf(out).hiddenEnd).toBe(true);
   });
 
-  it('leaves a single missing end alone', () => {
-    // One straight stitch on its own can cut a corner and, together with the way back, fence in
-    // ground nobody ran around. A loop from home loses both ends to a privacy zone, and that is
-    // the case worth mending; a line that already reaches one end is taken as it is.
-    const loop = squareLoop(MUNICH, 1000, 50);
-    const startOnly = trackOf(
-      convertStravaActivity(
-        run({
-          map: { summary_polyline: encode5(loop.slice(4)) },
-          start_latlng: [...MUNICH],
-          end_latlng: [...MUNICH],
-        }),
-      ),
-    );
-    expect(startOnly).toHaveLength(loop.length - 4);
-    expectSamePoint(startOnly[0], loop[4]!);
+  it('notices a single missing end, and one whose other end Strava does not give', () => {
+    const loop = squareLoop(HOME, 1000, 50);
+    const startOnly = listedAs(loop.slice(4), HOME, HOME);
+    expect(trackOf(startOnly)).toHaveLength(loop.length - 4);
+    expect(parsedOf(startOnly).hiddenEnd).toBe(true);
 
-    const endOnly = trackOf(
-      convertStravaActivity(
-        run({
-          map: { summary_polyline: encode5(loop.slice(0, -4)) },
-          start_latlng: [...MUNICH],
-          end_latlng: [...MUNICH],
-        }),
-      ),
-    );
-    expect(endOnly).toHaveLength(loop.length - 4);
-    expectSamePoint(endOnly[endOnly.length - 1], loop[loop.length - 5]!);
+    const endOnly = listedAs(loop.slice(0, -4), HOME, HOME);
+    expect(trackOf(endOnly)).toHaveLength(loop.length - 4);
+    expect(parsedOf(endOnly).hiddenEnd).toBe(true);
 
-    // Nor is one end mended when Strava does not say where the other was.
     for (const missing of ['start_latlng', 'end_latlng'] as const) {
-      const track = trackOf(
-        convertStravaActivity(
-          run({
-            map: { summary_polyline: encode5(loop.slice(4, -4)) },
-            start_latlng: [...MUNICH],
-            end_latlng: [...MUNICH],
-            [missing]: null,
-          }),
-        ),
+      const out = convertStravaActivity(
+        run({
+          map: { summary_polyline: encode5(loop.slice(4, -4)) },
+          start_latlng: [...HOME],
+          end_latlng: [...HOME],
+          [missing]: null,
+        }),
       );
-      expect(track).toHaveLength(loop.length - 8);
+      expect(trackOf(out)).toHaveLength(loop.length - 8);
+      expect(parsedOf(out).hiddenEnd).toBe(true);
     }
   });
 
-  it('adds nothing when the line already starts and ends where the run did', () => {
-    const track = trackOf(convertStravaActivity(run()));
-    expect(track).toHaveLength(STRAIGHT.length);
+  it('notices nothing when the line already starts and ends where the run did', () => {
+    const whole = convertStravaActivity(run());
+    expect(trackOf(whole)).toHaveLength(STRAIGHT.length);
+    expect(parsedOf(whole).hiddenEnd).toBe(false);
 
     // A metre off is the rounding of the format, not a missing stretch.
-    const nudged = trackOf(
-      convertStravaActivity(
-        run({
-          start_latlng: [STRAIGHT[0]![0] + 0.000004, STRAIGHT[0]![1] - 0.000004],
-          end_latlng: [STRAIGHT[40]![0] - 0.000004, STRAIGHT[40]![1] + 0.000004],
-        }),
-      ),
+    const nudged = convertStravaActivity(
+      run({
+        start_latlng: [STRAIGHT[0]![0] + 0.000004, STRAIGHT[0]![1] - 0.000004],
+        end_latlng: [STRAIGHT[40]![0] - 0.000004, STRAIGHT[40]![1] + 0.000004],
+      }),
     );
-    expect(nudged).toHaveLength(STRAIGHT.length);
+    expect(trackOf(nudged)).toHaveLength(STRAIGHT.length);
+    expect(parsedOf(nudged).hiddenEnd).toBe(false);
   });
 
-  it('stitches gaps the size of a privacy zone and ignores absurd ones, in every direction', () => {
+  it('takes an end 20 m or more from the line as missing, and a nearer one as there', () => {
+    const last = STRAIGHT[STRAIGHT.length - 1]!;
+    for (const [metres, missing] of [
+      [5, false],
+      [17, false],
+      [23, true],
+      [150, true],
+    ] as const) {
+      const atStart = convertStravaActivity(
+        run({ start_latlng: offset(STRAIGHT[0]!, 0, -metres) }),
+      );
+      expect(parsedOf(atStart).hiddenEnd, `start ${metres} m off`).toBe(missing);
+      const atEnd = convertStravaActivity(run({ end_latlng: offset(last, metres, 0) }));
+      expect(parsedOf(atEnd).hiddenEnd, `finish ${metres} m off`).toBe(missing);
+    }
+  });
+
+  it('never adds a point, wherever Strava says the run began and ended', () => {
     const random = seeded(424242);
-    let mended = 0;
+    let noticed = 0;
     for (let round = 0; round < 400; round++) {
-      // Strava hides up to a mile (1,609 m) around a chosen address; the typical gap is ~100 m.
-      // Both ends lose about as much: here the finish gap is within a fifth of the start gap.
-      const absurdGap = () => 10_000 + random() * 500_000;
-      const startInZone = random() < 0.7;
-      const endInZone = random() < 0.7;
+      // Strava hides up to a mile (1,609 m) round a chosen address; the typical gap is ~100 m.
+      // A position hundreds of kilometres off is damage, and no more a part of the route.
+      const gap = () => {
+        const kind = random();
+        if (kind < 0.25) return random() * 15;
+        if (kind < 0.8) return 25 + random() * 1600;
+        return 10_000 + random() * 500_000;
+      };
       const startBearing = random() * 2 * Math.PI;
       const endBearing = random() * 2 * Math.PI;
-      const zoneGap = 80 + random() * 1300;
-      const startGap = startInZone ? zoneGap : absurdGap();
-      const endGap = endInZone ? zoneGap * (0.8 + random() * 0.4) : absurdGap();
+      const startGap = gap();
+      const endGap = gap();
       const start = offset(
         STRAIGHT[0]!,
         Math.cos(startBearing) * startGap,
@@ -540,99 +595,130 @@ describe('start and end repair', () => {
         Math.cos(endBearing) * endGap,
         Math.sin(endBearing) * endGap,
       );
-      const track = trackOf(convertStravaActivity(run({ start_latlng: start, end_latlng: end })));
-      if (startInZone && endInZone) {
-        mended++;
-        expect(track).toHaveLength(STRAIGHT.length + 2);
-        expectSamePoint(track[0], start);
-        expectSamePoint(track[track.length - 1], end);
-      } else {
-        // An end that makes no sense casts doubt on the other: the line is left as Strava drew it.
-        expect(track).toHaveLength(STRAIGHT.length);
-        expectSamePoint(track[0], STRAIGHT[0]!);
-        expectSamePoint(track[track.length - 1], STRAIGHT[40]!);
-      }
-      // Whatever was added is a position Strava gave us, never an invented one, and never far.
-      expect(distanceM(track[0]!, track[1]!)).toBeLessThan(1700);
-      expect(distanceM(track[track.length - 2]!, track[track.length - 1]!)).toBeLessThan(1700);
+      const out = convertStravaActivity(run({ start_latlng: start, end_latlng: end }));
+      const track = trackOf(out);
+      expect(track).toHaveLength(STRAIGHT.length);
+      expectSamePoint(track[0], STRAIGHT[0]!);
+      expectSamePoint(track[track.length - 1], STRAIGHT[40]!);
+      const missing = startGap >= 25 || endGap >= 25;
+      expect(parsedOf(out).hiddenEnd).toBe(missing);
+      if (missing) noticed++;
     }
-    expect(mended).toBeGreaterThan(100);
-    expect(mended).toBeLessThan(300);
+    expect(noticed).toBeGreaterThan(200);
+    expect(noticed).toBeLessThan(400);
   });
 
-  describe('ends cut by different amounts', () => {
-    // An out-and-back along a road with a corner in it: 300 m north from home, then east for two
-    // kilometres, and the same way back. It encloses nothing. If the line starts 300 m past the
-    // corner (600 m of road hidden) but ends at the front door, a straight stitch from home to
-    // the start of the line cuts the corner and fences in a triangle of 45,000 m² that nobody
-    // ran around.
-    const home = MUNICH;
-    const corner = offset(home, 300, 0);
-    const along = (fromEast: number, toEast: number): LatLng[] => {
-      const steps = Math.round(Math.abs(toEast - fromEast) / 50);
-      return Array.from({ length: steps + 1 }, (_, i) =>
-        offset(home, 300, fromEast + ((toEast - fromEast) * i) / steps),
-      );
-    };
-    /** The line as Strava draws it: from 300 m past the corner out, back, and down towards home. */
-    const lineEndingShortOfHomeBy = (metres: number): LatLng[] => [
-      ...along(300, 2300),
-      ...along(2250, 0),
-      corner,
-      ...(metres < 300 ? [offset(home, metres, 0)] : []),
-    ];
-    const convertWithHomeAtBothEnds = (line: LatLng[]) =>
-      trackOf(
-        convertStravaActivity(
-          run({
-            map: { summary_polyline: encode5(line) },
-            start_latlng: [...home],
-            end_latlng: [...home],
-          }),
-        ),
-      );
+  describe('claims no ground that nobody ran round', () => {
+    // An out-and-back along a road with a corner in it: north from home, then east, and the same
+    // way back. It encloses nothing, whatever Strava hides of it. A straight line from home to
+    // where the route comes into view cuts the corner; with the way back it fenced in up to
+    // twelve hectares, which is why no such line is drawn any more.
+    it('for the whole out-and-back, to begin with', () => {
+      const route: [number, number][] = [
+        [0, 0],
+        [300, 0],
+        [300, 2300],
+        [300, 0],
+        [0, 0],
+      ];
+      expect(claimed(listedAs(along(route), HOME, HOME))).toMatchObject({ areaM2: 0, loops: 0 });
+    });
 
-    for (const short of [25, 60, 200]) {
-      it(`leaves the line alone when the start is 420 m from home and the finish ${short} m`, () => {
-        const line = lineEndingShortOfHomeBy(short);
-        expect(distanceM(home, line[0]!)).toBeGreaterThan(400);
-        expect(distanceM(home, line[line.length - 1]!)).toBeLessThan(short + 5);
-        const track = convertWithHomeAtBothEnds(line);
-        expect(track).toHaveLength(line.length);
-        expectSamePoint(track[0], line[0]!);
-        expectSamePoint(track[track.length - 1], line[line.length - 1]!);
+    it('when 600 m of road are hidden at the start and 215 m at the finish', () => {
+      const visible = along([
+        [300, 300],
+        [300, 2300],
+        [300, 300],
+        [300, 0],
+        [215, 0],
+      ]);
+      const out = listedAs(visible, HOME, HOME);
+      expect(trackOf(out)).toHaveLength(visible.length);
+      expect(parsedOf(out).hiddenEnd).toBe(true);
+      expect(claimed(out)).toMatchObject({ areaM2: 0, loops: 0 });
+    });
+
+    for (const metres of [200, 400, 800, 1600]) {
+      it(`when Strava hides ${metres} m at each end and the watch was stopped ${metres / 2} m before home`, () => {
+        // The same distance off both ends is Strava's ordinary setting; 1,600 m is the most.
+        const stop = metres / 2;
+        // The corner lies inside the hidden stretch.
+        const corner = metres * 0.75;
+        const route: [number, number][] = [
+          [0, 0],
+          [corner, 0],
+          [corner, metres * 6],
+          [corner, 0],
+          [stop, 0],
+        ];
+        const finish = offset(HOME, stop, 0);
+        expect(claimed(listedAs(along(route), HOME, finish))).toMatchObject({ areaM2: 0 });
+        const visible = along(hidden(route, metres));
+        const out = listedAs(visible, HOME, finish);
+        expect(trackOf(out)).toHaveLength(visible.length);
+        expect(parsedOf(out).hiddenEnd).toBe(true);
+        expect(claimed(out)).toMatchObject({ areaM2: 0, loops: 0 });
       });
     }
 
-    it('still stitches when both ends are cut at the same place (a privacy circle round home)', () => {
-      // Out and back along the same road: the line begins and ends where the road leaves the
-      // circle. Both gaps are the same, the two stitches lie on top of each other, no ground.
-      const line = [...along(300, 2300), ...along(2250, 300)];
-      const track = convertWithHomeAtBothEnds(line);
-      expect(track).toHaveLength(line.length + 2);
-      expectSamePoint(track[0], home);
-      expectSamePoint(track[track.length - 1], home);
+    it('when 170 m are hidden round a corner at the start and 25 m at the finish', () => {
+      const visible = along(
+        [
+          [120, 50],
+          [120, 1500],
+          [120, 50],
+          [120, 0],
+          [25, 0],
+        ],
+        15,
+      );
+      const out = listedAs(visible, HOME, HOME);
+      expect(parsedOf(out).hiddenEnd).toBe(true);
+      expect(claimed(out)).toMatchObject({ areaM2: 0, loops: 0 });
     });
 
-    it('still stitches short gaps that differ by a street or two', () => {
-      // Hidden stretches are measured along the road, so the straight gaps they leave differ.
-      const loop = squareLoop(home, 1000, 50);
-      // 150 m missing at the start, 50 m at the finish: three times as much, but only 100 m more.
-      const line = loop.slice(3, -1);
-      const track = convertWithHomeAtBothEnds(line);
-      expect(track).toHaveLength(line.length + 2);
-      expectSamePoint(track[0], home);
-      expectSamePoint(track[track.length - 1], home);
+    it('leaves a true loop with hidden ends open, for the user to close by hand', () => {
+      // The price of drawing nothing: 400 m hidden at each end of a loop round a block leaves
+      // the two ends of the line 800 m apart, and the loop finder does not join ends that far.
+      const route: [number, number][] = [
+        [0, 0],
+        [800, 0],
+        [800, 1500],
+        [0, 1500],
+        [0, 0],
+      ];
+      const whole = claimed(listedAs(along(route), HOME, HOME));
+      expect(whole.loops).toBe(1);
+      expect(whole.areaM2).toBeGreaterThan(1_150_000);
+
+      const out = listedAs(along(hidden(route, 400)), HOME, HOME);
+      expect(parsedOf(out).hiddenEnd).toBe(true);
+      expect(claimed(out)).toEqual({ areaM2: 0, loops: 0, unjoined: 'far' });
+      // "Close the loop" on the run's card joins the two ends that are there: a little less
+      // than the whole loop, and nothing outside it.
+      const byHand = claimed(out, true);
+      expect(byHand.loops).toBe(1);
+      expect(byHand.areaM2).toBeGreaterThan(1_000_000);
+      expect(byHand.areaM2).toBeLessThanOrEqual(whole.areaM2);
     });
 
-    it('still stitches long gaps when one is up to twice the other', () => {
-      const loop = squareLoop(home, 2000, 50);
-      // 800 m missing at the start, 400 m at the finish.
-      const line = loop.slice(16, -8);
-      expect(convertWithHomeAtBothEnds(line)).toHaveLength(line.length + 2);
-      // 800 m against 300 m is lopsided: left as Strava drew it.
-      const lopsided = loop.slice(16, -6);
-      expect(convertWithHomeAtBothEnds(lopsided)).toHaveLength(lopsided.length);
+    it('still closes a loop whose hidden ends leave the line nearly closed', () => {
+      // 50 m off each end of a loop: the two ends are 100 m apart, which the loop finder joins
+      // under its own rule for a finish near the start.
+      const route: [number, number][] = [
+        [0, 0],
+        [800, 0],
+        [800, 1500],
+        [0, 1500],
+        [0, 0],
+      ];
+      const out = listedAs(along(hidden(route, 50)), HOME, HOME);
+      expect(parsedOf(out).hiddenEnd).toBe(true);
+      const found = claimed(out);
+      expect(found.loops).toBe(1);
+      expect(found.unjoined).toBeUndefined();
+      expect(found.areaM2).toBeGreaterThan(1_150_000);
+      expect(found.areaM2).toBeLessThanOrEqual(1_200_000 + 2000);
     });
   });
 
@@ -645,14 +731,24 @@ describe('start and end repair', () => {
     const end: LatLng = [-16.8, 179.989]; // about 105 m west of the last point
     expect(distanceM(start, fiji[0]!)).toBeGreaterThan(60);
     expect(distanceM(start, fiji[0]!)).toBeLessThan(200);
-    const track = trackOf(
-      convertStravaActivity(
-        run({ map: { summary_polyline: encode5(fiji) }, start_latlng: start, end_latlng: end }),
-      ),
+    const out = convertStravaActivity(
+      run({ map: { summary_polyline: encode5(fiji) }, start_latlng: start, end_latlng: end }),
     );
-    expect(track).toHaveLength(fiji.length + 2);
-    expectSamePoint(track[0], start);
-    expectSamePoint(track[track.length - 1], end);
+    expect(trackOf(out)).toHaveLength(fiji.length);
+    expect(parsedOf(out).hiddenEnd).toBe(true);
+    // Ten metres from the first point, across 180°: no gap, although the longitudes differ by
+    // nearly 360.
+    const closer: LatLng[] = fiji.map(([lat, lng]): LatLng => [lat, lng + 0.00045]);
+    const justAcross: LatLng = [-16.8, -179.99995];
+    expect(distanceM(justAcross, closer[0]!)).toBeLessThan(15);
+    const near = convertStravaActivity(
+      run({
+        map: { summary_polyline: encode5(closer) },
+        start_latlng: justAcross,
+        end_latlng: [...closer[closer.length - 1]!],
+      }),
+    );
+    expect(parsedOf(near).hiddenEnd).toBe(false);
   });
 
   const junk: [string, unknown][] = [
@@ -671,63 +767,61 @@ describe('start and end repair', () => {
     ['nested arrays', [[48.1375, 11.5754]]],
   ];
   for (const [label, value] of junk) {
-    it(`leaves the line alone when start/end is ${label}`, () => {
+    it(`leaves the line alone and notices nothing when start/end is ${label}`, () => {
       const out = convertStravaActivity(
         run({ start_latlng: value as number[] | null, end_latlng: value as number[] | null }),
       );
       const track = trackOf(out);
       expect(track).toHaveLength(STRAIGHT.length);
       for (let i = 0; i < STRAIGHT.length; i++) expectSamePoint(track[i], STRAIGHT[i]!);
+      expect(parsedOf(out).hiddenEnd).toBe(false);
     });
   }
 
-  it('does not stitch on a position that is no place on Earth, however close it seems', () => {
+  it('does not take a position that is no place on Earth for a start, however close it seems', () => {
     // (0, 0) is what a device reports before it knows where it is; a latitude past the pole is
-    // plain damage. Neither may become part of a route, even one that passes within reach.
+    // plain damage. Neither says anything about where the run began.
     const gulfOfGuinea: LatLng[] = Array.from({ length: 10 }, (_, i): LatLng => [
       0.002 + i * 0.0005,
       0.002,
     ]);
     expect(distanceM([0, 0], gulfOfGuinea[0]!)).toBeLessThan(400);
-    const nearNull = trackOf(
-      convertStravaActivity(
-        run({
-          map: { summary_polyline: encode5(gulfOfGuinea) },
-          start_latlng: [0, 0],
-          end_latlng: [0, 0],
-        }),
-      ),
+    const nearNull = convertStravaActivity(
+      run({
+        map: { summary_polyline: encode5(gulfOfGuinea) },
+        start_latlng: [0, 0],
+        end_latlng: [0, 0],
+      }),
     );
-    expect(nearNull).toHaveLength(gulfOfGuinea.length);
+    expect(trackOf(nearNull)).toHaveLength(gulfOfGuinea.length);
+    expect(parsedOf(nearNull).hiddenEnd).toBe(false);
 
     const arctic: LatLng[] = Array.from({ length: 10 }, (_, i): LatLng => [
       89.999 - i * 0.0005,
       10,
     ]);
-    const pastThePole = trackOf(
-      convertStravaActivity(
-        run({
-          map: { summary_polyline: encode5(arctic) },
-          start_latlng: [90.002, 10],
-          end_latlng: null,
-        }),
-      ),
+    const pastThePole = convertStravaActivity(
+      run({
+        map: { summary_polyline: encode5(arctic) },
+        start_latlng: [90.002, 10],
+        end_latlng: null,
+      }),
     );
-    expect(pastThePole).toHaveLength(arctic.length);
+    expect(trackOf(pastThePole)).toHaveLength(arctic.length);
+    expect(parsedOf(pastThePole).hiddenEnd).toBe(false);
     const wrapped: LatLng[] = Array.from({ length: 10 }, (_, i): LatLng => [
       10,
       179.999 - i * 0.0005,
     ]);
-    const pastTheDateLine = trackOf(
-      convertStravaActivity(
-        run({
-          map: { summary_polyline: encode5(wrapped) },
-          start_latlng: [10, 180.002],
-          end_latlng: null,
-        }),
-      ),
+    const pastTheDateLine = convertStravaActivity(
+      run({
+        map: { summary_polyline: encode5(wrapped) },
+        start_latlng: [10, 180.002],
+        end_latlng: null,
+      }),
     );
-    expect(pastTheDateLine).toHaveLength(wrapped.length);
+    expect(trackOf(pastTheDateLine)).toHaveLength(wrapped.length);
+    expect(parsedOf(pastTheDateLine).hiddenEnd).toBe(false);
   });
 
   it('does not change the activity it was given', () => {

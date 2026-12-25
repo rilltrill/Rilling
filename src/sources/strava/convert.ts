@@ -30,24 +30,29 @@ export interface StravaActivity {
 
 export type SkipReason = 'no-id' | 'no-route' | 'virtual';
 
-export type Converted = { parsed: ParsedActivity; id: string } | { skip: SkipReason };
+export type Converted =
+  | {
+      parsed: ParsedActivity;
+      id: string;
+      /** The line does not reach the start or the finish Strava reports (see HIDDEN_END_M). */
+      hiddenEnd: boolean;
+    }
+  | { skip: SkipReason };
 
 /**
- * Strava often trims the first and last stretch of the preview line (the "hide start and end"
- * setting). When the true start AND finish are both this far from the ends of the line (but not
- * absurdly far) they are stitched back on, so a loop that was closed on the road is closed on the
- * map. One end alone is left as it is: a single straight stitch can cut a corner and, with the
- * way back, enclose ground nobody ran around.
+ * Strava can leave the first and last stretch of a run out of the preview line (the "hide start
+ * and end" settings, a hidden area round an address) and still say where the run began and
+ * ended. The line is taken as it comes and nothing is added to it. A straight line from the true
+ * start to where the route comes into view can cut a corner and, with the way back, fence in
+ * ground nobody ran round, and nothing in the list tells a loop with hidden ends from an
+ * out-and-back with hidden ends: the two gaps look the same. Ends that are near each other are
+ * joined by the loop finder under its own rules, and a run can be closed by hand on its card.
  *
- * The same goes for two ends cut by very different amounts (600 m missing at the start, 25 m at
- * the finish): that is one long stitch in all but name. Strava's hiding takes about as much off
- * both ends (a circle round an address, or the same distance at either end), so the two gaps
- * must be of similar size: the longer at most twice the shorter, or no more than SIMILAR_GAP_M
- * apart.
+ * What is noticed is that an end is missing: the start or the finish Strava reports lies this
+ * far or further from the end of the line. (A metre or two is the rounding of the format.) The
+ * sync counts such runs, so that the Strava section can say what to do about them.
  */
-const MIN_REPAIR_M = 20;
-const MAX_REPAIR_M = 1800;
-const SIMILAR_GAP_M = 150;
+const HIDDEN_END_M = 20;
 
 function point(latlng: number[] | null | undefined): LngLat | null {
   if (!Array.isArray(latlng) || latlng.length < 2) return null;
@@ -79,18 +84,9 @@ export function convertStravaActivity(a: StravaActivity): Converted {
 
   const start = point(a.start_latlng);
   const end = point(a.end_latlng);
-  if (start && end) {
-    const repairable = (gap: number) => gap >= MIN_REPAIR_M && gap <= MAX_REPAIR_M;
-    const startGap = haversineM(start, line[0]!);
-    const endGap = haversineM(end, line[line.length - 1]!);
-    const similar =
-      Math.max(startGap, endGap) <= 2 * Math.min(startGap, endGap) ||
-      Math.abs(startGap - endGap) <= SIMILAR_GAP_M;
-    if (repairable(startGap) && repairable(endGap) && similar) {
-      line.unshift(start);
-      line.push(end);
-    }
-  }
+  const hiddenEnd =
+    (start !== null && haversineM(start, line[0]!) >= HIDDEN_END_M) ||
+    (end !== null && haversineM(end, line[line.length - 1]!) >= HIDDEN_END_M);
 
   const parsed: ParsedActivity = {
     sourceId: id,
@@ -110,5 +106,5 @@ export function convertStravaActivity(a: StravaActivity): Converted {
   if (Number.isFinite(a.distance) && a.distance! > 0) parsed.distanceM = a.distance!;
   const duration = a.moving_time ?? a.elapsed_time;
   if (Number.isFinite(duration) && duration! > 0) parsed.durationS = duration!;
-  return { parsed, id };
+  return { parsed, id, hiddenEnd };
 }
