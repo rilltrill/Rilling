@@ -736,7 +736,7 @@ for (const size of [
     await expect(page.locator('.toast')).toHaveCount(0, { timeout: 15_000 });
 
     await openRun(page, 'Nearly round');
-    await expect(page.locator('.runcard .verdict')).toContainText('(dashed on the map)');
+    await expect(page.locator('.runcard .verdict')).toContainText('(drawn on the map)');
     await runInView(page, 'the run that stopped short');
     await page.waitForTimeout(600);
     // The ring passes half-way between the dots and the edge of its band: 13.5 px from the start.
