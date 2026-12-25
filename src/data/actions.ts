@@ -155,6 +155,13 @@ const meanwhile = {
   forgotDeleted: new Set<string>(),
   /** "Delete all runs" was used while Strava was connected, so its runs come back. */
   syncedReturn: false,
+  /**
+   * Set when a backup was restored onto a page without runs: its settings are in use, as in an
+   * empty app, but on trial. They are stored only once the app is known to have been empty, and
+   * give way to the stored ones if it was not. `emptied` says that "Delete all runs" had been
+   * used before the restore, so that the app was empty whatever is stored.
+   */
+  settingsOnTrial: null as { emptied: boolean } | null,
 };
 
 /**
@@ -319,6 +326,17 @@ async function adoptStored(): Promise<boolean> {
     // reads again then. From here to the end nothing waits, so no job can begin in between.
     adoptWhenIdle();
     return false;
+  }
+  if (meanwhile.settingsOnTrial) {
+    // A backup's settings come along only into an empty app. Now it is known whether the app
+    // was one when the backup was restored: if so they are stored, and if not the stored ones
+    // are back in use, with whatever the user changed by hand since.
+    if (meanwhile.settingsOnTrial.emptied || !stored.activities.length) {
+      saveSettings(getState().settings);
+    } else {
+      adoptSettings();
+    }
+    meanwhile.settingsOnTrial = null;
   }
   const s = getState();
   const params = s.settings.loopParams;
@@ -1704,7 +1722,11 @@ export function updateSettings(patch: Partial<Settings>): void {
   const before = getState().settings;
   const settings = sanitizeSettings({ ...before, ...patch });
   setState({ settings });
-  saveSettings(settings);
+  // While a backup's settings are on trial (see `meanwhile.settingsOnTrial`) they are not
+  // stored: only this change is, on top of the settings stored before.
+  saveSettings(
+    meanwhile.settingsOnTrial ? sanitizeSettings({ ...loadSettings(), ...patch }) : settings,
+  );
   const loopRulesChanged =
     JSON.stringify(before.loopParams) !== JSON.stringify(settings.loopParams);
   // A search under the old rules is void from here on: stop it rather than let it run out.
@@ -2019,8 +2041,15 @@ export async function restoreBackup(file: File): Promise<void> {
   const loops = new Map(s.loops);
   for (const id of gone) loops.delete(id);
   const hadRuns = s.activities.length > 0;
-  // An app whose stored runs have not been read yet is not known to be empty.
-  const empty = loaded && !hadRuns;
+  // Settings come along only into an empty app; otherwise the current ones stay. An app whose
+  // stored runs have not been read yet is not known to be empty. With no runs on the page the
+  // backup's settings are put to use all the same, so that its runs count as they did where it
+  // was made, but nothing is stored until it is known (see `meanwhile.settingsOnTrial`).
+  if (!hadRuns && b.settings) {
+    setState({ settings: sanitizeSettings(b.settings) });
+    if (loaded) saveSettings(getState().settings);
+    else meanwhile.settingsOnTrial = { emptied: unsaved.cleared };
+  }
   setState({ activities: sortActivities([...byId.values()]), loops });
   // A deleted run that is restored was put back on purpose: it is wanted again.
   unmarkDeleted(put.map((a) => a.id));
@@ -2058,12 +2087,6 @@ export async function restoreBackup(file: File): Promise<void> {
       setState({ activities: next });
       await persist(() => writeActivities(changed));
     }
-  }
-  // Settings come along only into an empty app; otherwise the current ones stay.
-  if (empty && b.settings) {
-    const settings = sanitizeSettings(b.settings);
-    setState({ settings });
-    saveSettings(settings);
   }
   await refreshTerritory();
   if (!hadRuns && put.length) focus(getState().territory.bbox ? 'territory' : 'everything');

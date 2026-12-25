@@ -1620,6 +1620,103 @@ describe('a start at which storage could not be opened', () => {
     expect(ids()).toHaveLength(3);
     expect(area()).toBe(before);
   });
+
+  describe('and the settings of a backup restored onto the empty page', () => {
+    const storedSettings = () =>
+      JSON.parse(localStorage.getItem('rilling.settings.v1')!) as unknown;
+    const two = () => [recorded('14000000001', 0), recorded('14000000002', 2000, T0 + DAY)];
+
+    /**
+     * A backup of two runs, made where runs count and distances are in miles. On this device
+     * only hikes count, so the two runs claim no ground under its own settings.
+     */
+    async function backupFromElsewhere(): Promise<File> {
+      await fromFile(two());
+      const file = new File(
+        [
+          JSON.stringify({
+            app: 'rilling',
+            version: 1,
+            activities: store.getState().activities,
+            settings: { ...store.getState().settings, units: 'imperial', countedSports: ['run'] },
+          }),
+        ],
+        'rilling-backup.json',
+      );
+      await actions.deleteEverything();
+      actions.updateSettings({ units: 'metric', countedSports: ['hike'] });
+      return file;
+    }
+    const theirs = { units: 'imperial', countedSports: ['run'] };
+    const mine = { units: 'metric', countedSports: ['hike'] };
+
+    it('are in use at once, and stored once the app is known to hold no runs', async () => {
+      const file = await backupFromElsewhere();
+      await openAppBlind();
+      await actions.restoreBackup(file);
+      await actions.territorySettled();
+      // The runs count as they did where the backup was made.
+      expect(store.getState().settings).toMatchObject(theirs);
+      expect(area()).toBeGreaterThan(600_000);
+      // Nothing is stored yet: the app is not known to be empty.
+      expect(storedSettings()).toMatchObject(mine);
+
+      await storageBack();
+      expect(store.getState().settings).toMatchObject(theirs);
+      expect(storedSettings()).toEqual(store.getState().settings);
+      expect(area()).toBeGreaterThan(600_000);
+      await openApp();
+      expect(store.getState().settings).toMatchObject(theirs);
+      expect(area()).toBeGreaterThan(600_000);
+    });
+
+    it('stay in use when storage never opens, as in private browsing, and are not stored', async () => {
+      const file = await backupFromElsewhere();
+      await openAppBlind();
+      await actions.restoreBackup(file);
+      await actions.territorySettled();
+      expect(await actions.retrySaving()).toBe(false);
+      expect(store.getState().settings).toMatchObject(theirs);
+      expect(area()).toBeGreaterThan(600_000);
+      expect(storedSettings()).toMatchObject(mine);
+    });
+
+    it('give way to the stored ones when runs turn out to be stored, a change made meanwhile kept', async () => {
+      const file = await backupFromElsewhere();
+      // Unlike above, runs are stored here: a hike of the user's own.
+      await fromFile([{ ...recorded('14000000003', 4000, T0 + 2 * DAY), sport: 'hike' }]);
+      const hike = area();
+      expect(hike).toBeGreaterThan(300_000);
+
+      await openAppBlind();
+      await actions.restoreBackup(file);
+      expect(store.getState().settings).toMatchObject(theirs);
+      // Changed by hand while the backup's settings are on trial: only the change is stored.
+      actions.updateSettings({ mapTheme: 'light' });
+      expect(store.getState().settings).toMatchObject({ ...theirs, mapTheme: 'light' });
+      expect(storedSettings()).toMatchObject({ ...mine, mapTheme: 'light' });
+
+      await storageBack();
+      expect(store.getState().settings).toMatchObject({ ...mine, mapTheme: 'light' });
+      expect(storedSettings()).toEqual(store.getState().settings);
+      expect(ids()).toHaveLength(3);
+      // Under the device's own settings only the hike claims ground, as before.
+      expect(area()).toBe(hike);
+    });
+
+    it('are kept when "Delete all runs" was used before the restore: the app was empty then', async () => {
+      const file = await backupFromElsewhere();
+      await fromFile([{ ...recorded('14000000003', 4000, T0 + 2 * DAY), sport: 'hike' }]);
+
+      await openAppBlind();
+      await actions.deleteEverything();
+      await actions.restoreBackup(file);
+      await storageBack();
+      expect(ids()).toEqual(['strava:14000000001', 'strava:14000000002']);
+      expect(store.getState().settings).toMatchObject(theirs);
+      expect(storedSettings()).toEqual(store.getState().settings);
+    });
+  });
 });
 
 describe('two tabs open at once', () => {
