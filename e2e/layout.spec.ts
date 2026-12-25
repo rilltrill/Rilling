@@ -325,8 +325,10 @@ for (const size of [
   { width: 568, height: 320 },
   { width: 640, height: 360 },
   { width: 667, height: 375 },
+  // A larger phone: wide enough on its side for the column of a computer screen, and as low.
+  { width: 844, height: 390 },
 ]) {
-  test(`on a small phone held sideways (${size.width}x${size.height}) a run's card can be read, with the run beside it`, async ({
+  test(`on a phone held sideways (${size.width}x${size.height}) a run's card can be read, with the run beside it`, async ({
     page,
   }) => {
     test.skip(!isPhoneLayout(page), 'This is about a phone');

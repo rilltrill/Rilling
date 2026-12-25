@@ -220,6 +220,95 @@ for (const size of [...PHONES, { width: 360, height: 640 }, DESK]) {
   });
 }
 
+// ------------------------------------------------------------------ sheets on a phone held sideways
+
+for (const size of [
+  { width: 568, height: 320 },
+  { width: 667, height: 375 },
+  // Wide enough for the side column of a computer, and as low as the other two.
+  { width: 844, height: 390 },
+]) {
+  test(`on a phone held sideways (${size.width}x${size.height}) every sheet can be read, also while the banner about new ground is up`, async ({
+    page,
+  }) => {
+    test.skip(!isPhoneLayout(page), 'This is about a phone');
+    await openDemo(page, size);
+    // The demo's ground is new: the banner about it is up for some 14 seconds. The message about
+    // the demo lies over the top of the screen for a few seconds; it is sent away.
+    const banner = page.locator('.gain');
+    await expect(banner).toBeVisible();
+    for (const message of await page.locator('.toast').all()) {
+      await message
+        .getByRole('button', { name: 'Dismiss' })
+        .click({ timeout: 2000 })
+        .catch(() => undefined);
+    }
+    await expect(page.locator('.toast')).toHaveCount(0);
+
+    let withBanner = 0;
+    for (const name of ['Runs', 'Stats', 'Add runs', 'Settings'] as const) {
+      await dock(page, name).click();
+      const sheet = page.locator('.sheet');
+      await expect(sheet.getByRole('heading', { level: 2 })).toBeVisible();
+      // Slid into place.
+      await sheet.evaluate((el) => Promise.all(el.getAnimations().map((a) => a.finished)));
+      // The banner has given way to the sheet for as long as it lasts.
+      const bannerUp = (await banner.count()) > 0;
+      if (bannerUp) withBanner++;
+      await expect(banner).toBeHidden();
+
+      const box = await boxOf(sheet);
+      const body = await boxOf(sheet.locator('.sheet-body'));
+      const what = `${name}${bannerUp ? ', banner up' : ''}: sheet ${JSON.stringify(box)}`;
+      // On the screen and above the dock, over most of the screen's height: not a sliver.
+      expect(box.top, what).toBeGreaterThanOrEqual(0);
+      expect(box.left, what).toBeGreaterThanOrEqual(0);
+      expect(box.right, what).toBeLessThanOrEqual(size.width);
+      expect(box.bottom, what).toBeLessThanOrEqual((await boxOf(page.locator('.dock'))).top);
+      expect(box.bottom - box.top, what).toBeGreaterThanOrEqual(size.height * 0.65);
+      expect(body.bottom - body.top, what).toBeGreaterThanOrEqual(150);
+      // Nothing is cut off sideways.
+      expect(
+        await sheet.locator('.sheet-body').evaluate((el) => el.scrollWidth <= el.clientWidth),
+        what,
+      ).toBe(true);
+      // Its Close button is not under one of the map's buttons, and closes it.
+      const close = sheet.getByRole('button', { name: 'Close', exact: true });
+      const pressed = await close.evaluate((el) => {
+        const r = el.getBoundingClientRect();
+        const at = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+        return at === el || el.contains(at);
+      });
+      expect(pressed, what).toBe(true);
+      await close.click();
+      await expect(sheet).toHaveCount(0);
+    }
+    // The first sheet at least was opened while the banner was still up.
+    expect(withBanner).toBeGreaterThan(0);
+  });
+}
+
+test('on a phone held sideways the banner about new ground waits until the sheet over it is closed', async ({
+  page,
+}) => {
+  test.skip(!isPhoneLayout(page), 'This is about a phone');
+  await openDemo(page, { width: 568, height: 320 });
+  const banner = page.locator('.gain');
+  await expect(banner).toBeVisible();
+  await dock(page, 'Runs').click();
+  await expect(page.locator('.sheet')).toBeVisible();
+  await expect(banner).toBeHidden();
+  // Longer than the banner lasts: where it cannot be seen its seconds do not run.
+  await page.waitForTimeout(15_000);
+  await page.locator('.sheet').getByRole('button', { name: 'Close', exact: true }).click();
+  await expect(banner).toBeVisible();
+  await expect(banner).toContainText('of new ground');
+  // Seen again, it has its time and then goes as it does anywhere.
+  await page.waitForTimeout(10_000);
+  await expect(banner).toBeVisible();
+  await expect(banner).toHaveCount(0, { timeout: 8_000 });
+});
+
 // ------------------------------------------------------------------ the progress bar
 
 /** Whether the progress bar keeps clear of the map buttons, and a press on Stop reaches Stop. */

@@ -586,19 +586,47 @@ code {
   }
 }
 
-/* A small phone held sideways is too low even so for a run's card and the dock one above the
-   other: some 60 px were left for everything the card says. There the card stands beside the map
-   rather than across it, so that the run it is about still has map to be seen on.
+/* A small phone held sideways is too low even so for the dock with a run's card above it, or with
+   the headline and a sheet: some 60 px were left for everything the card or the sheet says. There
+   the headline gives way to a sheet too, and whatever is open stands beside the map rather than
+   across it, as high as the screen allows; the map, and the run a card is about, are seen beside
+   it. It is as wide as a phone held upright (never under 346 px, which the widest row in
+   Settings needs), and leaves at least 100 px of map.
    Only where the screen is wide enough for both, which a phone on its side is. A low window that
    is narrow as well (half of a split screen) keeps the card across it: beside the map it was some
    200 px wide there, and the labels of its tiles were cut short. */
 @media (min-width: 480px) and (max-width: 699px) and (max-height: 440px) {
+  .sheet-open .statcard {
+    display: none;
+  }
+  .sheet-open .column-body,
   .card-open .column-body {
-    width: min(66%, 360px);
+    width: min(100% - 114px, 360px);
     max-height: none;
   }
+  .sheet-open .column-body > .sheet,
   .card-open .column-body > .sheet {
     max-height: 100%;
+  }
+}
+
+/* A larger phone held sideways is wide enough for the side column, and as low: under the headline
+   a sheet or a card had 190 px of a screen 390 px high. There too the headline gives way to
+   whatever is open. */
+@media (min-width: 700px) and (max-height: 440px) {
+  .sheet-open .statcard,
+  .card-open .statcard {
+    display: none;
+  }
+}
+
+/* On a low screen the banner about new ground took most of what was left for an open sheet or
+   card (the sheet came out 26 px high on a screen of 320). It gives way to them and is back when
+   they are closed: its seconds do not run meanwhile (GainBanner.tsx, which names this height). */
+@media (max-height: 520px) {
+  .sheet-open .gain,
+  .card-open .gain {
+    display: none;
   }
 }
 

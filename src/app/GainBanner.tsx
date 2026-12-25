@@ -1,19 +1,42 @@
-import { useEffect } from 'react';
+import { useEffect, useSyncExternalStore } from 'react';
 import { dismissGain, showGain } from '../data/actions';
 import { useApp } from '../data/store';
 import { areaText, comparisonText } from './format';
 import { IconClose } from './icons';
 import { gainRunsText } from './runsList';
 
+/**
+ * A screen so low that the banner gives way to an open sheet or card: the style sheet hides it
+ * there (`.gain` under this same height in app.css), or nothing of the sheet could be read.
+ */
+const LOW_SCREEN = '(max-height: 520px)';
+
+function useLowScreen(): boolean {
+  return useSyncExternalStore(
+    (changed) => {
+      if (typeof matchMedia !== 'function') return () => undefined;
+      const low = matchMedia(LOW_SCREEN);
+      low.addEventListener('change', changed);
+      return () => low.removeEventListener('change', changed);
+    },
+    () => typeof matchMedia === 'function' && matchMedia(LOW_SCREEN).matches,
+  );
+}
+
 /** The little moment of triumph after new runs added ground. */
 export function GainBanner() {
   const gain = useApp((s) => s.gain);
   const units = useApp((s) => s.settings.units);
+  // Its seconds count only while it can be seen. Where it has given way to a sheet or a card it
+  // waits, and has its time once that is closed: a phone held sideways imports runs with the
+  // Add runs sheet open, and the banner would be over before anyone saw it.
+  const somethingOpen = useApp((s) => s.panel !== 'none' || s.selectedId !== null);
+  const outOfSight = useLowScreen() && somethingOpen;
   useEffect(() => {
-    if (!gain) return;
+    if (!gain || outOfSight) return;
     const timer = setTimeout(dismissGain, 14_000);
     return () => clearTimeout(timer);
-  }, [gain]);
+  }, [gain, outOfSight]);
   const area = gain ? `+${areaText(gain.areaM2, units)}` : '';
   const from = gain ? gainRunsText(gain.runs, gain.imported) : '';
   const picture = gain ? comparisonText(gain.areaM2) : null;
