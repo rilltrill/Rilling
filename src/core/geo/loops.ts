@@ -116,10 +116,10 @@ export type Unjoined = 'far' | 'long' | 'passed';
 
 /**
  * A line from the finish (or the start) straight on, the way that end was travelling, to the first
- * ground the route covers at another time. Drawn when the runner evidently came home (finish and
- * start are within the finish setting) but the direct line between the two would cut a corner:
- * the loop is then closed the way the route itself suggests, by the few metres that are missing
- * to a street already run. `line` runs from the end to the place on the route it reaches.
+ * ground the route covers at another time. Drawn when the line between finish and start is not
+ * (`unjoined` says why), wherever the two are: the loop is then closed the way the route itself
+ * suggests, by the few metres that are missing to a street already run. `line` runs from the end
+ * to the place on the route it reaches.
  *
  * Never drawn from an end that already lies on ground the route covers at another time (it has
  * not stopped short of anything), never sideways, never to close a ring of streets that were
@@ -733,9 +733,10 @@ interface Closing {
  * itself, and the line is then judged against the whole of it, less whatever the route runs
  * there and back on the way: a warm-up up the street and back is no part of the way round.)
  *
- * When that line is refused although the two ends are near enough, the runner did come home, and
- * may still have stopped just short of closing a loop: round the block and 40 m before the street
- * they set out on. So an end may then be joined to the street it stopped short of:
+ * When that line is refused, for whichever reason, the runner may still have stopped just short
+ * of closing a loop: round the block and 40 m before the street they set out on, or out along a
+ * street, round the park at the end of it and 30 m before the street is reached again, a long
+ * way from the door. So an end may then be joined to the street it stopped short of:
  *
  *   - The line goes straight on, the way the end was travelling (for the start: back the way the
  *     recording would have come from), to the first of the route that lies ahead, give or take
@@ -748,7 +749,8 @@ interface Closing {
  *     run there and back are an out-and-back however they are arranged, and a line that would
  *     close a ring of them claims ground nobody went round.
  *   - Such a line has less going for it than one between the two ends, so it may be half as long
- *     at most (JOIN_SHARE of the finish setting), and never longer than the line that was refused.
+ *     at most (JOIN_SHARE of the finish setting, so none at all with the setting off), and never
+ *     longer than the line that was refused.
  *
  * Both ends are judged on the route as it was run, and the shorter line is drawn first, so the
  * same route run the other way round gets the same lines.
@@ -756,11 +758,10 @@ interface Closing {
  * A route that came without its start or its finish (`hidden`) gets no line to a street at
  * either end. Where such a line begins or stops, the runner neither set out nor stopped: they
  * were on their way, and what looks like stopping short of a street is only where the line was
- * cut. Nor can the other end be judged, when only one is missing. That the two are near each
- * other does not show that the runner came home, and the stretch that is missing lies just
- * there: whether the end that is real stands on ground covered at another time, and which
- * streets were run only once, cannot be told without it. The two ends of the line may still be
- * joined to each other under the rule at the top: what is missing then lies between them.
+ * cut. Nor can the other end be judged, when only one is missing: whether the end that is real
+ * stands on ground covered at another time, and which streets were run only once, cannot be
+ * told without the stretch that is missing. The two ends of the line may still be joined to
+ * each other under the rule at the top: what is missing then lies between them.
  *
  * Ends no further apart than the near-miss setting touch anyway. The line is still drawn between
  * them, because a straight edge is truer than the dent the ribbon would leave (and a very small
@@ -800,44 +801,47 @@ function closeEnds(
     if (short && endGap <= snap) return { lines: [direct], bridged: false, joins: [] };
     return { lines: [], bridged: false, joins: [], ifApart: endGap > snap ? 'far' : 'long' };
   }
-  if (endGap > snap) return { lines: [], bridged: false, joins: [], unjoined: 'far' };
-  if (!short) return { lines: [], bridged: false, joins: [], unjoined: 'long' };
+  // Too far apart for the line between them, or the line would be too much of the whole route.
+  // Such ends may still be joined to a street they stop short of (see above), unless there is
+  // nothing a join could reach: further than the reach it would have to be, and nearer than
+  // `within`.
+  const refused: Unjoined | null = endGap > snap ? 'far' : !short ? 'long' : null;
+  const within = Math.min(endGap, JOIN_SHARE * snap);
+  if (refused && (hidden || within <= reach)) {
+    return { lines: [], bridged: false, joins: [], unjoined: refused };
+  }
 
   const graph = new RouteGraph(paths, reach);
-  const fromFinish = graph.distancesFrom(graph.finish);
-  const round = fromFinish[graph.start]!;
-  // (No way round at all: the route is in pieces, across a lift say. The whole of it then stands
-  // in for the way round, as far as that goes; the line cannot close a loop across the break.)
-  if (!Number.isFinite(round) || endGap <= MAX_BRIDGE_FRACTION * round) {
-    return { lines: [direct], bridged: true, joins: [] };
+  const closing: Closing = { lines: [], bridged: false, joins: [], unjoined: refused ?? 'passed' };
+  if (!refused) {
+    const fromFinish = graph.distancesFrom(graph.finish);
+    const round = fromFinish[graph.start]!;
+    // (No way round at all: the route is in pieces, across a lift say. The whole of it then
+    // stands in for the way round, as far as that goes; the line cannot close a loop across the
+    // break.)
+    if (!Number.isFinite(round) || endGap <= MAX_BRIDGE_FRACTION * round) {
+      return { lines: [direct], bridged: true, joins: [] };
+    }
+    // The way round came out shorter than the route only because corners are cut and wobble is
+    // straightened on the way: there is no shorter way back than the route itself, and the line
+    // was already found to be at most a quarter of that. This lets a line through that the
+    // measure above refused, so it is settled with a longer reach: a route that passes itself
+    // within the width that never counts as ground (`strip`) does have a shorter way back.
+    //
+    // "The route" is then the route less what it runs there and back or does on the side: a
+    // warm-up up the street and back makes the route longer, not the loop, and must not get a
+    // line through that is refused without it.
+    const wide = new RouteGraph(paths, Math.max(reach, strip));
+    if (
+      wide.distancesFrom(wide.finish)[wide.start]! >= NO_SHORTCUT * wide.ownLength() &&
+      endGap <= MAX_BRIDGE_FRACTION * (total - wide.doubledBack())
+    ) {
+      return { lines: [direct], bridged: true, joins: [] };
+    }
+    closing.way = round;
   }
-  // The way round came out shorter than the route only because corners are cut and wobble is
-  // straightened on the way: there is no shorter way back than the route itself, and the line was
-  // already found to be at most a quarter of that. This lets a line through that the measure
-  // above refused, so it is settled with a longer reach: a route that passes itself within the
-  // width that never counts as ground (`strip`) does have a shorter way back.
-  //
-  // "The route" is then the route less what it runs there and back or does on the side: a
-  // warm-up up the street and back makes the route longer, not the loop, and must not get a
-  // line through that is refused without it.
-  const wide = new RouteGraph(paths, Math.max(reach, strip));
-  if (
-    wide.distancesFrom(wide.finish)[wide.start]! >= NO_SHORTCUT * wide.ownLength() &&
-    endGap <= MAX_BRIDGE_FRACTION * (total - wide.doubledBack())
-  ) {
-    return { lines: [direct], bridged: true, joins: [] };
-  }
-
-  const closing: Closing = {
-    lines: [],
-    bridged: false,
-    joins: [],
-    unjoined: 'passed',
-    way: round,
-  };
   // An end that is not the run's own has not stopped short of anything (see above).
   if (hidden) return closing;
-  const within = Math.min(endGap, JOIN_SHARE * snap);
   /** Where a line from an end would go: straight on to the first of the route that lies ahead. */
   const ahead = (end: End, from: { x: number; y: number }) => {
     if (graph.returnsTo(end)) return null;

@@ -574,13 +574,21 @@ describe('findLoops: start/finish forgiveness', () => {
       expect(allowed.area / (250 * 197.5)).toBeCloseTo(1, 1);
     });
 
-    it('joins nothing when the finish setting is off, or the ends are too far apart for it', () => {
-      for (const finishSnapM of [0, 100]) {
+    it('joins nothing when the finish setting is off, or the street is beyond half of it', () => {
+      // Finish and start are 158 m apart, the street 40 m ahead of the finish.
+      for (const finishSnapM of [0, 60]) {
         const { area, res } = total([densify(run(45))], { ...P, finishSnapM });
         expect(area, `${finishSnapM}`).toBe(0);
         expect(res.joins, `${finishSnapM}`).toBeUndefined();
         expect(res.unjoined, `${finishSnapM}`).toBe('far');
       }
+      // With the setting at 100 m the two ends are still too far apart for a line between them,
+      // but the 40 m to the street are within half the setting.
+      const { area, res } = total([densify(run(45))], { ...P, finishSnapM: 100 });
+      expect(res.unjoined).toBe('far');
+      expect(res.bridge).toBeNull();
+      expect(res.joins?.map((j) => j.end)).toEqual(['finish']);
+      expect(area / (250 * 92.5)).toBeCloseTo(1, 1);
     });
 
     it('does not join an end to its own approach, or across a street corner', () => {
@@ -818,6 +826,113 @@ describe('findLoops: start/finish forgiveness', () => {
       );
       expect(forward.count).toBe(2);
       expect(backward.area).toBeCloseTo(forward.area, -1);
+    });
+  });
+
+  describe('a lap at the end of a street that stops short of the street', () => {
+    // Out along a street, round a 250 x 200 m park at the end of it, and the watch stopped
+    // `short` metres before the street is reached again. The runner did not come home: finish
+    // and start are the length of the street apart.
+    const run = (street: number, short: number): XY[] => [
+      [0, 0],
+      [street, 0],
+      [street, 200],
+      [street + 250, 200],
+      [street + 250, 0],
+      [street + short, 0],
+    ];
+    const rules: LoopParams = { gapM: 25, finishSnapM: 200, minAreaM2: 1000 };
+
+    it('joins the finish to the street, however far away the start is', () => {
+      for (const street of [400, 900]) {
+        for (const short of [30, 60, 90]) {
+          const label = `${street} m of street, ${short} m short`;
+          const { area, res } = total([densify(run(street, short))], rules);
+          expect(res.unjoined, label).toBe('far');
+          expect(res.bridge, label).toBeNull();
+          expect(
+            res.joins?.map((j) => j.end),
+            label,
+          ).toEqual(['finish']);
+          expect(Math.abs(res.joins![0]!.lengthM - short), label).toBeLessThan(5);
+          expect(area / 50000, label).toBeCloseTo(1, 2);
+          // A line from finish to start would run back along the street and add nothing.
+          expect(res.byHandM2, label).toBe(0);
+        }
+      }
+    });
+
+    it('does the same for the start, when the route is run the other way', () => {
+      const { area, res } = total([densify(run(400, 30)).reverse()], rules);
+      expect(res.unjoined).toBe('far');
+      expect(res.joins?.map((j) => j.end)).toEqual(['start']);
+      expect(area / 50000).toBeCloseTo(1, 2);
+    });
+
+    it('joins nothing beyond half the finish setting, or with the setting off', () => {
+      // 140 m short: more than half of 200 m.
+      const far = total([densify(run(400, 140))], rules);
+      expect(far.area).toBe(0);
+      expect(far.res.joins).toBeUndefined();
+      expect(far.res.unjoined).toBe('far');
+      // What is left is closing by hand, and the result says what that is worth.
+      expect(far.res.byHandM2! / 50000).toBeCloseTo(1, 2);
+      const off = total([densify(run(400, 30))], { ...rules, finishSnapM: 0 });
+      expect(off.area).toBe(0);
+      expect(off.res.joins).toBeUndefined();
+      expect(off.res.byHandM2! / 50000).toBeCloseTo(1, 2);
+    });
+
+    it('joins nothing on a route that came without its start or its finish', () => {
+      for (const hiddenEnds of ['start', 'finish', 'both'] as const) {
+        const res = findLoops([place(densify(run(400, 30)), NYC)], rules, { hiddenEnds });
+        expect(res.polygons.length, hiddenEnds).toBe(0);
+        expect(res.joins, hiddenEnds).toBeUndefined();
+        expect(res.unjoined, hiddenEnds).toBe('far');
+      }
+    });
+
+    it('joins nothing where a short run is three sides of a block', () => {
+      // 520 m that end 160 m from the start (see above): too much of the route for a line
+      // between the ends, and neither end is heading for anything.
+      const horseshoe: XY[] = [
+        [0, 0],
+        [0, 180],
+        [160, 180],
+        [160, 0],
+      ];
+      const { area, res } = total([densify(horseshoe)], rules);
+      expect(area).toBe(0);
+      expect(res.unjoined).toBe('long');
+      expect(res.joins).toBeUndefined();
+    });
+
+    it('still claims nothing for streets that were only run there and back', () => {
+      // Out along a street, up a side street and back, on along the street, up a second side
+      // street and round towards the first, ending 40 m short of it.
+      const out: XY[] = [
+        [0, 0],
+        [300, 0],
+        [300, 200],
+        [300, 0],
+        [600, 0],
+        [600, 200],
+        [340, 200],
+      ];
+      // Stopped there, the run has gone round the block between the two side streets but for
+      // those 40 m, and they are joined.
+      const oneWay = total([densify(out)], rules);
+      expect(oneWay.res.unjoined).toBe('far');
+      expect(oneWay.res.joins?.map((j) => j.end)).toEqual(['finish']);
+      expect(oneWay.area / 60000).toBeCloseTo(1, 2);
+      // Run back the same way and stopped 150 m short of the start, every street of that ring
+      // was run there and back: nothing was gone round, and no end is joined to anything.
+      const back = out.slice(0, -1).reverse();
+      for (const stop of [150, 320]) {
+        const { area, res } = total([densify(trimmed([...out, ...back], 0, stop))], rules);
+        expect(area, `${stop}`).toBe(0);
+        expect(res.joins, `${stop}`).toBeUndefined();
+      }
     });
   });
 
