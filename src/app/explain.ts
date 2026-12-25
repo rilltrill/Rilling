@@ -11,7 +11,7 @@ export interface Verdict {
   short: string;
   /** A sentence or two for the run's card. */
   detail: string;
-  /** True when "close the loop by hand" would be a sensible thing to offer. */
+  /** True when "close the loop by hand" is worth offering: pressing it would add ground. */
   canForceClose: boolean;
 }
 
@@ -61,33 +61,33 @@ export function explainRun(
     const small = loops.tooSmallM2
       ? `${areaText(loops.tooSmallM2, u)}, and loops smaller than ${areaText(rules.minAreaM2, u)} are left out (“Smallest loop” in Settings)`
       : '';
+    // Whether to offer closing by hand, and whether the two ends are the reason there is no loop:
+    // they are when a line between them would enclose ground (see `worthClosing`).
+    const offer = worthClosing(activity, loops);
+    const ends = !!loops.unjoined && (loops.byHandM2 ?? 0) > 0;
     let why: string;
-    let offer = false;
     if (activity.forceClose) {
       why = small
         ? `Even with finish joined to start, the route only goes round ${small}.`
         : 'Even with finish joined to start, the route encloses no ground wider than a street.';
-    } else if (loops.unjoined === 'far') {
+    } else if (ends && loops.unjoined === 'far') {
       // The loop finder says why it left the two ends apart; the reason is not worked out again
       // here, where only the distance the source reported would be at hand.
       why =
         rules.finishSnapM > 0
           ? `You finished ${overText(gap, rules.finishSnapM, u)} from where you started; a loop closes when that gap is ${shortLengthText(rules.finishSnapM, u)} or less.`
           : `You finished ${shortLengthText(gap, u)} from where you started, and joining finish to start is switched off (“Start and finish” in Settings is at zero).`;
-      offer = true;
-    } else if (loops.unjoined === 'long') {
+    } else if (ends && loops.unjoined === 'long') {
       why = `Start and finish are ${shortLengthText(gap, u)} apart, which is too much of a run this short to call it a closed loop.`;
-      offer = true;
-    } else if (loops.unjoined === 'passed' && cutsAcross(loops)) {
+    } else if (ends) {
       why = `Start and finish are ${shortLengthText(gap, u)} apart, but ${wayRound(loops, u)}: a line between them would cut a corner, not close a loop.`;
-      offer = true;
     } else if (small) {
       why = `The route goes round ${small}.`;
     } else {
       why =
         'The route never goes all the way round anything wider than a street: out and back along the same streets encloses no ground.';
     }
-    if (offer && small) why += ` On the way it goes round ${small}.`;
+    if (ends && !activity.forceClose && small) why += ` On the way it goes round ${small}.`;
     return {
       state: 'none',
       short: 'No loop',
@@ -144,14 +144,26 @@ export function explainRun(
 }
 
 /**
- * True when the line the loop finder refused to draw would have crossed open ground. When the
- * way from finish to start along the route is hardly longer than the line (the watch was stopped
- * a little way past the start, or short of it), there is nothing to tell: the line would have
- * run along the route and closed nothing.
+ * Whether closing by hand is worth offering. The loop finder works out what a straight line from
+ * finish to start would add (`byHandM2`); with nothing to add there is nothing to offer, whatever
+ * else the route encloses. One rule for runs with and without loops, taken from the route as the
+ * loop finder measured it and never from the distance the source reported.
+ *
+ * Ends within the finish setting are near each other by the user's own rule, and the offer stands
+ * whenever the line adds ground. Beyond it the route has to look like a loop with a piece
+ * missing, not like a way from A to B with a bend in it: the ground the line would add must be
+ * at least half the square on the line, which is ground at least half as deep, on average, as
+ * the line is long. Three sides of a block pass; a river bend, an L, half a circle do not.
  */
-function cutsAcross(loops: ActivityLoops): boolean {
-  return loops.wayRoundM === undefined || loops.wayRoundM > 1.25 * loops.endGapM;
+function worthClosing(activity: Activity, loops: ActivityLoops): boolean {
+  if (activity.forceClose || !loops.unjoined || loops.bridge || loops.joins?.length) return false;
+  const adds = loops.byHandM2 ?? 0;
+  if (adds <= 0) return false;
+  return loops.unjoined !== 'far' || adds >= OPEN_LOOP_SHARE * loops.endGapM ** 2;
 }
+
+/** See `worthClosing`: the least a line beyond the finish setting must add, as a share of its square. */
+const OPEN_LOOP_SHARE = 0.5;
 
 function wayRound(loops: ActivityLoops, u: Settings['units']): string {
   return loops.wayRoundM === undefined
@@ -161,9 +173,9 @@ function wayRound(loops: ActivityLoops, u: Settings['units']): string {
 
 /**
  * What became of the two ends of a run that did claim ground: the lines that were added to close
- * it, or, when the ends were left apart although they are not far from each other, that they
- * were, with the offer to close the run by hand. (A loop elsewhere on the route says nothing
- * about the route as a whole: a lap of a park on the way does not close the way itself.)
+ * it, or, where the ends were left apart and a line between them would add ground worth offering,
+ * that they were, with the offer to close the run by hand. (A loop elsewhere on the route says
+ * nothing about the route as a whole: a lap of a park on the way does not close the way itself.)
  */
 function endsText(
   activity: Activity,
@@ -174,14 +186,28 @@ function endsText(
   const rules = settings.loopParams;
   const gap = loops.endGapM;
   const dashed = '(dashed on the map)';
-  if (loops.bridge) {
+  if (activity.forceClose) {
+    // The line is there because the user asked for it. What it is worth is said of the asking,
+    // not of the line: the same line may be one that would have been drawn anyway.
+    if (loops.byHandM2 === 0) {
+      return {
+        text: ' You closed this one by hand, but that added no ground to speak of.',
+        offer: false,
+      };
+    }
     // Closed by hand over next to nothing: there is no line to speak of.
-    if (gap < 0.5) return { text: '', offer: false };
-    const between = `the ${shortLengthText(gap, u)} between finish and start`;
+    if (!loops.bridge || gap < 0.5) return { text: '', offer: false };
     return {
-      text: activity.forceClose
-        ? ` You closed this one by hand: ${between} are joined with a straight line ${dashed}.`
-        : ` The ${shortLengthText(gap, u)} between finish and start was joined with a straight line ${dashed}.`,
+      text: ` You closed this one by hand: the ${shortLengthText(gap, u)} between finish and start are joined with a straight line ${dashed}.`,
+      offer: false,
+    };
+  }
+  if (loops.bridge) {
+    return {
+      text:
+        gap < 0.5
+          ? ''
+          : ` The ${shortLengthText(gap, u)} between finish and start was joined with a straight line ${dashed}.`,
       offer: false,
     };
   }
@@ -205,14 +231,11 @@ function endsText(
       offer: false,
     };
   }
-  if (activity.forceClose) return { text: '', offer: false };
+  // Left apart. Only worth a sentence with the offer: a run from one town to the next is not a
+  // loop that failed to close, and neither is one whose ends a line would join to no effect.
+  if (!worthClosing(activity, loops)) return { text: '', offer: false };
   const hint = 'If the run went round more than this, you can close it by hand.';
   if (loops.unjoined === 'far') {
-    // Only a near miss is worth a sentence: a run from one town to the next is not a loop that
-    // failed to close.
-    if (gap > Math.max(NEAR_MISS_M, 2 * rules.finishSnapM) || gap > 0.25 * activity.distanceM) {
-      return { text: '', offer: false };
-    }
     return {
       text:
         rules.finishSnapM > 0
@@ -227,17 +250,11 @@ function endsText(
       offer: true,
     };
   }
-  if (loops.unjoined === 'passed' && cutsAcross(loops) && gap > 2 * rules.gapM) {
-    return {
-      text: ` Finish and start, ${shortLengthText(gap, u)} from each other, were left apart: ${wayRound(loops, u)}, so a line between them would cut a corner. ${hint}`,
-      offer: true,
-    };
-  }
-  return { text: '', offer: false };
+  return {
+    text: ` Finish and start, ${shortLengthText(gap, u)} from each other, were left apart: ${wayRound(loops, u)}, so a line between them would cut a corner. ${hint}`,
+    offer: true,
+  };
 }
-
-/** Ends further apart than this (and than twice the finish setting) are not a loop that nearly closed. */
-const NEAR_MISS_M = 500;
 
 /** A length that exceeds `limit`, written so that it also reads as more than the limit. */
 function overText(m: number, limit: number, units: Settings['units']): string {
