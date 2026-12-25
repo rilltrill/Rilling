@@ -185,12 +185,20 @@ export function explainRun(
  * part of the line that merely runs along the route: with no ground of the run beside it there
  * is none to gain there, and a deduction by the metre refused the park lap for the length of the
  * street it lies on.
+ *
+ * A run with an end joined to a street (`joins`) has its loop, and the line between its two ends
+ * was left out. Where those ends are near each other (`passed`) that line would cut the corner
+ * the join avoids, and is not offered. Where they are not (`far`, `long`), `byHandM2` is what the
+ * line adds on top of what the joins closed, and it is offered by the rule for ends beyond the
+ * finish setting: a second loop that is missing a piece is worth a button like the first.
  */
 function worthClosing(activity: Activity, loops: ActivityLoops, rules: LoopParams): boolean {
-  if (activity.forceClose || !loops.unjoined || loops.bridge || loops.joins?.length) return false;
+  if (activity.forceClose || !loops.unjoined || loops.bridge) return false;
+  const joined = !!loops.joins?.length;
+  if (joined && loops.unjoined === 'passed') return false;
   const adds = loops.byHandM2 ?? 0;
   if (adds <= 0) return false;
-  if (loops.unjoined !== 'far') return true;
+  if (loops.unjoined !== 'far' && !joined) return true;
   const gap = loops.endGapM;
   if (adds >= OPEN_LOOP_SHARE * gap ** 2) return true;
   // Only now is the route itself looked at. "Along the route" is within half the narrowest width
@@ -449,9 +457,16 @@ function endsText(
   }
   // A join goes straight on from its end to ground the route covers at another time, and is
   // never drawn from an end that already lies on such ground: the end did stop short of it.
+  // (With a join the run has a loop, and what the line between the two ends would add is more:
+  // where that is offered, the offer is all that is said of it.)
+  const more = offer ? ' If you went round more, you can close it by hand.' : '';
   const finish = loops.joins?.find((j) => j.end === 'finish');
   const start = loops.joins?.find((j) => j.end === 'start');
   if (finish && start) {
+    // With the offer to follow, the two joins are told in fewer words: no card gets longer.
+    if (offer) {
+      return ` Both ends were joined to ground you covered at another time with straight lines ${drawn}.${more}`;
+    }
     const [first, last] = lengthPair(start.lengthM, finish.lengthM, u) ?? [
       shortLengthText(start.lengthM, u),
       shortLengthText(finish.lengthM, u),
@@ -459,15 +474,15 @@ function endsText(
     return ` The recording starts ${first} from ground you covered later and stops ${last} short of ground you had already covered; both gaps were joined with straight lines ${drawn}.`;
   }
   if (finish) {
-    return ` You stopped ${shortLengthText(finish.lengthM, u)} short of ground you had already covered; that gap was joined with a straight line ${drawn}.`;
+    return ` You stopped ${shortLengthText(finish.lengthM, u)} short of ground you had already covered; that gap was joined with a straight line ${drawn}.${more}`;
   }
   if (start) {
-    return ` The recording starts ${shortLengthText(start.lengthM, u)} from ground you covered later; that gap was joined with a straight line ${drawn}.`;
+    return ` The recording starts ${shortLengthText(start.lengthM, u)} from ground you covered later; that gap was joined with a straight line ${drawn}.${more}`;
   }
   // Left apart. Only worth a sentence with the offer: a run from one town to the next is not a
   // loop that failed to close, and neither is one whose ends a line would join to no effect.
   if (!offer) return '';
-  return ` ${apartText(activity, loops, settings)} If you went round more, you can close it by hand.`;
+  return ` ${apartText(activity, loops, settings)}${more}`;
 }
 
 /** The ground a route went round that is too small to count, against the size that would. */

@@ -1803,6 +1803,29 @@ describe('how long the card gets', () => {
     ['apart', { endGapM: 260, unjoined: 'far', byHandM2: 300_000 }, {}],
     ['apart, long', { endGapM: 150, unjoined: 'long', byHandM2: 20_000 }, {}],
     ['apart, passed', { endGapM: 150, unjoined: 'passed', wayRoundM: 480, byHandM2: 9000 }, {}],
+    [
+      'finish joined, more to close',
+      {
+        endGapM: 260,
+        unjoined: 'far',
+        byHandM2: 300_000,
+        joins: [{ end: 'finish', line: BRIDGE, lengthM: 64 }],
+      },
+      {},
+    ],
+    [
+      'both joined, more to close',
+      {
+        endGapM: 260,
+        unjoined: 'far',
+        byHandM2: 300_000,
+        joins: [
+          { end: 'start', line: BRIDGE, lengthM: 31 },
+          { end: 'finish', line: BRIDGE, lengthM: 64 },
+        ],
+      },
+      {},
+    ],
   ];
 
   it('takes 58 words at most for loops and the two ends, and a dozen or so for each note', () => {
@@ -2561,6 +2584,50 @@ describe('checked against the real loop finder', () => {
         const { open } = pressed('road', detour(before, 150, 300, after));
         expect(open.verdict.canForceClose, `${before}`).toBe(true);
       }
+    });
+
+    it('is made on top of a join, where the line between the ends would close more', () => {
+      // Three sides of a 400 x 300 m block, on along the street, round a 250 x 200 m park at the
+      // end of it, stopped 30 m before the street is reached again: 930 m from the start. The
+      // park is joined. The line from finish to start would close the block as well.
+      const run = (deep: number): XY[] => [
+        pt(0, 0),
+        pt(0, deep),
+        pt(400, deep),
+        pt(400, 0),
+        pt(900, 0),
+        pt(900, 200),
+        pt(1150, 200),
+        pt(1150, 0),
+        pt(930, 0),
+      ];
+      const { open, closed, addedM2 } = pressed('two', run(300));
+      expect(open.loops.unjoined).toBe('far');
+      expect(open.loops.joins?.map((j) => j.end)).toEqual(['finish']);
+      expect(open.loops.areaM2 / 50_000).toBeCloseTo(1, 1);
+      expect(open.loops.byHandM2! / 120_000).toBeCloseTo(1, 1);
+      expect(addedM2 / 120_000).toBeCloseTo(1, 1);
+      expect(open.verdict.canForceClose).toBe(true);
+      expect(open.verdict.detail).toBe(
+        'One loop around 5.01 ha, all of it new ground. You stopped 30 m short of ground you had already covered; that gap was joined with a straight line (drawn on the map). If you went round more, you can close it by hand.',
+      );
+      expect(closed.verdict.detail).toMatch(
+        /^2 loops around 0\.17 km², all of it new ground\. You closed this one by hand: the 930 m between finish and start was joined with a straight line \(drawn on the map\)\.$/,
+      );
+      // The other way round the join is at the start.
+      const back = pressed('two', run(300).reverse()).open;
+      expect(back.loops.joins?.map((j) => j.end)).toEqual(['start']);
+      expect(back.verdict.canForceClose).toBe(true);
+      expect(back.verdict.detail).toMatch(
+        /^One loop around 5\.01 ha, all of it new ground\. The recording starts 30 m from ground you covered later; that gap was joined with a straight line \(drawn on the map\)\. If you went round more, you can close it by hand\.$/,
+      );
+      // Round a block 60 m deep the same line would add a strip, a seventh as deep as the 400 m
+      // that are missing: no loop with a piece missing, and no button.
+      const strip = pressed('two', run(60));
+      expect(strip.open.loops.joins).toHaveLength(1);
+      expect(strip.addedM2).toBeGreaterThan(15_000);
+      expect(strip.open.verdict.canForceClose).toBe(false);
+      expect(strip.open.verdict.detail).not.toMatch(/by hand/);
     });
 
     it('is made for three sides of a block up to twice as long as it is deep', () => {
