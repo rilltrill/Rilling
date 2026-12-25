@@ -1004,8 +1004,20 @@ details.more[open] > summary {
   gap: 8px;
 }
 
+/* A run's three tiles: two areas and a count. The count needs little room, so the areas get more
+   of it; and the figures are sized by the room the row has, so that "38.6 acres" still fits its
+   tile on a phone 320 px wide. (In three equal tiles at one fixed size it ran under the next
+   tile.) A figure longer than any we expect wraps at its space rather than spill. */
 .tiles.three {
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 0.6fr);
+  container-type: inline-size;
+}
+
+.tiles.three .tile dd {
+  /* For browsers without container units: by the width of the screen instead. */
+  font-size: clamp(14px, 8vw - 11px, 21px);
+  font-size: clamp(14px, 8cqi - 7px, 21px);
+  white-space: normal;
 }
 
 .tile {
@@ -1454,6 +1466,16 @@ details.more[open] > summary {
 .swatches {
   display: flex;
   gap: 8px;
+}
+
+/* Six in a row do not fit beside their label on the narrowest phones (the sixth hung out of the
+   sheet at 320 px): there they stand in two rows of three. */
+@media (max-width: 365px) {
+  .swatches {
+    display: grid;
+    grid-template-columns: repeat(3, 30px);
+    padding: 8px 0;
+  }
 }
 
 .swatch-btn {

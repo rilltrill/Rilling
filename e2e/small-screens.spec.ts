@@ -1,5 +1,5 @@
 import { expect, test, type Locator, type Page } from '@playwright/test';
-import { dock, isPhoneLayout, openApp, settled } from './helpers';
+import { dock, isPhoneLayout, openApp, openSection, subline } from './helpers';
 
 /*
  * Things that must fit where they are shown, on the smallest phones as on a desk: nothing cut
@@ -15,11 +15,14 @@ const PHONES = [
 ];
 const DESK = { width: 1440, height: 900 };
 
+/** Open the app at a size with the demo runs in it, their ground worked out. */
 async function openDemo(page: Page, size: { width: number; height: number }): Promise<void> {
   await page.setViewportSize(size);
   await openApp(page);
   await page.getByRole('button', { name: 'Try it with demo runs' }).click();
-  await settled(page);
+  // A busy machine takes its time over this.
+  await expect(subline(page)).toHaveText(/^\d+ loops from \d+ runs$/, { timeout: 30_000 });
+  await expect(page.locator('.jobbar')).toHaveCount(0, { timeout: 30_000 });
 }
 
 const boxOf = async (el: Locator) => {
@@ -106,3 +109,105 @@ test('the bubble of a point tapped in the middle of a chart is not cut off on a 
     expect(bubble.right, `tap at ${share}`).toBeLessThanOrEqual(room.right + 0.5);
   }
 });
+
+// ------------------------------------------------------------------ the three tiles of a run
+
+for (const size of [...PHONES, { width: 360, height: 640 }, DESK]) {
+  test(`at ${size.width}x${size.height} the figures on a run's tiles fit their tiles, in miles as in km`, async ({
+    page,
+  }) => {
+    test.skip(isPhoneLayout(page) !== size.width < 700, 'Another test covers this layout');
+    await openDemo(page, size);
+    for (const units of ['km', 'miles']) {
+      const card = page.locator('.runcard');
+      if (await card.count())
+        await card.getByRole('button', { name: 'Close', exact: true }).click();
+      await openSection(page, 'Settings');
+      await page.getByRole('group', { name: 'Units' }).getByRole('button', { name: units }).click();
+      await openSection(page, 'Runs');
+      await page.locator('.run-row', { hasText: 'Almost made it round' }).first().click();
+      await expect(card).toBeVisible();
+      // 38.6 acres in miles, 0.16 km² in km: the widest figures the demo has.
+      await expect(card.locator('.tile dd').first()).toHaveText(
+        units === 'miles' ? '38.6 acres' : '0.16 km²',
+      );
+
+      const tiles = await card.locator('.tile').evaluateAll((all) =>
+        all.map((tile) => {
+          const textEnds = (el: Element) => {
+            const text = document.createRange();
+            text.selectNodeContents(el);
+            return text.getBoundingClientRect().right;
+          };
+          const box = tile.getBoundingClientRect();
+          const style = getComputedStyle(tile);
+          const label = tile.querySelector('dt')!;
+          const figure = tile.querySelector('dd')!;
+          return {
+            label: label.textContent,
+            figure: figure.textContent,
+            left: box.left,
+            right: box.right,
+            // Where the tile's own room ends: inside its edge and its padding.
+            roomEnds:
+              box.right - parseFloat(style.paddingRight) - parseFloat(style.borderRightWidth),
+            figureEnds: textEnds(figure),
+            figureLines: Math.round(
+              figure.getBoundingClientRect().height /
+                parseFloat(getComputedStyle(figure).lineHeight),
+            ),
+            labelCut: label.scrollWidth > label.clientWidth,
+          };
+        }),
+      );
+      expect(tiles.map((t) => t.label)).toEqual(['New ground', 'Enclosed', 'Loops']);
+      for (const [i, tile] of tiles.entries()) {
+        const what = `${units}, ${tile.label} "${tile.figure}": ${JSON.stringify(tile)}`;
+        expect(tile.figureEnds, what).toBeLessThanOrEqual(tile.roomEnds + 0.5);
+        expect(tile.figureLines, what).toBe(1);
+        expect(tile.labelCut, what).toBe(false);
+        if (i > 0) expect(tile.left, what).toBeGreaterThanOrEqual(tiles[i - 1]!.right);
+      }
+    }
+  });
+}
+
+// ------------------------------------------------------------------ the territory colours
+
+for (const size of [...PHONES, { width: 360, height: 640 }, DESK]) {
+  test(`at ${size.width}x${size.height} all six territory colours can be seen and pressed`, async ({
+    page,
+  }) => {
+    test.skip(isPhoneLayout(page) !== size.width < 700, 'Another test covers this layout');
+    await openDemo(page, size);
+    await openSection(page, 'Settings');
+    const colours = page.getByRole('group', { name: 'Territory colour' }).getByRole('button');
+    await expect(colours).toHaveCount(6);
+    const sheet = await boxOf(page.locator('.sheet'));
+    for (const colour of await colours.all()) {
+      const name = await colour.getAttribute('aria-label');
+      const box = await boxOf(colour);
+      expect(box.left, name!).toBeGreaterThanOrEqual(sheet.left);
+      expect(box.right, name!).toBeLessThanOrEqual(sheet.right);
+      // A press in its middle lands on it, not on the map beside the sheet.
+      const hit = await colour.evaluate((el) => {
+        const r = el.getBoundingClientRect();
+        const at = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+        return at?.closest('button') === el;
+      });
+      expect(hit, name!).toBe(true);
+    }
+    // No two lie on top of each other.
+    const boxes = await Promise.all((await colours.all()).map(boxOf));
+    for (const [i, a] of boxes.entries()) {
+      for (const b of boxes.slice(i + 1)) {
+        const apart =
+          a.right <= b.left || b.right <= a.left || a.bottom <= b.top || b.bottom <= a.top;
+        expect(apart).toBe(true);
+      }
+    }
+    const mint = page.getByRole('button', { name: 'Mint', exact: true });
+    await mint.click();
+    await expect(mint).toHaveAttribute('aria-pressed', 'true');
+  });
+}
