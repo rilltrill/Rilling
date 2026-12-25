@@ -38,6 +38,18 @@ export interface StravaSession {
    * is not new ground and is not announced as such.
    */
   cleared?: { ids: string[]; areaM2: number };
+  /**
+   * How many of the runs held from the last sync came without their start or finish (Strava can
+   * hide both ends of a route) and were left open. The Strava section says what to do about them.
+   */
+  hiddenEnds?: number;
+  /**
+   * Epoch ms of the last "Disconnect" on this device, gone again with the next sign-in. It tells
+   * the other tabs of the app (and this one, when it is opened again) that the sign-in was ended
+   * on purpose, and that nothing fetched through the API may be left. A sign-in that Strava ended
+   * leaves no such mark, and the runs fetched until then may stay their week.
+   */
+  signedOutAt?: number;
 }
 
 const KEY = 'rilling.strava.v1';
@@ -77,6 +89,14 @@ export function patchSession(patch: Partial<StravaSession>): StravaSession | nul
 
 export function isConnected(session: StravaSession | null): boolean {
   return !!session?.refreshToken;
+}
+
+/**
+ * True when Strava was disconnected on this device and not connected again since (see
+ * `signedOutAt`), or when the keys are gone altogether ("Forget my Strava keys").
+ */
+export function isSignedOut(session: StravaSession | null): boolean {
+  return !session || (!isConnected(session) && session.signedOutAt !== undefined);
 }
 
 /** A sign-in that has been started and not yet finished: the anti-forgery value we expect back. */

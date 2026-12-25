@@ -1,11 +1,13 @@
 import { App } from '@capacitor/app';
 import {
+  STRAVA_CACHE_MS,
   abandonJob,
   beginJob,
   endJob,
   forgetDeletedRuns,
   ingestParsed,
   isBusy,
+  isCounted,
   purgeExpiredStrava,
   removeActivities,
   summaryText,
@@ -27,6 +29,7 @@ import {
 import { convertStravaActivity } from './convert';
 import {
   isConnected,
+  isSignedOut,
   loadPending,
   loadSession,
   patchSession,
@@ -129,9 +132,13 @@ export async function initStrava(): Promise<void> {
       console.error('Cannot receive the way back from Strava', err);
     }
   }
-  // Another tab may connect, sync or disconnect: keep this one's status honest.
+  // Another tab may connect, sync or disconnect: keep this one's status honest, and after a
+  // disconnect there keep nothing here that it removed.
   window.addEventListener('storage', (e) => {
-    if (e.key === null || e.key.startsWith('rilling.strava')) publish();
+    if (e.key === null || e.key.startsWith('rilling.strava')) {
+      publish();
+      void followSignOut();
+    }
   });
   // An installed phone app is hardly ever loaded afresh, only brought back to the front.
   document.addEventListener('visibilitychange', () => {
@@ -189,6 +196,7 @@ async function autoSync(backOnline = false): Promise<void> {
   if (autoSyncing) return;
   autoSyncing = true;
   try {
+    await followSignOut();
     const session = loadSession();
     if (
       isConnected(session) &&
@@ -208,19 +216,45 @@ async function autoSync(backOnline = false): Promise<void> {
 /**
  * Clear the synced runs that are older than Strava's rules allow, and remember which they were
  * and how much ground there was: the sync that brings them back has found nothing new.
+ *
+ * The note is written before anything is removed. The runs leave storage at once, but the
+ * clear-out then rebuilds the territory of what is left, which takes seconds with a large
+ * library; an app closed in that time (a phone does it without asking) would come back with the
+ * runs gone and nothing to say that they had ever been here. A note about runs that were not
+ * removed after all does no harm: the next sync finds them here and takes them for what they
+ * are, and its end drops the note.
  */
 async function clearExpired(): Promise<void> {
   const before = cachedStravaIds();
   const areaM2 = getState().territory?.areaM2 ?? 0;
+  // What `purgeExpiredStrava` is about to clear, by its own rule. (It clears nothing during a
+  // job.)
+  if (!isBusy()) {
+    const now = Date.now();
+    noteCleared(
+      getState()
+        .activities.filter((a) => a.cachedAt !== undefined && now - a.cachedAt > STRAVA_CACHE_MS)
+        .map((a) => a.id),
+      areaM2,
+    );
+  }
   if (!(await purgeExpiredStrava())) return;
+  // Whatever went that was not foreseen above (a run that came of age in between) is added.
   const left = new Set(cachedStravaIds());
+  noteCleared(
+    before.filter((id) => !left.has(id)),
+    areaM2,
+  );
+}
+
+/** Add runs to the note of what was cleared, with how much ground the map showed before. */
+function noteCleared(ids: readonly string[], areaM2: number): void {
+  if (!ids.length) return;
   const earlier = clearedBefore();
-  patchSession({
-    cleared: {
-      ids: [...new Set([...(earlier?.ids ?? []), ...before.filter((id) => !left.has(id))])],
-      areaM2: Math.max(earlier?.areaM2 ?? 0, areaM2),
-    },
-  });
+  const all = [...new Set([...(earlier?.ids ?? []), ...ids])];
+  const most = Math.max(earlier?.areaM2 ?? 0, areaM2);
+  if (earlier && all.length === earlier.ids.length && most === earlier.areaM2) return;
+  patchSession({ cleared: { ids: all, areaM2: most } });
 }
 
 /** Whether these are the values Strava adds to the address it sends a sign-in back to. */
@@ -442,6 +476,7 @@ export async function syncStrava(options: { quiet?: boolean } = {}): Promise<voi
   }
   const abort = new AbortController();
   beginJob('Asking Strava for your activities', () => abort.abort());
+  syncRunning = true;
   publish({ syncing: true, ...NO_ERROR });
   try {
     const listed = await listActivities(
@@ -451,6 +486,8 @@ export async function syncStrava(options: { quiet?: boolean } = {}): Promise<voi
     const now = Date.now();
     const items = [];
     const listedIds = new Set<string>();
+    /** Runs whose line does not reach the start or the finish Strava reports. */
+    const hiddenEnds = new Set<string>();
     let withoutRoute = 0;
     for (const entry of listed) {
       const converted = convertStravaActivity(entry);
@@ -460,6 +497,7 @@ export async function syncStrava(options: { quiet?: boolean } = {}): Promise<voi
       }
       items.push(converted.parsed);
       listedIds.add(`strava:${converted.id}`);
+      if (converted.hiddenEnd) hiddenEnds.add(`strava:${converted.id}`);
     }
 
     // Runs cleared for being a week old come back with this sync. That is not new ground.
@@ -498,7 +536,20 @@ export async function syncStrava(options: { quiet?: boolean } = {}): Promise<voi
       )
       .map((a) => a.id);
     await removeActivities(vanished, false);
-    patchSession({ lastSyncAt: now, autoHold: undefined, cleared: undefined });
+    // Disconnected in another tab while the runs were being stored, and the news of it has not
+    // come (or came between two steps above): what was fetched goes again, and there is nothing
+    // to report. From here to the end nothing waits, so this is the last look needed.
+    if (isSignedOut(loadSession())) {
+      await removeActivities(cachedStravaIds(), false);
+      publish({ syncing: false });
+      return;
+    }
+    patchSession({
+      lastSyncAt: now,
+      autoHold: undefined,
+      cleared: undefined,
+      hiddenEnds: leftOpen(hiddenEnds) || undefined,
+    });
     announced = null;
 
     // Of the runs that were "added", those that had merely been cleared are reported as what
@@ -528,7 +579,10 @@ export async function syncStrava(options: { quiet?: boolean } = {}): Promise<voi
       toast('Strava: already up to date.', 'success');
     }
   } catch (err) {
-    if (err instanceof StravaError && err.kind === 'cancelled') {
+    // Stopped by "Cancel", or Strava was disconnected meanwhile, here or in another tab (see
+    // `followSignOut`). Whatever the request that was under way made of that, it is not "the
+    // sign-in is no longer valid" but what the user asked for: there is nothing to report.
+    if ((err instanceof StravaError && err.kind === 'cancelled') || isSignedOut(loadSession())) {
       publish({ syncing: false });
       return;
     }
@@ -551,8 +605,44 @@ export async function syncStrava(options: { quiet?: boolean } = {}): Promise<voi
       toast(text(err), 'error', 14_000);
     }
   } finally {
+    syncRunning = false;
     endJob();
   }
+}
+
+/**
+ * How many of the runs held from this sync came without their start or finish and were left
+ * open: the two ends of the line are apart and nothing joins them. The line is taken as Strava
+ * gives it (see convert.ts), so a loop that closes in the missing part stays open until the user
+ * closes the run by hand or imports the file. Not counted: a run that is here as a copy from a
+ * file (that holds the whole route); one whose ends were joined, by hand or by the loop finder's
+ * own rules; and one that claims no ground whatever its loops (the user took it out of the
+ * count, or its kind of activity is switched off).
+ */
+function leftOpen(hiddenEnds: ReadonlySet<string>): number {
+  if (!hiddenEnds.size) return 0;
+  const { activities, loops, settings } = getState();
+  return activities.filter((a) => {
+    if (a.cachedAt === undefined || !hiddenEnds.has(a.id) || !isCounted(a, settings)) return false;
+    const found = loops.get(a.id);
+    return found?.unjoined !== undefined && !found.joins?.length;
+  }).length;
+}
+
+/**
+ * What the Strava section says about runs that came without their start or finish, or null when
+ * there is nothing to say. The count is that of the last sync (see `leftOpen`), and the sentence
+ * says so: a run closed by hand since is still in it until the next sync.
+ */
+export function hiddenEndsNote(): string | null {
+  const session = loadSession();
+  const count = isConnected(session) ? session?.hiddenEnds : undefined;
+  if (typeof count !== 'number' || !Number.isInteger(count) || count < 1) return null;
+  const came =
+    count === 1
+      ? '1 run came from Strava without its start or finish and was left open'
+      : `${count.toLocaleString()} runs came from Strava without their start or finish and were left open`;
+  return `At the last sync, ${came}. If you did go all the way round, press “Close the loop” on the run’s card where it is offered. Or import your Strava export, described below: its files hold the whole route.`;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -575,12 +665,34 @@ export async function forgetStrava(): Promise<void> {
   await signOut(true);
 }
 
+/** True while this page's own sync holds the progress bar (from the first request to the end). */
+let syncRunning = false;
+
+/**
+ * Strava was disconnected somewhere else: in another tab of the app while this one was open, or
+ * on this device at a time when this page (or the tab that was storing a sync, closed since)
+ * could not be reached. What this page holds from the API goes as it went there, and a sync it
+ * is in the middle of is thrown away so that it cannot put runs back. Nothing is said: the tab
+ * that was told to disconnect has said it.
+ *
+ * Which runs were deleted is not forgotten here, as it is in the tab that disconnects: that tab
+ * has dropped those notes from storage, and this one reads storage again after any change there
+ * (see `listenToOtherTabs` in the data layer). Dropping them here as well, at whatever later
+ * moment this page gets round to it, could lose a note made since the disconnect.
+ */
+async function followSignOut(): Promise<void> {
+  if (!isSignedOut(loadSession())) return;
+  if (syncRunning) abandonJob();
+  await removeActivities(cachedStravaIds(), false);
+}
+
 async function signOut(forgetKeys: boolean): Promise<void> {
   const session = loadSession();
   if (!session) return;
   // A sync that is still running must not put runs back after they were removed here.
   if (transient.syncing) abandonJob();
   patchSession({
+    signedOutAt: Date.now(),
     accessToken: undefined,
     refreshToken: undefined,
     expiresAt: undefined,
@@ -591,6 +703,7 @@ async function signOut(forgetKeys: boolean): Promise<void> {
     askAgain: undefined,
     autoHold: undefined,
     cleared: undefined,
+    hiddenEnds: undefined,
   });
   announced = null;
   savePending(null);
