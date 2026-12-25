@@ -496,8 +496,13 @@ describe('computeLoops', () => {
     for (const hiddenEnds of ['start', 'finish', 'both'] as const) {
       const a = ingestActivity({ segments, sport: 'run', hiddenEnds }, 'strava', NOW)!;
       const found = computeLoops(a, DEFAULT_LOOP_PARAMS);
-      expect(found).toMatchObject({ areaM2: 0, polygons: [], unjoined: 'passed', byHandM2: 0 });
+      expect(found).toMatchObject({ areaM2: 0, polygons: [], unjoined: 'passed' });
       expect(found.joins).toBeUndefined();
+      // Closing it by hand would draw the line the whole run got, and is worth as much.
+      expect(found.byHandM2! / whole.areaM2).toBeCloseTo(1, 2);
+      const closed = computeLoops({ ...a, forceClose: true }, DEFAULT_LOOP_PARAMS);
+      expect(closed.joins?.length).toBe(1);
+      expect(closed.areaM2 / whole.areaM2).toBeCloseTo(1, 3);
       // The same once the run was stored and read again.
       const copy = JSON.parse(JSON.stringify(a)) as Activity;
       expect(computeLoops(copy, DEFAULT_LOOP_PARAMS)).toEqual(found);

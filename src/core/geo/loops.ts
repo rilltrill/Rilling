@@ -106,6 +106,10 @@ export interface LoopGeometry {
    * patch that could count as ground on its own (about 530 m² with a 25 m gap), or a line that
    * only runs back along the route. Absent in every other case (the ends meet or touch, or the
    * line between them was drawn without being asked for).
+   *
+   * On a route that came without its start or its finish, closing by hand also draws the lines
+   * to a street that such a route does not get by itself (see `closeEnds`), and this is what
+   * all of them together are worth.
    */
   byHandM2?: number;
 }
@@ -129,7 +133,8 @@ export type Unjoined = 'far' | 'long' | 'passed' | 'hidden';
  *
  * Never drawn from an end that already lies on ground the route covers at another time (it has
  * not stopped short of anything), never sideways, never to close a ring of streets that were
- * only run there and back, and never on a route that came without its start or its finish.
+ * only run there and back, and on a route that came without its start or its finish only when
+ * the user closes the run by hand.
  */
 export interface Join {
   end: 'finish' | 'start';
@@ -726,6 +731,11 @@ interface Closing {
  *     `HiddenPart`): it goes somewhere the line knows nothing of. Up a zigzag and down again,
  *     with the way down hidden, is that case: the visible way up ends beside where it began.
  *
+ * Closing such a run by hand joins its two ends whatever the above says, and draws the lines to
+ * a street as well that the route would have got had it come whole. The user says the run went
+ * all the way round, which is what could not be told; without those lines a loop that closes by
+ * a few metres to a street already run could not be closed at all.
+ *
  * Ends no further apart than the near-miss setting touch anyway. The line is still drawn between
  * them, because a straight edge is truer than the dent the ribbon would leave (and a very small
  * loop does not survive the dent).
@@ -745,7 +755,13 @@ function closeEnds(
   const endGap = Math.hypot(finish.x - start.x, finish.y - start.y);
   const direct: Line64 = [{ ...finish }, { ...start }];
   if (endGap === 0) return { lines: [], bridged: false, joins: [] };
-  if (forceClose) return { lines: [direct], bridged: true, joins: [] };
+  if (forceClose) {
+    // With the lines to a street that the route would get as a whole one, if any (see above).
+    const whole = hidden ? closeEnds(paths, reach, touching, strip, snap, false, null) : null;
+    return whole?.joins.length
+      ? { lines: [direct, ...whole.lines], bridged: true, joins: whole.joins }
+      : { lines: [direct], bridged: true, joins: [] };
+  }
 
   let total = 0;
   for (const path of paths) {
@@ -1107,14 +1123,17 @@ export function findLoops(
         : countedM2(tree, minAreaM2) -
           countedM2(groundOf(ribbonOf(route.concat(own.lines), d), d, w), minAreaM2);
   } else if (unjoined) {
+    // The lines closing by hand would draw: the one from finish to start and, on a route that
+    // came without its start or its finish, those to a street that it does not get by itself.
+    const byHand = hidden ? ends(true).lines : [direct];
     // A line that only runs along the route (back down the street the run went out on) encloses
     // nothing, and is told apart cheaply. For any other line the area steps are run once more,
-    // on the ribbon with the line added.
-    if (!closing.lines.length && runsAlong(direct, whole)) {
+    // on the ribbon with the lines added.
+    if (!closing.lines.length && byHand.length === 1 && runsAlong(direct, whole)) {
       byHandM2 = 0;
     } else {
       const before = closing.lines.length ? ribbonOf(route, d) : filled;
-      const after = union(before.concat(offset([direct], d, EndType.Round)), FillRule.NonZero);
+      const after = union(before.concat(offset(byHand, d, EndType.Round)), FillRule.NonZero);
       byHandM2 =
         countedM2(
           groundOf(

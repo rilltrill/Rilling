@@ -236,6 +236,9 @@ export interface ActivityLoops {
    * patch that could count as ground on its own (about 530 m² with a 25 m gap), or a line that
    * only runs back along the route. Absent in every other case (the ends meet or touch, or the
    * line between them was drawn without being asked for).
+   *
+   * On a run that came without its start or its finish, closing by hand also draws the lines to
+   * a street that such a run does not get by itself, and this is what all of them are worth.
    */
   byHandM2?: number;
 }

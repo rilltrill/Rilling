@@ -1102,9 +1102,15 @@ describe('findLoops: a route that came without its start or its finish', () => {
           expect(found.joins).toBeUndefined();
           expect(found.bridge).toBeNull();
           expect(found.unjoined).toBe('passed');
-          // Closing it by hand is worth nothing, and the result says so.
-          expect(found.byHandM2).toBe(0);
-          expect(area(seen(route, hidden, true))).toBe(0);
+          // Whether the run went on round the block cannot be told from the line: a loop that
+          // closes by those 40 m looks the same. Closing it by hand says that it did, and draws
+          // the line a whole run would have got; the result says beforehand what that is worth.
+          // (The line between the two ends alone runs back along the route and adds nothing.)
+          expect(found.byHandM2! / area(whole)).toBeCloseTo(1, 2);
+          const byHand = seen(route, hidden, true);
+          expect(byHand.joins?.map((j) => j.end)).toEqual([end]);
+          expect(area(byHand) / area(whole)).toBeCloseTo(1, 3);
+          expect(byHand.byHandM2! / area(whole)).toBeCloseTo(1, 3);
         }
       }
     }
@@ -1440,8 +1446,8 @@ describe('findLoops: a route that came without its start or its finish', () => {
     // Out and back along the home street, on past home, then round the home block, stopping
     // 45 m short of the home street. A whole run is joined to the street by a 40 m line. With an
     // end missing the same line is left open: where the run stopped, or where it had been
-    // before, is not known. Closing it by hand claims the block less the corner that the line
-    // between the two ends cuts off, and the result says so beforehand.
+    // before, is not known. Closing it by hand draws that line as well as the one between the
+    // two ends, and claims the block as the whole run does; the result says so beforehand.
     const run: XY[] = [
       [0, 0],
       [1000, 0],
@@ -1462,10 +1468,13 @@ describe('findLoops: a route that came without its start or its finish', () => {
       expect(found.byHandM2).toBeGreaterThan(20_000);
       const byHand = seen(run, hidden, true);
       expect(byHand.bridge).not.toBeNull();
-      expect(byHand.joins).toBeUndefined();
+      expect(byHand.joins).toEqual(whole.joins);
       expect(area(byHand) / found.byHandM2!).toBeCloseTo(1, 2);
-      expect(area(byHand)).toBeLessThan(area(whole));
+      expect(area(byHand) / area(whole)).toBeCloseTo(1, 3);
       expect(byHand.byHandM2! / found.byHandM2!).toBeCloseTo(1, 3);
+      // A run that came whole is closed by hand with the one line between its ends, as ever.
+      expect(seen(run, undefined, true).joins).toBeUndefined();
+      expect(area(seen(run, undefined, true))).toBeLessThan(area(whole));
     }
   });
 
