@@ -36,8 +36,10 @@ const lib = vi.hoisted(() => {
     page = { width: 375, height: 667 };
     /** The map: the size it was last told. */
     own = { width: 375, height: 667 };
-    layers: { id: string; paint: Record<string, unknown> }[] = [];
+    layers: { id: string; paint: Record<string, unknown>; layout: Record<string, unknown> }[] = [];
     sources = new Map<string, FakeSource>();
+    /** The pictures the map was given, by name: gone with the background map, as the layers. */
+    images = new Map<string, { width: number; height: number; pixelRatio: unknown }>();
     fits: FitCall[] = [];
     pans: unknown[] = [];
     log: string[] = [];
@@ -59,7 +61,23 @@ const lib = vi.hoisted(() => {
     styleLoaded(): void {
       this.layers = [];
       this.sources.clear();
+      this.images.clear();
       this.fire('style.load');
+    }
+    hasImage(id: string): boolean {
+      return this.images.has(id);
+    }
+    addImage(
+      id: string,
+      image: { width: number; height: number },
+      options?: { pixelRatio?: number },
+    ): void {
+      if (this.images.has(id)) throw new Error(`An image named ${id} already exists`);
+      this.images.set(id, {
+        width: image.width,
+        height: image.height,
+        pixelRatio: options?.pixelRatio,
+      });
     }
     getStyle(): { layers: unknown[] } {
       return { layers: [] };
@@ -74,15 +92,27 @@ const lib = vi.hoisted(() => {
     getLayer(id: string): unknown {
       return this.layers.find((layer) => layer.id === id);
     }
-    addLayer(layer: { id: string; paint?: Record<string, unknown> }): void {
-      this.layers.push({ id: layer.id, paint: { ...layer.paint } });
+    addLayer(layer: {
+      id: string;
+      paint?: Record<string, unknown>;
+      layout?: Record<string, unknown>;
+    }): void {
+      // As the real one: a layer that shows a picture the map does not have shows nothing.
+      const picture = layer.layout?.['icon-image'];
+      if (typeof picture === 'string' && !this.images.has(picture))
+        throw new Error(`Layer ${layer.id} shows a picture the map was not given: ${picture}`);
+      this.layers.push({ id: layer.id, paint: { ...layer.paint }, layout: { ...layer.layout } });
     }
     setPaintProperty(id: string, name: string, value: unknown): void {
       const layer = this.layers.find((l) => l.id === id);
       if (!layer) throw new Error(`No layer ${id}`);
       layer.paint[name] = value;
     }
-    setLayoutProperty(): void {}
+    setLayoutProperty(id: string, name: string, value: unknown): void {
+      const layer = this.layers.find((l) => l.id === id);
+      if (!layer) throw new Error(`No layer ${id}`);
+      layer.layout[name] = value;
+    }
     getContainer(): { clientWidth: number; clientHeight: number; getBoundingClientRect(): object } {
       const { width, height } = this.page;
       return {
@@ -261,6 +291,9 @@ describe('the layers of the selected run', () => {
       'rl-sel-route-case',
       'rl-sel-route',
       'rl-sel-bridge',
+      // The marks for closing lines too short to be seen lie round the dots, under them.
+      'rl-sel-finish-join',
+      'rl-sel-start-join',
       'rl-sel-finish',
       'rl-sel-start',
     ]);
@@ -368,6 +401,68 @@ describe('the start and finish dots', () => {
     expect(look(map, 'rl-sel-finish')['circle-radius']).toEqual(giving);
     controller.setData({ selected: selected(FINISH, [-0.11, 51.5]) });
     expect(look(map, 'rl-sel-finish')['circle-radius']).toBe(6);
+  });
+
+  it('get a ring of dashes while the closing line between them is too short to be seen', () => {
+    const { controller, map } = start();
+    controller.setData({ selected: selected(FINISH, START, [[FINISH, START]]) });
+    // One line, one ring: round the start, which is drawn on top. None round the finish.
+    expect(look(map, 'rl-sel-finish-join')['icon-opacity']).toBe(0);
+    const ring = look(map, 'rl-sel-start-join')['icon-opacity'] as unknown[];
+    expect(ring.slice(0, 3)).toEqual(['interpolate', ['linear'], ['zoom']]);
+    const [shownUpTo, full, goneFrom, none] = ring.slice(3) as number[];
+    expect([full, none]).toEqual([1, 0]);
+    // These 0.0006 degrees are 3.6 pixels long at the first zoom and 4.2 at the second: the ring
+    // is there for as long as the dots lie on the line, and gone where they have stepped aside
+    // and the line shows its own dashes.
+    const px0 = (0.0006 / 360) * 512;
+    expect(px0 * 2 ** shownUpTo!).toBeCloseTo(3.6, 6);
+    expect(px0 * 2 ** goneFrom!).toBeCloseTo(4.2, 6);
+    const dot = (look(map, 'rl-sel-start')['circle-radius'] as unknown[]).slice(3) as number[];
+    const small = dot.findIndex((value, i) => i % 2 === 1 && Math.abs(value - 4.5 * 0.6) < 1e-6);
+    expect(dot[small - 1]!).toBeCloseTo(goneFrom!, 6);
+
+    // The next run came back to its very start: no ring for it.
+    controller.setData({ selected: selected(FINISH, [-0.11, 51.5]) });
+    expect(look(map, 'rl-sel-start-join')['icon-opacity']).toBe(0);
+    expect(look(map, 'rl-sel-finish-join')['icon-opacity']).toBe(0);
+  });
+
+  it('get the ring at the end that was joined, when the line ends on the route', () => {
+    const { controller, map } = start();
+    // Stopped short of a street run earlier: the line goes from the finish to that street.
+    const street: [number, number] = [FINISH[0], 51.4996];
+    controller.setData({ selected: selected(FINISH, [-0.11, 51.5], [[FINISH, street]]) });
+    expect(look(map, 'rl-sel-start-join')['icon-opacity']).toBe(0);
+    const ring = look(map, 'rl-sel-finish-join')['icon-opacity'] as unknown[];
+    expect(ring.slice(0, 3)).toEqual(['interpolate', ['linear'], ['zoom']]);
+    expect((ring.slice(3) as number[]).filter((_, i) => i % 2 === 1)).toEqual([1, 0]);
+  });
+
+  it('keep the ring when the background map changes, in the colours of the new one', () => {
+    const { controller, map } = start();
+    const pictures = () => [...map.images.keys()].sort();
+    expect(pictures()).toEqual(['rl-join-mark-dark', 'rl-join-mark-light']);
+    const shown = (id: string) => map.layers.find((layer) => layer.id === id)!.layout['icon-image'];
+    expect(shown('rl-sel-start-join')).toBe('rl-join-mark-dark');
+    controller.setData({ selected: selected(FINISH, START, [[FINISH, START]]) });
+    const ring = look(map, 'rl-sel-start-join')['icon-opacity'];
+
+    // A new background map takes the pictures with it, as it takes the layers.
+    map.styleLoaded();
+    expect(pictures()).toEqual(['rl-join-mark-dark', 'rl-join-mark-light']);
+    expect(look(map, 'rl-sel-start-join')['icon-opacity']).toEqual(ring);
+    // Layers that were only lost (the graphics came back with the same map) find the pictures
+    // still there: nothing is given twice.
+    map.layers = [];
+    map.fire('style.load');
+    expect(look(map, 'rl-sel-start-join')['icon-opacity']).toEqual(ring);
+
+    controller.setAppearance({ ...APPEARANCE, theme: 'light' });
+    for (const id of ['rl-sel-start-join', 'rl-sel-finish-join']) {
+      expect(shown(id)).toBe('rl-join-mark-light');
+    }
+    expect(look(map, 'rl-sel-start-join')['icon-opacity']).toEqual(ring);
   });
 
   it('know which closing line is theirs', () => {

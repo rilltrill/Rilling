@@ -9,6 +9,8 @@ import {
   dotLook,
   dotZooms,
   joinAtDot,
+  joinMarkPicture,
+  joinMarkZooms,
   leavesRoom,
   dashSteps,
   lengthAtZoom0,
@@ -68,6 +70,19 @@ const DASHES: Record<Dashes, [number, number]> = {
   usual: [1.2, 1.2],
   fine: [0.8, 0.8],
   finer: [0.57, 0.57],
+};
+
+/** The colour the selected run is drawn in, and the colour around it that sets it off. */
+const INK: Record<MapTheme, string> = { dark: '#ffffff', light: '#14181d' };
+const PAPER: Record<MapTheme, string> = { dark: '#0b0d10', light: '#ffffff' };
+
+/**
+ * The picture of the mark round a dot whose closing line is too short to be seen (see
+ * `styleClosing`), by the name the map knows it under: one for each kind of map.
+ */
+const JOIN_MARK_PICTURE: Record<MapTheme, string> = {
+  dark: 'rl-join-mark-dark',
+  light: 'rl-join-mark-light',
 };
 
 /**
@@ -148,6 +163,20 @@ const LAYERS: maplibregl.AddLayerObject[] = [
     filter: kind('bridge'),
     paint: { 'line-width': 2.5, 'line-dasharray': DASHES.usual },
   },
+  // The mark round a dot whose closing line is too short to be seen: shown by `styleClosing`.
+  // Never in the way of the names on the map, and never left out for them.
+  ...(['finish', 'start'] as const).map((name): maplibregl.AddLayerObject => ({
+    id: `rl-sel-${name}-join`,
+    type: 'symbol',
+    source: SOURCES.selected,
+    filter: kind(name),
+    layout: {
+      'icon-image': JOIN_MARK_PICTURE.dark,
+      'icon-allow-overlap': true,
+      'icon-ignore-placement': true,
+    },
+    paint: { 'icon-opacity': 0 },
+  })),
   // The dots are sized and placed by `styleClosing`: they give way to a closing line that ends
   // at them.
   {
@@ -342,6 +371,18 @@ export class MapController {
       else
         map.addSource(id, { type: 'geojson', data: this.data[key], maxzoom: 15, tolerance: 0.3 });
     }
+    // Pictures go with the style too, and have to be there before the layers that show them.
+    // Drawn at two pixels to the screen pixel at least: the map places a picture between pixels,
+    // and one drawn pixel for pixel comes out blurred then.
+    const ratio =
+      typeof devicePixelRatio === 'number'
+        ? Math.min(3, Math.max(2, Math.ceil(devicePixelRatio)))
+        : 2;
+    for (const theme of ['dark', 'light'] as const) {
+      const id = JOIN_MARK_PICTURE[theme];
+      if (!map.hasImage(id))
+        map.addImage(id, joinMarkPicture(INK[theme], PAPER[theme], ratio), { pixelRatio: ratio });
+    }
     for (const layer of LAYERS) {
       if (!map.getLayer(layer.id))
         map.addLayer(layer, before && map.getLayer(before) ? before : undefined);
@@ -364,8 +405,8 @@ export class MapController {
     // On a light map the bright territory colours wash out, so they are deepened a little.
     const fill = territoryFill(color, theme);
     const edge = dark ? color : mix(color, '#000000', 0.42);
-    const ink = dark ? '#ffffff' : '#14181d';
-    const paper = dark ? '#0b0d10' : '#ffffff';
+    const ink = INK[theme];
+    const paper = PAPER[theme];
     const paint = (layer: string, name: string, value: unknown) =>
       map.setPaintProperty(layer, name as never, value as never);
     const show = (layer: string, visible: boolean) =>
@@ -394,6 +435,9 @@ export class MapController {
     paint('rl-sel-start', 'circle-stroke-color', ink);
     paint('rl-sel-finish', 'circle-color', ink);
     paint('rl-sel-finish', 'circle-stroke-color', paper);
+    for (const name of ['finish', 'start'] as const) {
+      map.setLayoutProperty(`rl-sel-${name}-join`, 'icon-image', JOIN_MARK_PICTURE[theme]);
+    }
     this.styleClosing();
 
     show('rl-heat', viewMode === 'heat');
@@ -430,6 +474,11 @@ export class MapController {
    * on screen its dashes are finer, and the start and finish dots give way to it: they are drawn
    * smaller and step back from it (see `dotLook`). Without such a line the dots are simply drawn
    * at their usual size.
+   *
+   * Zoomed out further the line is too short for any of that: two or three pixels, under the dots.
+   * There the dot at its end gets a ring of dashes round it instead, or nothing on the map would
+   * say that the route was joined (see `joinMarkStrength`). One line between the two dots gets one
+   * ring, round the start, which is the dot drawn on top.
    */
   private styleClosing(): void {
     if (!this.map.getLayer('rl-sel-finish')) return;
@@ -474,6 +523,17 @@ export class MapController {
       paint(
         'circle-translate',
         over((look) => ['literal', look.shift]),
+      );
+
+      const other = closing[name === 'finish' ? 'start' : 'finish'];
+      const marked = join && !(name === 'finish' && join.shared && other?.shared) ? join : null;
+      const [shownUpTo, goneFrom] = joinMarkZooms(marked);
+      this.map.setPaintProperty(
+        `rl-sel-${name}-join`,
+        'icon-opacity',
+        (shownUpTo !== undefined && goneFrom !== undefined
+          ? ['interpolate', ['linear'], ['zoom'], shownUpTo, 1, goneFrom, 0]
+          : 0) as never,
       );
     }
   }

@@ -598,3 +598,190 @@ for (const size of [
     if (line.length > 30) expect(line.dashes, where).toBeGreaterThanOrEqual(3);
   });
 }
+
+// ------------------------------------------------------------------ a closing line too short to see
+
+/**
+ * A long run, 24 km round a block of 8 km by 4, that stopped 25 m short of its start. Fitted on
+ * a screen, the line that closes it is one to three pixels long and lies under the two dots.
+ */
+const NEARLY_ROUND = shapeFile(
+  'Nearly round',
+  [
+    [0, 0],
+    [8000, 0],
+    [8000, 4000],
+    [0, 4000],
+    [0, 25],
+  ],
+  '2026-05-03T07:00:00Z',
+);
+
+/** The same way round, a little further north, all the way back to the start. */
+const ALL_ROUND = shapeFile(
+  'All the way round',
+  [
+    [0, 6000],
+    [8000, 6000],
+    [8000, 10000],
+    [0, 10000],
+    [0, 6000],
+  ],
+  '2026-05-04T07:00:00Z',
+);
+
+/**
+ * What is drawn round the start of the selected run, on a circle `radius` pixels from it: how
+ * many light dashes and how many dark gaps, and how long the closing line is on screen.
+ */
+async function roundTheStart(page: Page, radius: number) {
+  const at = await page.evaluate(() => {
+    interface MapLike {
+      getSource(id: string): {
+        serialize(): {
+          data: {
+            features: {
+              properties: { kind: string };
+              geometry: { type: string; coordinates: unknown };
+            }[];
+          };
+        };
+      };
+      project(at: [number, number]): { x: number; y: number };
+    }
+    const map = (window as unknown as { __rillingMap: MapLike }).__rillingMap;
+    const features = map.getSource('rl-selected').serialize().data.features;
+    const place = (kind: string) => {
+      const dot = features.find((f) => f.properties.kind === kind);
+      return dot ? map.project(dot.geometry.coordinates as [number, number]) : null;
+    };
+    const start = place('start');
+    const finish = place('finish');
+    if (!start || !finish) return null;
+    return {
+      start: { x: start.x, y: start.y },
+      lngLat: features.find((f) => f.properties.kind === 'start')!.geometry.coordinates as [
+        number,
+        number,
+      ],
+      apart: Math.hypot(finish.x - start.x, finish.y - start.y),
+      closed: features.some((f) => f.properties.kind === 'bridge'),
+    };
+  });
+  if (!at) return null;
+  const reach = Math.ceil(radius) + 3;
+  const clip = {
+    x: Math.floor(at.start.x) - reach,
+    y: Math.floor(at.start.y) - reach,
+    width: 2 * reach + 1,
+    height: 2 * reach + 1,
+  };
+  const picture = (await page.screenshot({ clip })).toString('base64');
+  // Round the circle in steps of a quarter pixel.
+  const steps = Math.round(2 * Math.PI * radius * 4);
+  const brightness = await page.evaluate(
+    async ([png, clip, start, radius, steps]) => {
+      const image = new Image();
+      image.src = `data:image/png;base64,${png}`;
+      await image.decode();
+      const canvas = document.createElement('canvas');
+      canvas.width = image.width;
+      canvas.height = image.height;
+      const ctx = canvas.getContext('2d')!;
+      ctx.drawImage(image, 0, 0);
+      const perPx = image.width / clip.width;
+      const levels: number[] = [];
+      for (let i = 0; i < steps; i++) {
+        const turn = (i / steps) * 2 * Math.PI;
+        const [r, g, b] = ctx.getImageData(
+          Math.round((start.x + radius * Math.cos(turn) - clip.x) * perPx),
+          Math.round((start.y + radius * Math.sin(turn) - clip.y) * perPx),
+          1,
+          1,
+        ).data;
+        levels.push(0.2126 * r! + 0.7152 * g! + 0.0722 * b!);
+      }
+      return levels;
+    },
+    [picture, clip, at.start, radius, steps] as const,
+  );
+  // One letter a step: # light, . dark, + in between. The map is the dark one here: what is
+  // drawn of the run is white, what lies around it nearly black.
+  let drawn = brightness.map((level) => (level > 180 ? '#' : level < 75 ? '.' : '+')).join('');
+  // Begin in a gap, so that a dash across the place where the circle begins counts once.
+  const gap = drawn.indexOf('.');
+  if (gap > 0) drawn = drawn.slice(gap) + drawn.slice(0, gap);
+  return {
+    ...at,
+    drawn,
+    // A dash is what is light between two gaps, however soft its ends are drawn.
+    dashes: drawn.split(/\.+/).filter((part) => part.includes('#')).length,
+    gaps: drawn.match(/\.+/g)?.length ?? 0,
+  };
+}
+
+for (const size of [
+  { width: 390, height: 844 },
+  { width: 1280, height: 720 },
+]) {
+  test(`at ${size.width}x${size.height} a closing line too short to be seen has a ring of dashes round the start instead`, async ({
+    page,
+  }) => {
+    test.skip(isPhoneLayout(page) !== size.width < 700, 'Another test covers this layout');
+    await page.setViewportSize(size);
+    await openApp(page);
+    await importFiles(page, [NEARLY_ROUND, ALL_ROUND]);
+    await expect(subline(page)).toHaveText('2 loops from 2 runs', { timeout: 30_000 });
+    await settled(page);
+    await expect(page.locator('.toast')).toHaveCount(0, { timeout: 15_000 });
+
+    await openRun(page, 'Nearly round');
+    await expect(page.locator('.runcard .verdict')).toContainText('(dashed on the map)');
+    await runInView(page, 'the run that stopped short');
+    await page.waitForTimeout(600);
+    // The ring passes half-way between the dots and the edge of its band: 13.5 px from the start.
+    const ring = (await roundTheStart(page, 13.5))!;
+    const where = `closing line ${ring.apart.toFixed(1)} px: ${ring.drawn}`;
+    // The case this is about: the line cannot be seen, the dots lie on it.
+    expect(ring.closed, where).toBe(true);
+    expect(ring.apart, where).toBeLessThan(3.6);
+    // Fourteen dashes and fourteen gaps go round. Without the ring only the route crosses this
+    // circle, on its way out and on its way back.
+    expect(ring.dashes, where).toBeGreaterThanOrEqual(12);
+    expect(ring.gaps, where).toBeGreaterThanOrEqual(12);
+    expect(ring.dashes, where).toBeLessThanOrEqual(15);
+
+    // Zoomed in to where the line is 8 px long, it shows dashes of its own between the dots, and
+    // the ring has gone.
+    await page.evaluate(
+      ([around, by]) => {
+        interface MapLike {
+          getZoom(): number;
+          zoomTo(zoom: number, options: { around: [number, number]; duration: number }): void;
+        }
+        const map = (window as unknown as { __rillingMap: MapLike }).__rillingMap;
+        map.zoomTo(map.getZoom() + by, { around, duration: 0 });
+      },
+      [ring.lngLat, Math.log2(8 / ring.apart)] as const,
+    );
+    await page.waitForTimeout(900);
+    const closer = (await roundTheStart(page, 13.5))!;
+    expect(closer.apart).toBeGreaterThan(7.5);
+    expect(closer.dashes, `zoomed in: ${closer.drawn}`).toBeLessThanOrEqual(3);
+    const line = (await closingLine(page))!;
+    const seen = `${line.length.toFixed(1)} px: ${line.drawn}`;
+    expect(line.clear, seen).toBeGreaterThanOrEqual(line.length - 1.5);
+    expect(line.contrast, seen).toBeGreaterThan(80);
+    expect(line.dashes, seen).toBeGreaterThanOrEqual(1);
+    expect(line.gaps + line.dashes, seen).toBeGreaterThanOrEqual(2);
+
+    // A run that came all the way back to its start has no ring: the two are told apart.
+    await openRun(page, 'All the way round');
+    await expect(page.locator('.runcard .verdict')).not.toContainText('dashed');
+    await runInView(page, 'the run that came all the way round');
+    await page.waitForTimeout(600);
+    const none = (await roundTheStart(page, 13.5))!;
+    expect(none.closed).toBe(false);
+    expect(none.dashes, `no closing line: ${none.drawn}`).toBeLessThanOrEqual(3);
+  });
+}

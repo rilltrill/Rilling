@@ -1,12 +1,16 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { BBox } from '../../core/types';
 import {
+  JOIN_MARK,
   MIN_ROOM_PX,
   bboxShape,
   dotLook,
   dotZooms,
   freeRect,
   joinAtDot,
+  joinMarkPicture,
+  joinMarkStrength,
+  joinMarkZooms,
   leavesRoom,
   lengthAtZoom0,
   marginFor,
@@ -570,5 +574,141 @@ describe('joinAtDot', () => {
     // The same place written a whole turn further on is still the same place.
     const turned = joinAtDot([west[0] - 360, west[1]], east, [[west, east]])!;
     expect(turned.px0).toBeCloseTo(join.px0, 9);
+  });
+});
+
+/*
+ * With a whole run of some kilometres on a phone, the line that closes its loop is two or three
+ * pixels long and lies under the two dots. The run's card says the ends were joined with a dashed
+ * line; the map then showed a run that looked as if it had come back to its very start.
+ */
+describe('the mark for a closing line too short to be seen', () => {
+  const FINISH = { radius: 6, stroke: 2.5 };
+  const START = { radius: 4.5, stroke: 2.5 };
+  /** A line `px` long on screen at zoom 14, as it is known at the start dot. */
+  const join = (px: number): JoinAtDot => ({ px0: px / 2 ** 14, away: [1, 0], shared: true });
+
+  it('is there for as long as the dots lie on the line, and gone once the line shows dashes', () => {
+    for (const px of [0.2, 1.4, 2.4, 3.6]) {
+      expect(joinMarkStrength(join(px), 14), `${px} px`).toBe(1);
+      // The dot is on its place at its usual size: nothing else on the map tells of the line.
+      expect(dotLook(START, join(px), 14)).toEqual({ ...START, shift: [0, 0] });
+    }
+    for (const px of [4.2, 5.5, 12, 80, 400]) {
+      expect(joinMarkStrength(join(px), 14), `${px} px`).toBe(0);
+    }
+    // In between the mark fades as the dots move apart.
+    expect(joinMarkStrength(join(3.9), 14)).toBeCloseTo(0.5, 6);
+    expect(joinMarkStrength(join(3.75), 14)).toBeGreaterThan(joinMarkStrength(join(4.05), 14));
+  });
+
+  it('is not drawn for a dot at which no line ends', () => {
+    expect(joinMarkStrength(null, 3)).toBe(0);
+    expect(joinMarkStrength(null, 18)).toBe(0);
+    expect(joinMarkZooms(null)).toEqual([]);
+    // A line of no length (finish and start on the same spot) is no line.
+    expect(joinMarkStrength({ px0: 0, away: [1, 0], shared: true }, 14)).toBe(0);
+    expect(joinMarkZooms({ px0: 0, away: [1, 0], shared: true })).toEqual([]);
+  });
+
+  it('fades between the two zooms the map is told, and nowhere else', () => {
+    const line = join(17);
+    const [shownUpTo, goneFrom] = joinMarkZooms(line);
+    // 17 pixels at zoom 14: 3.6 and 4.2 pixels about two levels further out.
+    expect(shownUpTo!).toBeCloseTo(14 + Math.log2(3.6 / 17), 6);
+    expect(goneFrom!).toBeCloseTo(14 + Math.log2(4.2 / 17), 6);
+    expect(joinMarkStrength(line, shownUpTo!)).toBeCloseTo(1, 6);
+    expect(joinMarkStrength(line, shownUpTo! - 5)).toBe(1);
+    expect(joinMarkStrength(line, goneFrom!)).toBeCloseTo(0, 6);
+    expect(joinMarkStrength(line, goneFrom! + 5)).toBe(0);
+    // The dots start to give way where the mark starts to fade: both are zooms the dots know.
+    expect(dotZooms(line)[0]!).toBeCloseTo(shownUpTo!, 6);
+    expect(dotZooms(line).some((zoom) => Math.abs(zoom - goneFrom!) < 1e-6)).toBe(true);
+  });
+
+  describe('its picture', () => {
+    const INK = '#ffffff';
+    const PAPER = '#0b0d10';
+    /** The pixel that covers a place `x`, `y` screen pixels from the middle of the picture. */
+    const pixelAt = (
+      picture: ReturnType<typeof joinMarkPicture>,
+      ratio: number,
+      x: number,
+      y: number,
+    ) => {
+      const col = Math.floor((x + picture.width / ratio / 2) * ratio);
+      const row = Math.floor((y + picture.height / ratio / 2) * ratio);
+      const at = (row * picture.width + col) * 4;
+      return [...picture.data.slice(at, at + 4)];
+    };
+    const round = (radius: number, turn: number): [number, number] => [
+      radius * Math.cos(turn * 2 * Math.PI),
+      radius * Math.sin(turn * 2 * Math.PI),
+    ];
+
+    it('is a ring of dashes on a band, with nothing inside it and nothing outside', () => {
+      for (const ratio of [1, 2, 3]) {
+        const picture = joinMarkPicture(INK, PAPER, ratio);
+        expect(picture.width).toBe(picture.height);
+        expect(picture.data.length).toBe(picture.width * picture.height * 4);
+        // Whole screen pixels, and an even number of them: the ring is centred on the dot.
+        expect((picture.width / ratio) % 2).toBe(0);
+        const half = picture.width / ratio / 2;
+        expect(half).toBeGreaterThan(JOIN_MARK.radius + JOIN_MARK.band / 2);
+
+        // The middle of each dash is ink, the middle of each gap is the band's colour: solid.
+        // The band shows beside the dashes too (on a screen of one pixel to the pixel, as part
+        // of the pixels there; on finer ones, as pixels of its own).
+        const beside = JOIN_MARK.radius + (JOIN_MARK.width + JOIN_MARK.band) / 4;
+        for (let n = 0; n < JOIN_MARK.dashes; n++) {
+          const dash = (n + 0.25) / JOIN_MARK.dashes;
+          const gap = (n + 0.75) / JOIN_MARK.dashes;
+          expect(pixelAt(picture, ratio, ...round(JOIN_MARK.radius, dash))).toEqual([
+            255, 255, 255, 255,
+          ]);
+          expect(pixelAt(picture, ratio, ...round(JOIN_MARK.radius, gap))).toEqual([
+            0x0b, 0x0d, 0x10, 255,
+          ]);
+          expect(pixelAt(picture, ratio, ...round(beside, gap)).slice(0, 3)).toEqual([
+            0x0b, 0x0d, 0x10,
+          ]);
+          const besideDash = pixelAt(picture, ratio, ...round(beside, dash));
+          expect(besideDash[3]).toBeGreaterThan(0);
+          if (ratio > 1) expect(besideDash.slice(0, 3)).toEqual([0x0b, 0x0d, 0x10]);
+          else expect(besideDash[0]).toBeLessThan(255);
+        }
+        // Clear inside (where the dots are) and outside, all the way round.
+        for (let turn = 0; turn < 1; turn += 1 / 90) {
+          const inside = JOIN_MARK.radius - JOIN_MARK.band / 2 - 1;
+          const outside = JOIN_MARK.radius + JOIN_MARK.band / 2 + 1;
+          expect(pixelAt(picture, ratio, ...round(inside, turn))[3]).toBe(0);
+          expect(pixelAt(picture, ratio, ...round(outside, turn))[3]).toBe(0);
+        }
+        expect(pixelAt(picture, ratio, 0, 0)[3]).toBe(0);
+      }
+    });
+
+    it('has dashes and gaps as long as those of a closing line, clear of both dots', () => {
+      // A closing line: dashes 2.5 px wide, 3 px long, 3 px apart.
+      const each = (2 * Math.PI * JOIN_MARK.radius) / JOIN_MARK.dashes / 2;
+      expect(each).toBeGreaterThan(2.8);
+      expect(each).toBeLessThan(3.2);
+      expect(JOIN_MARK.width).toBe(2.5);
+      // The ring is centred on one dot; the other lies up to 3.6 px away while the ring is fully
+      // drawn. The dashes pass outside the rim of the larger dot even then.
+      const rim = FINISH.radius + FINISH.stroke + 3.6;
+      expect(JOIN_MARK.radius - JOIN_MARK.width / 2).toBeGreaterThan(rim);
+      expect(JOIN_MARK.radius - JOIN_MARK.width / 2).toBeGreaterThan(START.radius + START.stroke);
+    });
+
+    it('takes the colours it is given', () => {
+      const light = joinMarkPicture('#14181d', '#ffffff', 2);
+      expect(pixelAt(light, 2, ...round(JOIN_MARK.radius, 0.25 / JOIN_MARK.dashes))).toEqual([
+        0x14, 0x18, 0x1d, 255,
+      ]);
+      expect(pixelAt(light, 2, ...round(JOIN_MARK.radius, 0.75 / JOIN_MARK.dashes))).toEqual([
+        255, 255, 255, 255,
+      ]);
+    });
   });
 });

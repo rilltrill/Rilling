@@ -224,6 +224,17 @@ const JOIN_DASHES_FROM_PX = 4.2;
 /** A closing line shorter than this on screen is drawn with finer dashes. */
 const FINE_DASHES_BELOW_PX = 30;
 
+/**
+ * How far the dots have given way to a closing line this long on screen: not at all (0) while it
+ * is too short to be seen as dashed, wholly (1) from where a dash and a gap fit.
+ */
+function givenWay(length: number): number {
+  return Math.max(
+    0,
+    Math.min(1, (length - JOIN_NO_DASHES_PX) / (JOIN_DASHES_FROM_PX - JOIN_NO_DASHES_PX)),
+  );
+}
+
 /** Where a place is on the map at zoom 0, in pixels (the whole world is 512 across). */
 function worldPx([lng, lat]: readonly [number, number]): [number, number] {
   const clamped = Math.max(-85, Math.min(85, lat));
@@ -318,10 +329,7 @@ export function dotLook(
   const length = join.px0 * 2 ** zoom;
   // How far the dot gives way at all: not for a line too short to be seen as dashed, where it
   // stays on its place at its usual size, as for a run without such a line.
-  const aside = Math.max(
-    0,
-    Math.min(1, (length - JOIN_NO_DASHES_PX) / (JOIN_DASHES_FROM_PX - JOIN_NO_DASHES_PX)),
-  );
+  const aside = givenWay(length);
   const smallest = Math.max(DOT_MIN_SCALE, Math.min(1, length / JOIN_CLEAR_OF_DOTS_PX));
   const scale = 1 - aside * (1 - smallest);
   const reach = (base.radius + base.stroke) * scale;
@@ -354,4 +362,99 @@ export function dotZooms(join: JoinAtDot | null): number[] {
     ...between(JOIN_NO_DASHES_PX, JOIN_DASHES_FROM_PX, 3),
     ...between(JOIN_SHOWN_PX, JOIN_CLEAR_OF_DOTS_PX, 8),
   ];
+}
+
+// ---------------------------------------------------------------------------------------------
+// The mark for a closing line too short to be seen
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * With a whole run of some kilometres fitted on a phone, a closing line of 30 m is two pixels
+ * long. The dots at its ends stay on their places then and lie over it, and the run would look
+ * like one that came back to its very start, while its card says the ends were joined with a
+ * dashed line. So the dot at the end of such a line gets a mark: a ring of dashes round it, for
+ * as long as the line itself cannot be seen. Zoomed in to where the dots give way to the line and
+ * its own dashes show, the ring is gone.
+ */
+
+/**
+ * The ring of dashes, drawn like a closing line bent round the dot: dashes 2.5 px wide and 3 px
+ * long with gaps as long, on a band of the colour around the route that shows a pixel either side
+ * of them. Its radius is to the middle of the dashes: they keep clear of a finish dot (8.5 px to
+ * its rim) that lies up to 3.6 px off the start the ring is centred on.
+ */
+export const JOIN_MARK = { radius: 13.5, width: 2.5, band: 4.5, dashes: 14 } as const;
+
+/**
+ * How strongly the mark round a dot is drawn at `zoom`: fully (1) while the closing line that
+ * ends there is too short to be seen as dashed, fading as the dots move apart, not at all (0)
+ * from where the line shows its own dashes, or when no line ends at the dot.
+ */
+export function joinMarkStrength(join: JoinAtDot | null, zoom: number): number {
+  if (!join || !(join.px0 > 0)) return 0;
+  return 1 - givenWay(join.px0 * 2 ** zoom);
+}
+
+/**
+ * The two zooms between which the mark fades away: fully drawn up to the first, gone from the
+ * second.
+ */
+export function joinMarkZooms(join: JoinAtDot | null): number[] {
+  if (!join || !(join.px0 > 0)) return [];
+  return [Math.log2(JOIN_NO_DASHES_PX / join.px0), Math.log2(JOIN_DASHES_FROM_PX / join.px0)];
+}
+
+/** A picture as the map takes one: rows of pixels, four numbers (red, green, blue, alpha) each. */
+export interface Picture {
+  width: number;
+  height: number;
+  data: Uint8ClampedArray;
+}
+
+/**
+ * The ring of dashes as a picture, `ratio` pixels to the screen pixel: dashes in `ink` on a band
+ * of `paper` (both #rrggbb). Drawn here, pixel by pixel, because the map cannot dash a circle, and
+ * so that it looks the same wherever the app runs.
+ */
+export function joinMarkPicture(ink: string, paper: string, ratio: number): Picture {
+  const { radius, width, band, dashes } = JOIN_MARK;
+  const colours = [ink, paper].map((colour) => {
+    const rgb = parseInt(colour.slice(1), 16);
+    return [(rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255] as const;
+  });
+  // A pixel of clear margin all round, so the edge of the picture never cuts the band.
+  const size = 2 * Math.ceil(radius + band / 2 + 1);
+  const side = Math.round(size * ratio);
+  const data = new Uint8ClampedArray(side * side * 4);
+  // Each pixel is tried at 4 x 4 places inside it. The shares of them that lie on a dash and on
+  // the band beside the dashes are how much of each colour the pixel gets, and how solid it is:
+  // that gives the ring smooth edges.
+  const fine = 4;
+  for (let row = 0; row < side; row++) {
+    for (let col = 0; col < side; col++) {
+      const share = [0, 0];
+      for (let i = 0; i < fine; i++) {
+        for (let j = 0; j < fine; j++) {
+          const x = (col + (j + 0.5) / fine) / ratio - size / 2;
+          const y = (row + (i + 0.5) / fine) / ratio - size / 2;
+          const off = Math.abs(Math.hypot(x, y) - radius);
+          if (off > band / 2) continue;
+          // How far round the ring, in dashes: the first half of each is drawn, the second is
+          // the gap.
+          const round = (Math.atan2(y, x) / (2 * Math.PI) + 1) * dashes;
+          share[off <= width / 2 && round % 1 < 0.5 ? 0 : 1]!++;
+        }
+      }
+      const all = share[0]! + share[1]!;
+      if (all === 0) continue;
+      const at = (row * side + col) * 4;
+      for (let c = 0; c < 3; c++) {
+        data[at + c] = Math.round(
+          (share[0]! * colours[0]![c]! + share[1]! * colours[1]![c]!) / all,
+        );
+      }
+      data[at + 3] = Math.round((all / (fine * fine)) * 255);
+    }
+  }
+  return { width: side, height: side, data };
 }
