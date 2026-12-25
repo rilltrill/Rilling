@@ -662,6 +662,74 @@ describe('duplicates', () => {
     expect(lap.drivenM).toBeUndefined();
     expect(isSameRun(toLite(summary(0)), toLite(lap))).toBe(false);
   });
+
+  it('does not take another run that set off within two minutes for that copy', () => {
+    // Three sides of a block on foot and the fourth, 1.5 km, by car: the file has the drive cut
+    // out and is 4.5 km long.
+    const onFoot: XY[] = [
+      [0, 0],
+      [0, 1500],
+      [1500, 1500],
+      [1500, 0],
+    ];
+    const drive = densify(
+      [
+        [1500, 0],
+        [0, 0],
+      ],
+      15,
+    );
+    const route = densify(onFoot, 3).concat(drive.slice(1));
+    const file = ingestActivity({ segments: [raw(route)], sport: 'run' }, 'file', NOW)!;
+    expect(file.distanceM / 4500).toBeCloseTo(1, 1);
+    expect(file.drivenM! / 1500).toBeCloseTo(1, 1);
+    /** What Strava hands out for a route: every twelfth position, no times. */
+    const preview = (pts: XY[], extra: Partial<ParsedActivity> = {}) => {
+      const ll = place(
+        pts.filter((_, i) => i % 12 === 0),
+        NYC,
+      );
+      return ingestActivity(
+        {
+          segments: [{ lat: ll.map((p) => p[1]), lng: ll.map((p) => p[0]) }],
+          startTime: 1_700_000_040_000,
+          sport: 'run',
+          sourceId: '78',
+          detail: 'summary',
+          ...extra,
+        },
+        'strava',
+        NOW,
+      )!;
+    };
+    // Somebody else's run from the same door 40 s later: 6 km round the block to the west. As
+    // long as the file was before the cut, and one street is the same.
+    const west: XY[] = [
+      [0, 0],
+      [-1500, 0],
+      [-1500, 1500],
+      [0, 1500],
+      [0, 0],
+    ];
+    const other = preview(densify(west, 3));
+    expect(other.distanceM / (file.distanceM + file.drivenM!)).toBeCloseTo(1, 1);
+    expect(isSameRun(toLite(other), toLite(file))).toBe(false);
+    expect(isSameRun(toLite(file), toLite(other))).toBe(false);
+    expect(mergeDecision(toLite(other), [toLite(file)])).toEqual({ action: 'add' });
+    expect(mergeDecision(toLite(file), [toLite(other)])).toEqual({ action: 'add' });
+    // The preview of the run itself goes where the file goes, drive and all: the same run.
+    const twin = preview(route);
+    expect(isSameRun(toLite(twin), toLite(file))).toBe(true);
+    expect(mergeDecision(toLite(file), [toLite(twin)]).action).toBe('replace');
+    expect(mergeDecision(toLite(twin), [toLite(file)]).action).toBe('skip');
+    // So is one that leaves out the first and last mile of the run. Most of the file then lies
+    // nowhere near that line, and the two are told by their lengths, as before.
+    const shown = route.filter(([x, y]) => Math.hypot(x, y) > 1600);
+    const hidden = preview(shown, { hiddenEnds: 'both', distanceM: 6000 });
+    expect(toLite(hidden).line).toBeUndefined();
+    expect(isSameRun(toLite(hidden), toLite(file))).toBe(true);
+    expect(mergeDecision(toLite(file), [toLite(hidden)]).action).toBe('replace');
+  });
 });
 
 describe('runs cleaned by an older version', () => {

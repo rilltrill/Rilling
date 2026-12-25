@@ -73,7 +73,9 @@ export function loopCacheKey(
  *
  * Two copies that started in the very same second are the same recording whatever their lengths:
  * a newer cleaner may have cut a drive out of one of them. Seconds apart, a copy with a drive cut
- * out of it is compared by the length it had before the cut (`drivenM`).
+ * out of it is compared by the length it had before the cut (`drivenM`). Another run that set off
+ * within the same two minutes can be that long too, so the copy with the cut must also be a part
+ * of the other on the ground: see `liesAlong`.
  *
  * Routes nobody recorded a start for have no time to go by. Those are recognised by their content
  * (see the id) and, failing that, by being the same line on the ground, which is what the same
@@ -100,9 +102,13 @@ export function isSameRun(a: ActivityLite, b: ActivityLite): boolean {
   if (apart >= 1000 && !similar(a.distanceM, b.distanceM)) {
     // One of them may be shorter only because a drive was cut out of it, which cannot be done to
     // the other (the line Strava hands out has no times). Then they agree as they were recorded.
-    const cut = (a.drivenM ?? 0) + (b.drivenM ?? 0);
-    if (!(cut > 0) || !similar(a.distanceM + (a.drivenM ?? 0), b.distanceM + (b.drivenM ?? 0))) {
-      return false;
+    const cutA = a.drivenM ?? 0;
+    const cutB = b.drivenM ?? 0;
+    if (!(cutA + cutB > 0) || !similar(a.distanceM + cutA, b.distanceM + cutB)) return false;
+    // What is left of a recording after the cut runs where the whole of it ran. (Without both
+    // lines to compare, the lengths have to do.)
+    if (a.line !== undefined && b.line !== undefined) {
+      if (!(cutA >= cutB ? liesAlong(a.line, b.line) : liesAlong(b.line, a.line))) return false;
     }
   }
   return (
@@ -130,6 +136,46 @@ const SAME_ROUTE_APART_M = 10;
 /** How closely, in metres along a line, it is checked against the other. */
 const SAME_ROUTE_STEP_M = 5;
 const M_PER_DEG = 111_195;
+
+/**
+ * A copy with a drive cut out of it lies along the copy it is a part of: this share of it, at
+ * least, within this many metres of the other line. The distance leaves room for the corners that
+ * the line Strava hands out cuts. The share leaves room for the ends of the run that the same
+ * line leaves out when they are hidden, and is still more than two runs from the same door have in
+ * common before they part.
+ */
+const CUT_ALONG_SHARE = 0.5;
+const CUT_ALONG_M = 50;
+/** How closely, in metres along the cut copy, it is checked against the other. */
+const CUT_ALONG_STEP_M = 25;
+
+/**
+ * Whether at least CUT_ALONG_SHARE of the route `part`, by its length, lies within CUT_ALONG_M of
+ * `whole`.
+ */
+function liesAlong(part: readonly string[], whole: readonly string[]): boolean {
+  const first = part.length ? decodePolyline(part[0]!, TRACK_PRECISION)[0] : undefined;
+  if (!first) return false;
+  const edges = edgesOf(part, first);
+  const near = nearTo(edgesOf(whole, first), CUT_ALONG_M);
+  let length = 0;
+  let along = 0;
+  for (let e = 0; e < edges.length; e += 4) {
+    const x1 = edges[e]!;
+    const y1 = edges[e + 1]!;
+    const dx = edges[e + 2]! - x1;
+    const dy = edges[e + 3]! - y1;
+    const step = Math.hypot(dx, dy);
+    // Each stretch of the step counts for its length, and is judged by its middle.
+    const parts = Math.max(1, Math.ceil(step / CUT_ALONG_STEP_M));
+    for (let i = 0; i < parts; i++) {
+      const t = (i + 0.5) / parts;
+      if (near(x1 + dx * t, y1 + dy * t)) along += step / parts;
+    }
+    length += step;
+  }
+  return length > 0 && along >= CUT_ALONG_SHARE * length;
+}
 
 /**
  * Whether two stored routes are the same line on the ground: every place along either lies
@@ -169,15 +215,18 @@ function edgesOf(track: readonly string[], origin: LngLat): number[] {
   return out;
 }
 
-/** True when every place along the steps of `a` lies within SAME_ROUTE_APART_M of a step of `b`. */
-function follows(a: readonly number[], b: readonly number[]): boolean {
+/**
+ * A test for places: is this one within `apartM` metres of a step of `b`? Made for places asked
+ * about in the order in which a route passes them.
+ */
+function nearTo(b: readonly number[], apartM: number): (x: number, y: number) => boolean {
   const count = b.length / 4;
-  const limit = SAME_ROUTE_APART_M * SAME_ROUTE_APART_M;
+  const limit = apartM * apartM;
   // Where on `b` the last place was found. The next is nearly always on the same step or the
   // one after (or before, for a line drawn the other way), so the search starts there and works
   // outwards; the same route is then confirmed in one pass over both.
   let at = 0;
-  const near = (x: number, y: number): boolean => {
+  return (x, y) => {
     for (let d = 0; d <= count / 2; d++) {
       for (const k of d === 0 ? [at] : [at + d, at - d]) {
         const e = (((k % count) + count) % count) * 4;
@@ -189,6 +238,11 @@ function follows(a: readonly number[], b: readonly number[]): boolean {
     }
     return false;
   };
+}
+
+/** True when every place along the steps of `a` lies within SAME_ROUTE_APART_M of a step of `b`. */
+function follows(a: readonly number[], b: readonly number[]): boolean {
+  const near = nearTo(b, SAME_ROUTE_APART_M);
   for (let e = 0; e < a.length; e += 4) {
     const x1 = a[e]!;
     const y1 = a[e + 1]!;
@@ -211,11 +265,22 @@ function toStepSq(x: number, y: number, x1: number, y1: number, x2: number, y2: 
   return (x - x1 - t * dx) ** 2 + (y - y1 - t * dy) ** 2;
 }
 
+/**
+ * The route goes along only where `isSameRun` compares by it: for a run without a recorded start,
+ * for a copy with a drive cut out of it, and for a preview, which is the kind of copy nothing can
+ * be cut from. A preview that leaves out the ends of the run is not the line of the whole run,
+ * and does not carry it.
+ */
 export function toLite(a: Activity): ActivityLite {
+  const byLine =
+    a.startApprox ||
+    a.drivenM !== undefined ||
+    (a.trackDetail === 'summary' && a.hiddenEnds === undefined);
   return {
     id: a.id,
     startTime: a.startTime,
-    ...(a.startApprox ? { startApprox: true, line: a.track } : {}),
+    ...(a.startApprox ? { startApprox: true } : {}),
+    ...(byLine ? { line: a.track } : {}),
     distanceM: a.distanceM,
     bbox: a.bbox,
     trackDetail: a.trackDetail,
