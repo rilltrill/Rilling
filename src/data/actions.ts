@@ -145,6 +145,11 @@ interface NoteMarks {
   yields: boolean;
   /** This tab dropped the run's note (the run is back on purpose): a stored "deleted" goes. */
   back: boolean;
+  /**
+   * It is a choice about one of the user's own runs on this page, and is noted only where
+   * storage still holds that run (see `layNote`).
+   */
+  withRun: boolean;
 }
 
 /** What one write to the database changes, so that it can be made good if it fails. */
@@ -185,6 +190,7 @@ function owe(change: Change): void {
     unsaved.notes.set(id, {
       yields: marks.yields && (owed?.yields ?? true),
       back: marks.back || (owed?.back ?? false),
+      withRun: marks.withRun && (owed?.withRun ?? true),
     });
   }
   for (const source of change.forgot ?? []) unsaved.forgot.add(source);
@@ -273,6 +279,8 @@ async function persist(write: () => Promise<void>, change: Change): Promise<void
     await catchUp();
     return;
   }
+  const puts = change.puts ?? [];
+  for (const id of puts) beingPut.set(id, (beingPut.get(id) ?? 0) + 1);
   try {
     await write();
   } catch (err) {
@@ -285,6 +293,12 @@ async function persist(write: () => Promise<void>, change: Change): Promise<void
         : 'Your browser refused to save data (storage full or private browsing). Runs added now will be gone when this tab closes.',
     );
     return;
+  } finally {
+    for (const id of puts) {
+      const left = (beingPut.get(id) ?? 1) - 1;
+      if (left > 0) beingPut.set(id, left);
+      else beingPut.delete(id);
+    }
   }
   announceChange();
   if (unsaved.any) void catchUp();
@@ -304,7 +318,7 @@ let catchingUp = false;
 /** Settled when the pass of `catchUp` that is under way, if any, has ended. */
 let passEnded: Promise<void> = Promise.resolve();
 /** What the pass under way is writing: off the books, and not yet known to be stored. */
-let settling: Pick<typeof unsaved, 'notes' | 'forgot'> | null = null;
+let settling: Pick<typeof unsaved, 'runs' | 'notes' | 'forgot'> | null = null;
 
 /**
  * Whether this tab has itself dropped the "deleted" note about a run (the run was put back on
@@ -315,6 +329,17 @@ function droppedHere(id: string): boolean {
   return [unsaved, settling].some(
     (owed) => owed?.notes.get(id)?.back === true || owed?.forgot.has(source) === true,
   );
+}
+
+/** Runs that a write under way is storing for the first time, and how many writes are. */
+const beingPut = new Map<string, number>();
+
+/**
+ * Whether a run on this page may not be in storage yet for a reason of this tab's own: its
+ * first save is under way, or failed and is owed.
+ */
+function putOwed(id: string): boolean {
+  return beingPut.has(id) || [unsaved, settling].some((owed) => owed?.runs.get(id) === false);
 }
 
 /**
@@ -389,10 +414,12 @@ async function catchUp(): Promise<void> {
             const found = here.has(id) ? s.loops.get(id) : undefined;
             return found ? [found] : [];
           }),
+          // A choice about a run is noted only where the run is, once the runs above are in.
+          ask: [...owed.notes].flatMap(([id, marks]) => (marks.withRun ? [id] : [])),
           kv:
             noted.size || owed.forgot.size
               ? {
-                  decisions: (stored) => {
+                  decisions: (stored, held) => {
                     const notes = stored && typeof stored === 'object' ? (stored as Notes) : {};
                     const next = owed.forgot.size
                       ? withoutDeleted(notes, owed.forgot)
@@ -402,7 +429,7 @@ async function catchUp(): Promise<void> {
                       if (d.removed && mine[id]?.removed) next[id] = d;
                     }
                     for (const [id, { marks, note }] of noted)
-                      layNote(next, id, note ?? null, marks);
+                      layNote(next, id, note ?? null, marks, held);
                     return next;
                   },
                 }
@@ -751,7 +778,7 @@ function oweMerge(
     const now = decisions[id];
     if (JSON.stringify(before) === JSON.stringify(now)) continue;
     // Where the merge took "deleted" off a run, the run is back on purpose (see `layNote`).
-    notes.set(id, { yields: false, back: !!before?.removed && !now?.removed });
+    notes.set(id, { yields: false, back: !!before?.removed && !now?.removed, withRun: false });
   }
   owe({
     removes: stored.activities.filter((a) => !here.has(a.id)).map((a) => a.id),
@@ -990,7 +1017,10 @@ function noteDecisions(changes: Readonly<Record<string, Decision | null>>, yield
   }
   decisions = here;
   const marks = new Map(
-    Object.entries(changes).map(([id, d]) => [id, { yields: yielding, back: d === null }]),
+    Object.entries(changes).map(([id, d]) => [
+      id,
+      { yields: yielding, back: d === null, withRun: false },
+    ]),
   );
   void persist(
     () =>
@@ -998,7 +1028,8 @@ function noteDecisions(changes: Readonly<Record<string, Decision | null>>, yield
         const next = { ...(stored && typeof stored === 'object' ? stored : {}) };
         for (const [id, d] of Object.entries(changes)) {
           // A note this tab dropped earlier and could not store yet counts with this one.
-          layNote(next, id, d, { yields: yielding, back: d === null || droppedHere(id) });
+          const back = d === null || droppedHere(id);
+          layNote(next, id, d, { yields: yielding, back, withRun: false }, NO_RUNS);
         }
         return next;
       }),
@@ -1015,13 +1046,28 @@ function noteDecisions(changes: Readonly<Record<string, Decision | null>>, yield
  *    deleted, so a stored "deleted" under a run it makes a choice about was noted by another
  *    tab since this one last read: the run is gone, and stays gone. Only when this tab itself
  *    dropped the note, because the run was put back on purpose, does its word count.
+ *  - A choice about one of the user's own runs (`withRun`) is noted only where storage holds
+ *    the run: `held` names the runs it does. Where it does not, another tab has deleted the
+ *    run since this one last read, perhaps with "Delete all runs", which leaves no note that
+ *    says so. A note left behind would set the run aside again when its file is imported
+ *    afresh. (A synced run is another matter: what is decided about it is noted for its
+ *    return, also while it is cleared for being a week old.)
  */
-function layNote(stored: Notes, id: string, note: Decision | null, marks: NoteMarks): void {
+function layNote(
+  stored: Notes,
+  id: string,
+  note: Decision | null,
+  marks: NoteMarks,
+  held: ReadonlySet<string>,
+): void {
   if (marks.yields && id in stored) return;
   if (note && !note.removed && stored[id]?.removed && !marks.back) return;
+  if (marks.withRun && note && !note.removed && !held.has(id)) return;
   if (note) stored[id] = note;
   else delete stored[id];
 }
+
+const NO_RUNS: ReadonlySet<string> = new Set();
 
 /** The notes, less those that say "deleted" about a run of one of these sources. */
 function withoutDeleted(
@@ -1088,11 +1134,6 @@ function agreeing(
     else delete out[a.id];
   }
   return out;
-}
-
-/** Note what the user has just decided about a run: also that nothing is chosen any more. */
-function saveDecision(activity: Activity): void {
-  noteDecisions({ [activity.id]: decisionOf(activity) });
 }
 
 function withDecision(activity: Activity): Activity {
@@ -2053,10 +2094,37 @@ export async function updateActivity(
     meanwhile.choices.set(id, choice);
   }
   setState({ activities: s.activities.map((a) => (a.id === id ? next : a)) });
-  saveDecision(next);
-  // Stored only where the run still is: if another tab has deleted it since this one last
-  // read, a choice made here about the copy that is still on screen does not bring it back.
-  await persist(() => writeActivities([], [], [], [next]), { changed: [id] });
+  // Noted is what the run now carries: also that nothing is chosen any more.
+  const note = decisionOf(next);
+  decisions = { ...decisions, [id]: note };
+  // The run and the note about it are stored together, and only where the run still is: if
+  // another tab has deleted it since this one last read, a choice made here about the copy
+  // that is still on screen does not bring it back, and leaves no note behind either. Not so
+  // for a run this tab has yet to store for the first time, nor for a synced one.
+  const marks: NoteMarks = {
+    yields: false,
+    back: false,
+    withRun: next.cachedAt === undefined && !putOwed(id),
+  };
+  await persist(
+    () =>
+      mend({
+        remove: [],
+        put: [],
+        update: [next],
+        loops: [],
+        ask: [id],
+        kv: {
+          decisions: (stored, held) => {
+            const notes = { ...(stored && typeof stored === 'object' ? (stored as Notes) : {}) };
+            // A note this tab dropped earlier and could not store yet counts with this one.
+            layNote(notes, id, note, { ...marks, back: droppedHere(id) }, held);
+            return notes;
+          },
+        },
+      }),
+    { changed: [id], notes: new Map([[id, marks]]) },
+  );
   await refreshTerritory();
 }
 
@@ -2552,7 +2620,9 @@ export async function deleteEverything(): Promise<void> {
   await persist(() => clearAll(), { removes: 'all' });
   if (Object.keys(decisions).length) {
     await persist(() => kvSet('decisions', decisions), {
-      notes: new Map(Object.keys(decisions).map((id) => [id, { yields: false, back: false }])),
+      notes: new Map(
+        Object.keys(decisions).map((id) => [id, { yields: false, back: false, withRun: false }]),
+      ),
     });
   }
   await refreshTerritory();

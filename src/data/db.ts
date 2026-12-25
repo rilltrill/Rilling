@@ -227,14 +227,16 @@ export function resave(
  *  - `put` are runs to store whatever storage holds; `update` are stored only where storage
  *    still holds the run (see `writeActivities`).
  *  - `loops` are stored for runs that storage holds once the runs above are in.
- *  - `kv` brings a stored record up to date on the strength of what it holds now.
+ *  - `kv` brings a stored record up to date on the strength of what it holds now, and of which
+ *    of the runs in `ask` storage holds once the runs above are in.
  */
 export function mend(owed: {
   remove: readonly string[];
   put: readonly Activity[];
   update: readonly Activity[];
   loops: readonly ActivityLoops[];
-  kv: Readonly<Record<string, (stored: unknown) => unknown>>;
+  kv: Readonly<Record<string, (stored: unknown, held: ReadonlySet<string>) => unknown>>;
+  ask?: readonly string[];
 }): Promise<void> {
   return withDb(async (d) => {
     const tx = d.transaction(['activities', 'loops', 'kv'], 'readwrite');
@@ -253,8 +255,12 @@ export function mend(owed: {
     for (const loop of owed.loops) {
       if ((await a.getKey(loop.activityId)) !== undefined) quiet(l.put(loop));
     }
+    const held = new Set<string>();
+    for (const id of owed.ask ?? []) {
+      if ((await a.getKey(id)) !== undefined) held.add(id);
+    }
     for (const [key, change] of Object.entries(owed.kv)) {
-      quiet(kv.put(change(await kv.get(key)), key));
+      quiet(kv.put(change(await kv.get(key), held), key));
     }
     await tx.done;
   });

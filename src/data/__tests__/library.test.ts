@@ -2095,7 +2095,7 @@ describe('two tabs open at once', () => {
     await second.actions.updateActivity('strava:14000000002', { forceClose: true });
 
     // The first tab has read none of that. Storage is full for a moment while the user sets
-    // the third run aside there: the run is not saved, the note about it is.
+    // the third run aside there: neither the run nor the note about it is saved.
     const storage = refusing('runs');
     await first.actions.updateActivity('strava:14000000003', { excluded: true });
     await vi.waitFor(() => expect(first.store.getState().storageError).not.toBeNull());
@@ -2177,6 +2177,86 @@ describe('two tabs open at once', () => {
     await openApp();
     expect(await sync([listed('14000000001', 0)])).toMatchObject({ added: 0, deleted: 1 });
     expect(runs()).toEqual(after.runs);
+  });
+
+  describe('and "Delete all runs" pressed in the other tab', () => {
+    const files = () => [recorded('14000000001', 0), recorded('14000000002', 2000, T0 + DAY)];
+
+    it('leaves no note of a choice made about a run in the tab that still showed it', async () => {
+      const first = await openTab();
+      await fromFile(files());
+      const second = await openTab();
+      await second.actions.deleteEverything();
+      // The first tab has not read storage again, and the user sets a run aside there.
+      expect(first.store.getState().activities).toHaveLength(2);
+      await first.actions.updateActivity('strava:14000000001', { excluded: true });
+      expect(await stored()).toEqual({ runs: [], decisions: {} });
+
+      // So the run counts when its file is imported again: nothing is left of the old library.
+      await openApp();
+      await fromFile(files());
+      expect(runs()).toEqual(['strava:14000000001 full', 'strava:14000000002 full']);
+      expect((await stored()).decisions).toEqual({});
+    });
+
+    it('nor when that choice could not be saved at first and is made good afterwards', async () => {
+      const first = await openTab();
+      await fromFile(files());
+      const storage = refusing('notes');
+      await first.actions.updateActivity('strava:14000000002', { excluded: true });
+      await vi.waitFor(() => expect(first.store.getState().storageError).not.toBeNull());
+      storage.full = false;
+      const second = await openTab();
+      await second.actions.deleteEverything();
+
+      expect(await first.actions.retrySaving()).toBe(true);
+      expect(await stored()).toEqual({ runs: [], decisions: {} });
+      await openApp();
+      await fromFile(files());
+      expect(runs()).toEqual(['strava:14000000001 full', 'strava:14000000002 full']);
+    });
+
+    it('still keeps what is chosen there about a synced run, for the day Strava lists it again', async () => {
+      const first = await openTab();
+      await sync([listed('14000000001', 0)], { cachedAt: T0 });
+      const second = await openTab();
+      await second.actions.deleteEverything();
+      await first.actions.updateActivity('strava:14000000001', { excluded: true });
+      expect(await stored()).toEqual({
+        runs: [],
+        decisions: { 'strava:14000000001': { excluded: true } },
+      });
+
+      await openApp();
+      await sync([listed('14000000001', 0)]);
+      expect(runs()).toEqual(['strava:14000000001 excluded summary synced']);
+    });
+  });
+
+  it('notes a choice about a run whose first save is still under way, and then fails', async () => {
+    await openTab();
+    const storage = refusing('runs');
+    // The choice is made the moment the run is on the page, before its save has ended.
+    let chosen: Promise<void> | null = null;
+    const stop = store.subscribe(() => {
+      if (chosen || !store.getState().activities.length) return;
+      chosen = Promise.resolve().then(() =>
+        actions.updateActivity('strava:14000000001', { forceClose: true }),
+      );
+    });
+    await fromFile([recorded('14000000001', 0)]);
+    stop();
+    await chosen;
+    expect(store.getState().storageError).not.toBeNull();
+    expect((await stored()).runs).toEqual([]);
+
+    storage.full = false;
+    expect(await actions.retrySaving()).toBe(true);
+    // The run was not in storage when the choice was noted, but for no other tab's doing.
+    expect(await stored()).toEqual({
+      runs: ['strava:14000000001 closed full'],
+      decisions: { 'strava:14000000001': { forceClose: true } },
+    });
   });
 
   it('makes good everything a tab could not save: new runs, their loops, a choice, a deletion', async () => {
