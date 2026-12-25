@@ -125,11 +125,6 @@ export function isCounted(activity: Activity, settings: Settings): boolean {
  */
 const unsaved = {
   any: false,
-  /**
-   * Everything the page holds: it has just been merged with what is stored (see `adoptStored`)
-   * and not been saved since.
-   */
-  all: false,
   /** Runs to store as the page has them; true for one to store only if storage still holds it. */
   runs: new Map<string, boolean>(),
   /** Runs whose loops are to be stored. */
@@ -329,9 +324,10 @@ function droppedHere(id: string): boolean {
  * again is followed by saving what the failed ones should have.
  *
  * Only that, as a rule: this tab's picture of the rest may be out of date, and written whole it
- * would bring back a run that another tab has deleted since and wipe the note that it was. The
- * whole page is written when it has just been merged with what is stored (the stored library
- * was read late), and after "Delete all runs", which goes for every tab.
+ * would bring back a run that another tab has deleted since and wipe the note that it was. That
+ * goes as well for a page that has just been merged with what is stored (the stored library was
+ * read late): what the merge changed is owed, run by run (see `oweMerge`). The whole page is
+ * written only after "Delete all runs", which goes for every tab.
  */
 async function catchUp(): Promise<void> {
   if (catchingUp) return;
@@ -352,7 +348,6 @@ async function catchUp(): Promise<void> {
     // What this pass covers is taken off the books now: a write that fails while it runs is
     // owed afresh, and is not settled by it.
     const owed = {
-      all: unsaved.all,
       cleared: unsaved.cleared,
       removed: unsaved.removed,
       runs: unsaved.runs,
@@ -360,7 +355,6 @@ async function catchUp(): Promise<void> {
       notes: unsaved.notes,
       forgot: unsaved.forgot,
     };
-    unsaved.all = false;
     unsaved.cleared = false;
     unsaved.removed = new Set();
     unsaved.runs = new Map();
@@ -368,7 +362,7 @@ async function catchUp(): Promise<void> {
     unsaved.notes = new Map();
     unsaved.forgot = new Set();
     settling = owed;
-    const whole = owed.all || owed.cleared;
+    const whole = owed.cleared;
     try {
       if (whole) {
         await resave(
@@ -417,7 +411,6 @@ async function catchUp(): Promise<void> {
       }
     } catch (err) {
       // Nothing of it was stored (one transaction): all of it is owed still.
-      unsaved.all ||= owed.all;
       unsaved.cleared ||= owed.cleared;
       owe({
         removes: [...owed.removed],
@@ -432,7 +425,6 @@ async function catchUp(): Promise<void> {
       settling = null;
     }
     if (
-      !unsaved.all &&
       !unsaved.cleared &&
       !unsaved.removed.size &&
       !unsaved.runs.size &&
@@ -724,13 +716,51 @@ async function adoptStored(): Promise<boolean> {
     );
   }
   loaded = true;
-  // The page is now the stored library with this session merged in, and none of it is saved.
-  unsaved.all = true;
+  // The page is now the stored library with this session merged in, and none of that is saved.
+  if (!unsaved.cleared) oweMerge(stored, storedDecisions);
   meanwhile.choices.clear();
   meanwhile.unasked.clear();
   meanwhile.forgotDeleted.clear();
   meanwhile.syncedReturn = false;
   return true;
+}
+
+/**
+ * The page has just been merged with what was read from storage (see `adoptStored`): owe what
+ * the merge changed against what was read, and nothing else. The rest of the page is what is
+ * stored already, or was a moment ago: written again, it would undo whatever another tab stores
+ * between the read and the save. That can be a long while when the first save fails.
+ *
+ * After "Delete all runs" there is nothing to compare with: the whole page is written then.
+ */
+function oweMerge(
+  stored: { activities: readonly Activity[]; loops: readonly ActivityLoops[] },
+  storedNotes: Readonly<Record<string, Decision>>,
+): void {
+  const s = getState();
+  const was = new Map(stored.activities.map((a) => [a.id, a]));
+  const here = new Map(s.activities.map((a) => [a.id, a]));
+  const loopsWere = new Map(stored.loops.map((l) => [l.activityId, l]));
+  // Told apart by identity: a stored run or its loops that the merge left alone is the very
+  // object that was read.
+  const fresh = s.activities.filter((a) => !was.has(a.id));
+  const altered = s.activities.filter((a) => was.has(a.id) && was.get(a.id) !== a);
+  const notes = new Map<string, NoteMarks>();
+  for (const id of new Set([...Object.keys(storedNotes), ...Object.keys(decisions)])) {
+    const before = storedNotes[id];
+    const now = decisions[id];
+    if (JSON.stringify(before) === JSON.stringify(now)) continue;
+    // Where the merge took "deleted" off a run, the run is back on purpose (see `layNote`).
+    notes.set(id, { yields: false, back: !!before?.removed && !now?.removed });
+  }
+  owe({
+    removes: stored.activities.filter((a) => !here.has(a.id)).map((a) => a.id),
+    puts: fresh.map((a) => a.id),
+    changed: altered.map((a) => a.id),
+    loops: [...s.loops].flatMap(([id, l]) => (loopsWere.get(id) !== l ? [id] : [])),
+    notes,
+    forgot: [...meanwhile.forgotDeleted],
+  });
 }
 
 /**

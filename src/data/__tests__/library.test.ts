@@ -2126,6 +2126,59 @@ describe('two tabs open at once', () => {
     expect(runs()).toEqual(after.runs);
   });
 
+  it('does not bring it back either when this tab read the stored runs late and its first save failed', async () => {
+    await openTab();
+    await fromFile([
+      recorded('14000000001', 0),
+      recorded('14000000002', 2000, T0 + DAY),
+      recorded('14000000003', 4000, T0 + 2 * DAY),
+    ]);
+    // A tab is opened while the database cannot be opened, and a fourth run is imported there.
+    const real = globalThis.indexedDB;
+    let shut = true;
+    vi.stubGlobal('indexedDB', {
+      open: (...args: Parameters<IDBFactory['open']>) => {
+        if (shut) throw new Error('The browser did not open its storage in time.');
+        return real.open(...args);
+      },
+      deleteDatabase: (name: string) => real.deleteDatabase(name),
+      cmp: (a: unknown, b: unknown) => real.cmp(a, b),
+    });
+    vi.doUnmock('../db');
+    vi.resetModules();
+    await startEngine();
+    const late = { store: await import('../store'), actions: await import('../actions') };
+    await late.actions.init();
+    expect(late.store.getState().storageError).not.toBeNull();
+    await late.actions.ingestParsed([recorded('14000000004', 6000, T0 + 3 * DAY)], 'strava', {
+      title: 'Import',
+      label: 'Reading files',
+    });
+    // The database opens, and the stored runs are merged with the page, but saving is refused.
+    shut = false;
+    const storage = refusing('runs');
+    expect(await late.actions.retrySaving()).toBe(false);
+    expect(late.store.getState().activities).toHaveLength(4);
+    storage.full = false;
+    // Before it is tried again, another tab deletes the first run.
+    const other = await openTab();
+    await other.actions.removeActivities(['strava:14000000001']);
+    const deleted = await stored();
+    expect(deleted.runs).toEqual(['strava:14000000002 full', 'strava:14000000003 full']);
+
+    expect(await late.actions.retrySaving()).toBe(true);
+    // Saved is the run this tab added. The page it merged before the deletion is not written
+    // over what the other tab did since.
+    const after = await stored();
+    expect(after.runs).toEqual([...deleted.runs, 'strava:14000000004 full']);
+    expect(after.decisions).toEqual(deleted.decisions);
+    expect(late.store.getState().activities.map(describeRun).sort()).toEqual(after.runs);
+
+    await openApp();
+    expect(await sync([listed('14000000001', 0)])).toMatchObject({ added: 0, deleted: 1 });
+    expect(runs()).toEqual(after.runs);
+  });
+
   it('makes good everything a tab could not save: new runs, their loops, a choice, a deletion', async () => {
     await openTab();
     await fromFile([recorded('14000000001', 0), recorded('14000000002', 2000, T0 + DAY)]);
