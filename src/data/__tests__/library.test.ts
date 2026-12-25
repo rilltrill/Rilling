@@ -1793,6 +1793,160 @@ describe('two tabs open at once', () => {
     expect(runs()).toEqual(['strava:14000000002 excluded full']);
   });
 
+  it('keeps it deleted as well when the other tab, not yet up to date, sets that very run aside', async () => {
+    const first = await openTab();
+    await fromFile([recorded('14000000001', 0), recorded('14000000002', 2000, T0 + DAY)]);
+    const second = await openTab();
+    await second.actions.removeActivities(['strava:14000000001']);
+    const deleted = await stored();
+    expect(deleted.runs).toEqual(['strava:14000000002 full']);
+    // The first tab still shows the run, and the user presses "Don’t count this run" on it.
+    await first.actions.updateActivity('strava:14000000001', { excluded: true });
+    await vi.waitFor(() => expect(first.store.getState().job).toBeNull());
+    // Neither the run nor the note that it was deleted is touched by that.
+    expect(await stored()).toEqual(deleted);
+
+    await openApp();
+    const summary = await sync([listed('14000000001', 0), listed('14000000002', 2000, T0 + DAY)]);
+    expect(summary).toMatchObject({ added: 0, deleted: 1 });
+    expect(runs()).toEqual(['strava:14000000002 full']);
+  });
+
+  /** Storage refuses the runs, or the notes about them, for as long as `full` is set. */
+  function refusing(what: 'runs' | 'notes'): { full: boolean } {
+    const state = { full: true };
+    const put = IDBObjectStore.prototype.put;
+    vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(function (
+      this: IDBObjectStore,
+      ...args: Parameters<IDBObjectStore['put']>
+    ) {
+      const hit =
+        what === 'runs'
+          ? this.name === 'activities'
+          : this.name === 'kv' && args[1] === 'decisions';
+      if (state.full && hit) {
+        this.transaction.abort();
+        throw new DOMException('The quota has been exceeded.', 'QuotaExceededError');
+      }
+      return put.apply(this, args);
+    });
+    return state;
+  }
+
+  it('does not bring back what the other tab deleted when a save that failed here is made good', async () => {
+    const first = await openTab();
+    await fromFile([
+      recorded('14000000001', 0),
+      recorded('14000000002', 2000, T0 + DAY),
+      recorded('14000000003', 4000, T0 + 2 * DAY),
+    ]);
+    const second = await openTab();
+    await second.actions.removeActivities(['strava:14000000001']);
+    await second.actions.updateActivity('strava:14000000002', { forceClose: true });
+
+    // The first tab has read none of that. Storage is full for a moment while the user sets
+    // the third run aside there: the run is not saved, the note about it is.
+    const storage = refusing('runs');
+    await first.actions.updateActivity('strava:14000000003', { excluded: true });
+    await vi.waitFor(() => expect(first.store.getState().storageError).not.toBeNull());
+    storage.full = false;
+    expect(await first.actions.retrySaving()).toBe(true);
+    expect(first.store.getState().storageError).toBeNull();
+
+    // Saved is what the first tab changed. What the other tab did since stands.
+    const after = await stored();
+    expect(after.runs).toEqual([
+      'strava:14000000002 closed full',
+      'strava:14000000003 excluded full',
+    ]);
+    expect(after.decisions).toMatchObject({
+      'strava:14000000001': { removed: expect.anything() as unknown },
+      'strava:14000000002': { forceClose: true },
+      'strava:14000000003': { excluded: true },
+    });
+    // And the first tab reads storage again by itself: what it shows is what is saved.
+    await vi.waitFor(
+      () => expect(first.store.getState().activities.map(describeRun).sort()).toEqual(after.runs),
+      { timeout: 10_000 },
+    );
+
+    await openApp();
+    const summary = await sync([listed('14000000001', 0)]);
+    expect(summary).toMatchObject({ added: 0, deleted: 1 });
+    expect(runs()).toEqual(after.runs);
+  });
+
+  it('makes good everything a tab could not save: new runs, their loops, a choice, a deletion', async () => {
+    await openTab();
+    await fromFile([recorded('14000000001', 0), recorded('14000000002', 2000, T0 + DAY)]);
+    const storage = refusing('runs');
+    // Two files are imported and one of the new runs is set aside while nothing can be saved.
+    await fromFile(
+      [recorded('14000000003', 4000, T0 + 2 * DAY), recorded('watch.gpx', 6000)],
+      'file',
+    );
+    await actions.updateActivity('file:14000000003', { excluded: true });
+    await actions.removeActivities(['strava:14000000002']);
+    expect(store.getState().storageError).not.toBeNull();
+    expect((await stored()).runs).toEqual(['strava:14000000001 full']);
+    const page = runs();
+    const shown = area();
+    expect(page).toEqual([
+      'file:14000000003 excluded full',
+      'file:watch.gpx full',
+      'strava:14000000001 full',
+    ]);
+
+    storage.full = false;
+    expect(await actions.retrySaving()).toBe(true);
+    const after = await stored();
+    expect(after.runs).toEqual(page);
+    expect(after.decisions).toMatchObject({
+      'file:14000000003': { excluded: true },
+      'strava:14000000002': { removed: expect.anything() as unknown },
+    });
+    // The loops were saved with the runs: the next start has nothing to work out again.
+    await openApp();
+    expect(runs()).toEqual(page);
+    expect(area()).toBe(shown);
+    expect(store.getState().loops.size).toBe(3);
+  });
+
+  it('lets a choice stand on a run that was put back while its "deleted" note could not be dropped', async () => {
+    await openTab();
+    await fromFile([recorded('14000000001', 0), recorded('14000000002', 2000, T0 + DAY)]);
+    await actions.removeActivities(['strava:14000000001']);
+    // The file is imported again, on purpose. The run is saved, the change to the notes is not.
+    const storage = refusing('notes');
+    await fromFile([recorded('14000000001', 0)]);
+    await vi.waitFor(() => expect(store.getState().storageError).not.toBeNull());
+    expect((await stored()).decisions).toMatchObject({
+      'strava:14000000001': { removed: expect.anything() as unknown },
+    });
+    storage.full = false;
+    await actions.updateActivity('strava:14000000001', { excluded: true });
+    await vi.waitFor(() => expect(store.getState().storageError).toBeNull());
+    expect(await stored()).toEqual({
+      runs: ['strava:14000000001 excluded full', 'strava:14000000002 full'],
+      decisions: { 'strava:14000000001': { excluded: true } },
+    });
+  });
+
+  it('keeps a deletion made after Strava was disconnected when the forgetting is saved late', async () => {
+    await openTab();
+    await fromFile([recorded('14000000001', 0), recorded('14000000002', 2000, T0 + DAY)]);
+    await actions.removeActivities(['strava:14000000001']);
+    // Strava is disconnected, which forgets the deleted run, but that cannot be saved.
+    const storage = refusing('notes');
+    actions.forgetDeletedRuns('strava');
+    await vi.waitFor(() => expect(store.getState().storageError).not.toBeNull());
+    storage.full = false;
+    // The run deleted now is noted, and what was owed is saved after it.
+    await actions.removeActivities(['strava:14000000002']);
+    await vi.waitFor(() => expect(store.getState().storageError).toBeNull());
+    expect(Object.keys((await stored()).decisions)).toEqual(['strava:14000000002']);
+  });
+
   it('forgets every deleted run when Strava is disconnected, also one deleted in the other tab', async () => {
     const first = await openTab();
     await fromFile([recorded('14000000001', 0), recorded('14000000002', 2000, T0 + DAY)]);

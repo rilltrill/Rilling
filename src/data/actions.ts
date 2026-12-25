@@ -32,6 +32,7 @@ import {
   kvGet,
   kvSet,
   kvUpdate,
+  mend,
   resave,
   loadAll,
   requestPersistence,
@@ -93,7 +94,10 @@ function deletedAsRun(id: string, note: DeletedRun): ActivityLite {
   return { id, ...run, trackDetail: 'full', importedAt: 0 };
 }
 
-let decisions: Record<string, Decision> = {};
+/** The notes kept about runs, by run. */
+type Notes = Record<string, Decision>;
+
+let decisions: Notes = {};
 let cancelCurrent: (() => void) | null = null;
 let focusSeq = 1;
 
@@ -114,8 +118,80 @@ export function isCounted(activity: Activity, settings: Settings): boolean {
   return !activity.excluded && settings.countedSports.includes(activity.sport);
 }
 
-/** What storage is missing, or still wrongly holds, because a write to it failed. */
-const unsaved = { any: false, removed: new Set<string>(), cleared: false };
+/**
+ * What storage is missing, or still wrongly holds, because a write to it failed. Kept run by run
+ * and note by note: making it good writes these and nothing else, because whatever else the page
+ * shows may be older than what another tab has stored since (a run deleted there, say).
+ */
+const unsaved = {
+  any: false,
+  /**
+   * Everything the page holds: it has just been merged with what is stored (see `adoptStored`)
+   * and not been saved since.
+   */
+  all: false,
+  /** Runs to store as the page has them; true for one to store only if storage still holds it. */
+  runs: new Map<string, boolean>(),
+  /** Runs whose loops are to be stored. */
+  loops: new Set<string>(),
+  /** Runs whose note is to be made what the page has (see `layNote` for the two marks). */
+  notes: new Map<string, NoteMarks>(),
+  /** Sources whose deleted runs are to be forgotten (see `forgetDeletedRuns`). */
+  forgot: new Set<string>(),
+  /** Runs that storage still holds and the page has deleted. */
+  removed: new Set<string>(),
+  /** "Delete all runs" was used and storage has not been emptied. */
+  cleared: false,
+};
+
+/** How a note this tab writes stands to what storage holds about the same run. */
+interface NoteMarks {
+  /** It came with a backup file: whatever is stored about the run stays. */
+  yields: boolean;
+  /** This tab dropped the run's note (the run is back on purpose): a stored "deleted" goes. */
+  back: boolean;
+}
+
+/** What one write to the database changes, so that it can be made good if it fails. */
+interface Change {
+  /** The runs it deletes ('all' for everything). */
+  removes?: readonly string[] | 'all';
+  /** The runs it takes out because a better copy of the same run is put in. */
+  replaced?: readonly string[];
+  /** The runs it stores: new ones, and better copies. */
+  puts?: readonly string[];
+  /** The runs it stores again as they now stand, where storage still holds them. */
+  changed?: readonly string[];
+  /** The runs whose loops it stores. */
+  loops?: readonly string[];
+  /** The runs whose notes it changes. */
+  notes?: ReadonlyMap<string, NoteMarks>;
+  /** The sources whose deleted runs it forgets. */
+  forgot?: readonly string[];
+}
+
+/** Keep in mind what a write that failed should have changed. */
+function owe(change: Change): void {
+  unsaved.any = true;
+  if (change.removes === 'all') {
+    unsaved.cleared = true;
+    unsaved.removed.clear();
+  } else {
+    for (const id of change.removes ?? []) unsaved.removed.add(id);
+  }
+  for (const id of change.replaced ?? []) unsaved.removed.add(id);
+  for (const id of change.puts ?? []) unsaved.runs.set(id, false);
+  for (const id of change.changed ?? []) if (!unsaved.runs.has(id)) unsaved.runs.set(id, true);
+  for (const id of change.loops ?? []) unsaved.loops.add(id);
+  for (const [id, marks] of change.notes ?? []) {
+    const owed = unsaved.notes.get(id);
+    unsaved.notes.set(id, {
+      yields: marks.yields && (owed?.yields ?? true),
+      back: marks.back || (owed?.back ?? false),
+    });
+  }
+  for (const source of change.forgot ?? []) unsaved.forgot.add(source);
+}
 
 /**
  * True once what is stored has been read into the page. Until then (storage could not be opened
@@ -185,31 +261,18 @@ function arrivedMeanwhile(id: string, replaces: string | undefined, unasked: boo
 
 /**
  * Write to the database, but never let a storage failure take the app down: the session carries on
- * in memory and the user is told that nothing is being saved. `removes` names the runs the write
- * deletes ('all' for everything) and `replaced` those it takes out because a better copy of the
- * same run is put in, so that a failed deletion can be made good later.
+ * in memory and the user is told that nothing is being saved. `change` says what the write
+ * changes, so that exactly that can be made good later if it fails (see `catchUp`).
  */
-async function persist(
-  write: () => Promise<void>,
-  removes: readonly string[] | 'all' = [],
-  replaced: readonly string[] = [],
-): Promise<void> {
+async function persist(write: () => Promise<void>, change: Change): Promise<void> {
   changesHere++;
-  const owe = (ids: readonly string[] | 'all') => {
-    unsaved.any = true;
-    if (ids === 'all') {
-      unsaved.cleared = true;
-      unsaved.removed.clear();
-    } else {
-      for (const id of ids) unsaved.removed.add(id);
-    }
-  };
   if (!loaded) {
     // Nothing is written before the stored library has been read: this change stays owed, and
-    // is saved with everything else once reading works (see `adoptStored`). A copy that gave
-    // way to a better one is not owed as a deletion: what is stored under its name is the same
-    // run, and is merged with the copy on the page like any other.
-    owe(removes);
+    // is saved with everything else once reading works (see `adoptStored`). Only what it
+    // deletes is kept in mind, for the merge. A copy that gave way to a better one is not owed
+    // as a deletion: what is stored under its name is the same run, and is merged with the copy
+    // on the page like any other.
+    owe({ removes: change.removes ?? [] });
     await catchUp();
     return;
   }
@@ -217,7 +280,7 @@ async function persist(
     await write();
   } catch (err) {
     console.error('Storage write failed', err);
-    owe(removes === 'all' ? removes : [...removes, ...replaced]);
+    owe(change);
     warnStorage(
       err,
       isNative()
@@ -241,12 +304,19 @@ function warnStorage(err: unknown, text: string): void {
 }
 
 let catchingUp = false;
+/** Settled when the pass of `catchUp` that is under way, if any, has ended. */
+let passEnded: Promise<void> = Promise.resolve();
 
 /**
  * After a failed write the database lacks things the page shows, and would go on lacking them even
  * once writes work again (space was freed, say): only what changes from then on would be saved,
  * and the rest would be gone at the next visit without a word. So the first write that succeeds
- * again is followed by saving everything the page holds.
+ * again is followed by saving what the failed ones should have.
+ *
+ * Only that, as a rule: this tab's picture of the rest may be out of date, and written whole it
+ * would bring back a run that another tab has deleted since and wipe the note that it was. The
+ * whole page is written when it has just been merged with what is stored (the stored library
+ * was read late), and after "Delete all runs", which goes for every tab.
  */
 async function catchUp(): Promise<void> {
   if (catchingUp) return;
@@ -257,32 +327,126 @@ async function catchUp(): Promise<void> {
     return;
   }
   catchingUp = true;
+  let ended = (): void => undefined;
+  passEnded = new Promise<void>((resolve) => (ended = resolve));
   const adopting = !loaded;
   try {
     // Put off when a job began while storage was being read: it is done after the job.
     if (adopting && !(await adoptStored())) return;
     const s = getState();
-    const removed = [...unsaved.removed];
-    const cleared = unsaved.cleared;
-    await resave(
-      { activities: s.activities, loops: [...s.loops.values()], kv: { decisions } },
-      removed,
-      cleared,
-    );
-    // Only what this pass covered is settled; a write may have failed while it ran.
-    for (const id of removed) unsaved.removed.delete(id);
-    if (cleared) unsaved.cleared = false;
-    if (!unsaved.removed.size && !unsaved.cleared) {
+    // What this pass covers is taken off the books now: a write that fails while it runs is
+    // owed afresh, and is not settled by it.
+    const owed = {
+      all: unsaved.all,
+      cleared: unsaved.cleared,
+      removed: unsaved.removed,
+      runs: unsaved.runs,
+      loops: unsaved.loops,
+      notes: unsaved.notes,
+      forgot: unsaved.forgot,
+    };
+    unsaved.all = false;
+    unsaved.cleared = false;
+    unsaved.removed = new Set();
+    unsaved.runs = new Map();
+    unsaved.loops = new Set();
+    unsaved.notes = new Map();
+    unsaved.forgot = new Set();
+    const whole = owed.all || owed.cleared;
+    try {
+      if (whole) {
+        await resave(
+          { activities: s.activities, loops: [...s.loops.values()], kv: { decisions } },
+          [...owed.removed],
+          owed.cleared,
+        );
+      } else {
+        const here = new Map(s.activities.map((a) => [a.id, a]));
+        const runsOwed = [...owed.runs].flatMap(([id, ifStored]) => {
+          const run = here.get(id);
+          return run ? [{ run, ifStored }] : [];
+        });
+        const mine = decisions;
+        const noted = new Map(
+          [...owed.notes].map(([id, marks]) => [id, { marks, note: mine[id] }]),
+        );
+        await mend({
+          // A run that is on the page again was put back since: its deletion is not owed.
+          remove: [...owed.removed].filter((id) => !here.has(id)),
+          put: runsOwed.filter((r) => !r.ifStored).map((r) => r.run),
+          update: runsOwed.filter((r) => r.ifStored).map((r) => r.run),
+          loops: [...owed.loops].flatMap((id) => {
+            const found = here.has(id) ? s.loops.get(id) : undefined;
+            return found ? [found] : [];
+          }),
+          kv:
+            noted.size || owed.forgot.size
+              ? {
+                  decisions: (stored) => {
+                    const notes = stored && typeof stored === 'object' ? (stored as Notes) : {};
+                    const next = owed.forgot.size
+                      ? withoutDeleted(notes, owed.forgot)
+                      : { ...notes };
+                    // A deletion this tab knows of was noted after it forgot the others.
+                    for (const [id, d] of Object.entries(notes)) {
+                      if (d.removed && mine[id]?.removed) next[id] = d;
+                    }
+                    for (const [id, { marks, note }] of noted)
+                      layNote(next, id, note ?? null, marks);
+                    return next;
+                  },
+                }
+              : {},
+        });
+      }
+    } catch (err) {
+      // Nothing of it was stored (one transaction): all of it is owed still.
+      unsaved.all ||= owed.all;
+      unsaved.cleared ||= owed.cleared;
+      owe({
+        removes: [...owed.removed],
+        puts: [...owed.runs].flatMap(([id, ifStored]) => (ifStored ? [] : [id])),
+        changed: [...owed.runs].flatMap(([id, ifStored]) => (ifStored ? [id] : [])),
+        loops: [...owed.loops],
+        notes: owed.notes,
+        forgot: [...owed.forgot],
+      });
+      throw err;
+    }
+    if (
+      !unsaved.all &&
+      !unsaved.cleared &&
+      !unsaved.removed.size &&
+      !unsaved.runs.size &&
+      !unsaved.loops.size &&
+      !unsaved.notes.size &&
+      !unsaved.forgot.size
+    ) {
       unsaved.any = false;
       storageWarned = false;
       setState({ storageError: null });
-      toast('Storage is working again. Everything you see here is saved.', 'success');
+      if (!whole) {
+        // Only this tab's own changes were written. If another tab stored something while
+        // this one could not save (and so did not read), the page is behind. It is read
+        // again before anything is said about what it shows, or as soon as this tab rests.
+        if (isBusy() || refreshing) {
+          reloadWanted = true;
+          scheduleReload(600);
+        } else {
+          await reloadFromStorage();
+        }
+      }
+      // (Unless a save failed again while the page was being read.)
+      if (!unsaved.any) {
+        toast('Storage is working again. Everything you see here is saved.', 'success');
+      }
       announceChange();
     }
   } catch (err) {
     console.error('Storage is still not taking everything', err);
   } finally {
     catchingUp = false;
+    ended();
     if (adopting && loaded) {
       // The stored runs are on the page now, whether or not saving worked just now: the map
       // has to show them, and from here on this tab is one of those that share the database.
@@ -494,6 +658,8 @@ async function adoptStored(): Promise<boolean> {
       (unsaved.cleared || !stored.activities.length) && s.activities.every(asItWas) ? s.gain : null,
   });
   loaded = true;
+  // The page is now the stored library with this session merged in, and none of it is saved.
+  unsaved.all = true;
   meanwhile.choices.clear();
   meanwhile.unasked.clear();
   meanwhile.forgotDeleted.clear();
@@ -523,13 +689,11 @@ export async function retrySaving(): Promise<boolean> {
   // Never read: what is stored is brought in first, and only then is anything written.
   if (!loaded) unsaved.any = true;
   if (!unsaved.any) {
-    // Nothing failed to be written (storage could not be opened at all, say): see whether it can now.
+    // Nothing failed to be written: see whether storage takes a write now. One that changes
+    // nothing, since nothing is owed and this tab's picture may be older than what is stored.
     try {
-      const s = getState();
-      await resave(
-        { activities: s.activities, loops: [...s.loops.values()], kv: { decisions } },
-        [],
-        false,
+      await kvUpdate<Notes>('decisions', (stored) =>
+        stored && typeof stored === 'object' ? stored : {},
       );
       storageWarned = false;
       setState({ storageError: null });
@@ -542,7 +706,10 @@ export async function retrySaving(): Promise<boolean> {
       return false;
     }
   }
-  await catchUp();
+  // A pass that began before this press, while storage still refused perhaps, says nothing
+  // about now: it is waited for, and if it left anything unsaved this press tries afresh.
+  await passEnded;
+  if (unsaved.any) await catchUp();
   const whole = !unsaved.any;
   if (whole) return true;
   if (!loaded && isBusy()) {
@@ -702,21 +869,45 @@ function unmarkDeleted(ids: readonly string[]): void {
  * also leave alone whatever storage already holds about the same run.
  */
 function noteDecisions(changes: Readonly<Record<string, Decision | null>>, yielding = false): void {
-  const apply = (notes: Readonly<Record<string, Decision>>, yields: boolean) => {
-    const next = { ...notes };
-    for (const [id, d] of Object.entries(changes)) {
-      if (yields && id in next) continue;
-      if (d) next[id] = d;
-      else delete next[id];
-    }
-    return next;
-  };
-  decisions = apply(decisions, false);
-  void persist(() =>
-    kvUpdate<Record<string, Decision>>('decisions', (stored) =>
-      apply(stored && typeof stored === 'object' ? stored : {}, yielding),
-    ),
+  const here = { ...decisions };
+  for (const [id, d] of Object.entries(changes)) {
+    if (d) here[id] = d;
+    else delete here[id];
+  }
+  decisions = here;
+  const marks = new Map(
+    Object.entries(changes).map(([id, d]) => [id, { yields: yielding, back: d === null }]),
   );
+  void persist(
+    () =>
+      kvUpdate<Notes>('decisions', (stored) => {
+        const next = { ...(stored && typeof stored === 'object' ? stored : {}) };
+        for (const [id, d] of Object.entries(changes)) {
+          // A note this tab dropped earlier and could not store yet counts with this one.
+          const back = d === null || unsaved.notes.get(id)?.back === true;
+          layNote(next, id, d, { yields: yielding, back });
+        }
+        return next;
+      }),
+    { notes: marks },
+  );
+}
+
+/**
+ * Put one note of this tab into the stored notes (`note` null: nothing is noted any more), by
+ * the rules that keep two tabs from undoing each other.
+ *
+ *  - A note that came with a backup leaves alone whatever is stored about the run.
+ *  - A choice does not overrule "deleted". This tab's picture has no run that it knows to be
+ *    deleted, so a stored "deleted" under a run it makes a choice about was noted by another
+ *    tab since this one last read: the run is gone, and stays gone. Only when this tab itself
+ *    dropped the note, because the run was put back on purpose, does its word count.
+ */
+function layNote(stored: Notes, id: string, note: Decision | null, marks: NoteMarks): void {
+  if (marks.yields && id in stored) return;
+  if (note && !note.removed && stored[id]?.removed && !marks.back) return;
+  if (note) stored[id] = note;
+  else delete stored[id];
 }
 
 /** The notes, less those that say "deleted" about a run of one of these sources. */
@@ -749,10 +940,12 @@ export function forgetDeletedRuns(source: Activity['source']): void {
     if (!had) return;
   }
   // Every such note goes, also one that another tab wrote and this one has not read yet.
-  void persist(() =>
-    kvUpdate<Record<string, Decision>>('decisions', (stored) =>
-      withoutDeleted(stored && typeof stored === 'object' ? stored : {}, sources),
-    ),
+  void persist(
+    () =>
+      kvUpdate<Notes>('decisions', (stored) =>
+        withoutDeleted(stored && typeof stored === 'object' ? stored : {}, sources),
+      ),
+    { forgot: [source] },
   );
 }
 
@@ -1178,7 +1371,7 @@ async function applyLoops(items: ActivityLoops[]): Promise<void> {
   }
   if (!fresh.length) return;
   setState({ loops });
-  await persist(() => writeLoops(fresh));
+  await persist(() => writeLoops(fresh), { loops: fresh.map((l) => l.activityId) });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1283,7 +1476,11 @@ async function applyIngested(items: IngestedActivity[], unasked: boolean): Promi
   // A deleted run that arrives from a file again was imported on purpose: it is wanted again.
   unmarkDeleted(put.filter((a) => a.cachedAt === undefined).map((a) => a.id));
   if (Object.keys(carried).length) noteDecisions(carried);
-  await persist(() => writeActivities(put, remove, putLoops), [], remove);
+  await persist(() => writeActivities(put, remove, putLoops), {
+    puts: put.map((a) => a.id),
+    loops: putLoops.map((l) => l.activityId),
+    replaced: remove,
+  });
 }
 
 type IngestRequest = Extract<WorkerRequest, { kind: 'importFiles' | 'ingest' | 'demo' }>;
@@ -1671,7 +1868,7 @@ export async function removeActivities(ids: readonly string[], forget = true): P
     }
     if (Object.keys(changes).length) noteDecisions(changes);
   }
-  await persist(() => writeActivities([], [...gone]), [...gone]);
+  await persist(() => writeActivities([], [...gone]), { removes: [...gone] });
   await refreshTerritory();
 }
 
@@ -1710,7 +1907,9 @@ export async function updateActivity(
   }
   setState({ activities: s.activities.map((a) => (a.id === id ? next : a)) });
   saveDecision(next);
-  await persist(() => writeActivities([next]));
+  // Stored only where the run still is: if another tab has deleted it since this one last
+  // read, a choice made here about the copy that is still on screen does not bring it back.
+  await persist(() => writeActivities([], [], [], [next]), { changed: [id] });
   await refreshTerritory();
 }
 
@@ -2053,7 +2252,10 @@ export async function restoreBackup(file: File): Promise<void> {
   setState({ activities: sortActivities([...byId.values()]), loops });
   // A deleted run that is restored was put back on purpose: it is wanted again.
   unmarkDeleted(put.map((a) => a.id));
-  await persist(() => writeActivities(put, remove), [], remove);
+  await persist(() => writeActivities(put, remove), {
+    puts: put.map((a) => a.id),
+    replaced: remove,
+  });
 
   const restored = sanitizeDecisions(b.decisions);
   // The backup may remember a run as deleted that is here now (imported again since, or in the
@@ -2085,7 +2287,9 @@ export async function restoreBackup(file: File): Promise<void> {
     });
     if (changed.length) {
       setState({ activities: next });
-      await persist(() => writeActivities(changed));
+      await persist(() => writeActivities([], [], [], changed), {
+        changed: changed.map((a) => a.id),
+      });
     }
   }
   await refreshTerritory();
@@ -2192,8 +2396,12 @@ export async function deleteEverything(): Promise<void> {
     gain: null,
     importReport: null,
   });
-  await persist(() => clearAll(), 'all');
-  if (Object.keys(decisions).length) await persist(() => kvSet('decisions', decisions));
+  await persist(() => clearAll(), { removes: 'all' });
+  if (Object.keys(decisions).length) {
+    await persist(() => kvSet('decisions', decisions), {
+      notes: new Map(Object.keys(decisions).map((id) => [id, { yields: false, back: false }])),
+    });
+  }
   await refreshTerritory();
   toast('All runs deleted from this device.');
 }
