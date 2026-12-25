@@ -87,7 +87,7 @@ can skip this.
 ### Connecting Strava
 
 Rilling can also fetch runs straight from Strava and pick up new ones when you open it or come back
-to it. Two things to know first:
+to it. Things to know first:
 
 - **Strava requires a subscription for this.** Since June 2026 a personal API application can only
   read activities while the Strava account that owns it has an active subscription. The export file
@@ -192,7 +192,8 @@ Home Screen needs none of this, and gets Apple Health through the export file.)
 
 ### With a Mac
 
-Needs Xcode 16 or newer and Node.js 24 or newer.
+Needs Xcode 16 or newer (the cloud build below uses Xcode 26, the only version it has been
+built with) and Node.js 24 or newer.
 
 ```sh
 npm ci
@@ -245,9 +246,10 @@ from where it installs on your iPhone like any app. Two things to know first:
    `io.github.yourname.rilling`) and change it in `appId` in `capacitor.config.ts`,
    `PRODUCT_BUNDLE_IDENTIFIER` (twice) in `ios/App/App.xcodeproj/project.pbxproj`, and, for the
    Simulator check, `BUNDLE_ID` in `.github/workflows/iphone.yml` and the identifier in
-   `ios/SmokeTest/Sources/SmokeTest.swift`. Then in App Store Connect create the app (**Apps →
-   - → New App**): platform iOS, any name that is still free (the name on the Home Screen stays
-     "Rilling"), that bundle identifier, and anything for the SKU, for instance `rilling`.
+   `ios/SmokeTest/Sources/SmokeTest.swift`. Then in App Store Connect create the app (**Apps**,
+   the **+** button, **New App**): platform iOS, any name that is still free (the name on the
+   Home Screen stays "Rilling"), that bundle identifier, and anything for the SKU, for instance
+   `rilling`.
 3. In the repository's **Settings → Secrets and variables → Actions** add four secrets:
    `APPLE_TEAM_ID` (ten characters, shown under Membership details),
    `APP_STORE_CONNECT_API_KEY_ID`, `APP_STORE_CONNECT_API_ISSUER_ID` and
