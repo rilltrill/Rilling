@@ -36,9 +36,10 @@ workouts straight from Apple Health.
 - **Every run tells you what it did.** Tap a run on the map or in the list to see the ground it
   enclosed, how much of that was new, and, when it claimed nothing, why. Where finish and start
   were left apart and a straight line between them would add ground, you can close the run by
-  hand. Beyond the 200 m that is offered only for a loop with a piece missing (the line would take
-  in at least half the square on it), not for a run from A to B. You can also set a run aside or
-  correct its activity type.
+  hand. Beyond the 200 m that is offered only for a loop with a piece missing, not for a run from A
+  to B: the ground the line would add has to be at least two fifths of the square on the missing
+  piece, which is the part of the line that does not run back along the route. You can also set a
+  run aside or correct its activity type.
 
 All of these numbers can be changed under **Settings → What counts as a loop**; the whole territory
 is recalculated when you do. By default runs and trail runs claim territory; walks, hikes and rides

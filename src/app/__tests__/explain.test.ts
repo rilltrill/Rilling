@@ -585,8 +585,10 @@ describe('runs without a loop', () => {
       const verdict = explainRun(activity, loops, undefined, settings);
       const tooFar = gap > 200;
       const tooMuchOfTheRun = gap > 0.25 * distanceM && gap > 25;
-      // Beyond the finish setting the route has to look like a loop: half the square at least.
-      const worthIt = share > 0 && (!tooFar || share >= 0.5);
+      // Beyond the finish setting the route has to look like a loop: two fifths of the square on
+      // the line at least. (These routes are one straight stretch, so there is nothing else for
+      // the line to run along.)
+      const worthIt = share > 0 && (!tooFar || share >= 0.4);
       const what = `gap ${gap} of ${distanceM}, share ${share}`;
       expect(verdict.canForceClose, what).toBe((tooFar || tooMuchOfTheRun) && worthIt);
       expect(/by hand/.test(verdict.detail), what).toBe(verdict.canForceClose);
@@ -1106,7 +1108,7 @@ describe('runs with loops', () => {
         expect(verdict.canForceClose, JSON.stringify(patch)).toBe(false);
       };
       // From one town to the next, with a lap of a park on the way: a line home would enclose
-      // the inside of a bend, far less than half the square on it.
+      // the inside of a bend, far less than two fifths of the square on it.
       quiet({ endGapM: 3200, unjoined: 'far', byHandM2: 900_000 }, { distanceM: 21_000 });
       quiet({ endGapM: 450, unjoined: 'far', byHandM2: 60_000 }, { distanceM: 1500 });
       // Stopped the watch 60 m past the front door, or 260 m short of it on the street the run
@@ -1122,8 +1124,8 @@ describe('runs with loops', () => {
     });
 
     it('goes by what a line between the ends would enclose, not by how far apart they are', () => {
-      // Beyond the finish setting: offered from half the square on the line up, at any distance
-      // and whatever the source says the run's length was.
+      // Beyond the finish setting: offered from two fifths of the square on the line up, at any
+      // distance and whatever the source says the run's length was.
       for (const finishSnapM of [0, 200, 600]) {
         const settings: Settings = { ...METRIC, loopParams: { ...METRIC.loopParams, finishSnapM } };
         for (const endGapM of [700, 1100, 1300, 5000]) {
@@ -1134,9 +1136,9 @@ describe('runs with loops', () => {
                 { endGapM, unjoined: 'far', byHandM2: share * endGapM ** 2 },
                 { distanceM },
               ).canForceClose;
-            expect(offered(0.5)).toBe(true);
+            expect(offered(0.4)).toBe(true);
             expect(offered(2)).toBe(true);
-            expect(offered(0.49)).toBe(false);
+            expect(offered(0.39)).toBe(false);
             expect(offered(0)).toBe(false);
           }
         }
@@ -2051,6 +2053,116 @@ describe('checked against the real loop finder', () => {
         expectAbout(lengthsIn(open.verdict.detail)[0], 300, 'gap');
         expect(addedM2).toBeGreaterThan(70_000);
         expect(closed.verdict.detail).toMatch(/ You closed this one by hand: the 300 m between /);
+      }
+    });
+
+    it('is made for a lap that stops short of the street it set out on, far from the start', () => {
+      // Out along a street, round a 250 x 200 m park at the end of it, and stopped before the
+      // street is reached again. The line from finish to start runs back along the street: the
+      // piece that is missing is what was left to the street, not the whole line, and the park is
+      // far more than the square on that piece (and far less than the square on the line).
+      const park = (street: number, short: number, back = 0) => [
+        pt(0, 0),
+        pt(street, 0),
+        pt(street, 200),
+        pt(street + 250, 200),
+        pt(street + 250, back),
+        pt(street + short, back),
+      ];
+      const off: Settings = { ...METRIC, loopParams: { ...METRIC.loopParams, finishSnapM: 0 } };
+      const low: Settings = { ...METRIC, loopParams: { ...METRIC.loopParams, finishSnapM: 100 } };
+      const cases: [string, XY[], Settings][] = [
+        // Too far from the street to be joined to it: that is half of 200 m at most.
+        ['140 m short, 400 m of street', park(400, 140), METRIC],
+        ['140 m short, 900 m of street', park(900, 140), METRIC],
+        ['140 m short, back on the other pavement', park(400, 140, 8), METRIC],
+        // Near enough at the usual setting, where the loop finder joins it; not at these.
+        ['30 m short, joining switched off', park(400, 30), off],
+        ['60 m short, finish setting 100 m', park(400, 60), low],
+      ];
+      for (const [name, shape, settings] of cases) {
+        const { open, closed, addedM2 } = pressed('park', shape, settings);
+        expect(open.loops.polygons, name).toHaveLength(0);
+        expect(open.loops.unjoined, name).toBe('far');
+        expect(open.loops.joins, name).toBeUndefined();
+        expect(addedM2, name).toBeGreaterThan(47_000);
+        expect(addedM2, name).toBeLessThan(0.3 * open.loops.endGapM ** 2);
+        expect(open.verdict.canForceClose, name).toBe(true);
+        expect(open.verdict.detail, name).toMatch(
+          /^Start and finish[, ].* If you did go all the way round, you can close it by hand\.$/,
+        );
+        expect(closed.verdict.detail, name).toMatch(
+          /^One loop around \S+ ha, all of it new ground\./,
+        );
+      }
+      // The same lap at the usual setting, 30 m short: joined to the street, nothing to offer.
+      const joined = pressed('park', park(400, 30)).open;
+      expect(joined.loops.joins).toHaveLength(1);
+      expect(joined.verdict.canForceClose).toBe(false);
+    });
+
+    it('is made for three sides of a block up to twice as long as it is deep', () => {
+      // The long side is the one left out, so the line is as long as it can be for the ground.
+      // The third side may stop a little short as well (429 x 203 m, 28 m short).
+      for (const shape of [
+        [pt(0, 0), pt(0, 150), pt(300, 150), pt(300, 0)],
+        [pt(0, 0), pt(0, 203), pt(429, 203), pt(429, 28)],
+        [pt(0, 0), pt(0, 250), pt(600, 250), pt(600, 0)],
+      ]) {
+        const { open, addedM2 } = pressed('three', shape);
+        expect(open.loops.unjoined).toBe('far');
+        expect(addedM2).toBeLessThan(0.51 * open.loops.endGapM ** 2);
+        expect(open.verdict.canForceClose).toBe(true);
+      }
+      // Not for a block three and a half times as long as deep, nor for half a circle: that is
+      // half way round. A little more of the circle, and it is offered.
+      const arc = (turn: number) => {
+        const shape: XY[] = [];
+        for (let i = 0; i <= 100; i++) {
+          const a = (2 * Math.PI * turn * i) / 100;
+          shape.push(pt(300 * Math.cos(a), 300 * Math.sin(a)));
+        }
+        return shape;
+      };
+      const strip = [pt(0, 0), pt(0, 80), pt(274, 80), pt(274, 0)];
+      for (const shape of [strip, arc(0.45), arc(0.5)]) {
+        const { open, addedM2 } = pressed('half', shape);
+        expect(open.loops.unjoined).toBe('far');
+        expect(addedM2).toBeGreaterThan(20_000);
+        expect(open.verdict.canForceClose).toBe(false);
+        expect(open.verdict.detail).toMatch(
+          /^Start and finish, \d+ m apart, were not joined: the limit is 200 m\.$/,
+        );
+      }
+      expect(pressed('more', arc(0.55)).open.verdict.canForceClose).toBe(true);
+    });
+
+    it('is not made for a way from A to B that the line would run back along', () => {
+      // 3 km along a road with a lap of a park on the way, ending a little to one side of the
+      // road; a kilometre along a road and 60 m up a side street; a start up a side street, out
+      // and back along the road and 31 m past the corner. The line home runs along the road for
+      // most of its length and encloses a sliver beside it, which is no loop.
+      const shapes: XY[][] = [
+        [
+          pt(0, 0),
+          pt(3000, 0),
+          pt(3000, 250),
+          pt(3280, 250),
+          pt(3280, 0),
+          pt(3000, 0),
+          pt(3000, -3),
+          pt(3400, -3),
+          pt(3650, -40),
+        ],
+        [pt(0, 0), pt(1000, 0), pt(1000, 60)],
+        [pt(0, 215), pt(0, 0), pt(926, 0), pt(926, 6), pt(-31, 6)],
+      ];
+      for (const shape of shapes) {
+        const { open, addedM2 } = pressed('ab', shape);
+        expect(open.loops.unjoined).toBe('far');
+        expect(addedM2).toBeGreaterThan(1000);
+        expect(open.verdict.canForceClose).toBe(false);
+        expect(open.verdict.detail).not.toMatch(/by hand/);
       }
     });
 

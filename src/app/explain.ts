@@ -1,5 +1,12 @@
-import { loopCacheKey } from '../core/keys';
-import type { Activity, ActivityContribution, ActivityLoops } from '../core/types';
+import { makeLocalProjection, unwrapLongitudes } from '../core/geo/measure';
+import { decodeTrack, loopCacheKey } from '../core/keys';
+import type {
+  Activity,
+  ActivityContribution,
+  ActivityLoops,
+  LngLat,
+  LoopParams,
+} from '../core/types';
 import type { Settings, Units } from '../data/settings';
 import { SPORT_LABEL, SPORT_PLURAL, areaText, formatArea, shortLengthText } from './format';
 
@@ -62,7 +69,7 @@ export function explainRun(
       ? ' This route is the simplified preview Strava provides, so edges are approximate.'
       : '';
   const rules = settings.loopParams;
-  const offer = worthClosing(activity, loops);
+  const offer = worthClosing(activity, loops, rules);
 
   if (!loops.polygons.length) {
     // Ground the route did go round, but which is smaller than the smallest loop that counts.
@@ -159,19 +166,102 @@ export function explainRun(
  *
  * Ends within the finish setting are near each other by the user's own rule, and the offer stands
  * whenever the line adds ground. Beyond it the route has to look like a loop with a piece
- * missing, not like a way from A to B with a bend in it: the ground the line would add must be
- * at least half the square on the line, which is ground at least half as deep, on average, as
- * the line is long. Three sides of a block pass; a river bend, an L, half a circle do not.
+ * missing, not like a way from A to B with a bend in it. The piece that is missing is the part of
+ * the line that does not run back along the route: all of it for three sides of a block, the
+ * last 140 m for a lap of a park at the end of a street that stops 140 m short of the street. The
+ * ground the line would add must be at least two fifths of the square on that piece, which is
+ * ground at least two fifths as deep, on average, as the piece is long. (Half as deep is what is
+ * meant; the ground that counts is a few metres smaller all round than the block run round, and
+ * a third side may stop a little short.) Three sides of a block twice as long as it is deep
+ * pass; a river bend, an L, half a circle do not.
  */
-function worthClosing(activity: Activity, loops: ActivityLoops): boolean {
+function worthClosing(activity: Activity, loops: ActivityLoops, rules: LoopParams): boolean {
   if (activity.forceClose || !loops.unjoined || loops.bridge || loops.joins?.length) return false;
   const adds = loops.byHandM2 ?? 0;
   if (adds <= 0) return false;
-  return loops.unjoined !== 'far' || adds >= OPEN_LOOP_SHARE * loops.endGapM ** 2;
+  if (loops.unjoined !== 'far') return true;
+  const gap = loops.endGapM;
+  if (adds >= OPEN_LOOP_SHARE * gap ** 2) return true;
+  // Only now is the route itself looked at. "Along the route" is within half the narrowest width
+  // that counts: nothing between the line and the route can be ground there, so a strip of that
+  // width beside that part of the line is taken off what the line adds (a line at a slight angle
+  // to a street encloses a sliver, which is no loop).
+  const near = Math.max(rules.gapM, 20) / 2;
+  const along = gap * alongShare(activity, near);
+  const piece = gap - along;
+  return along > 0 && piece > 0 && adds - along * near >= OPEN_LOOP_SHARE * piece ** 2;
 }
 
-/** See `worthClosing`: the least a line beyond the finish setting must add, as a share of its square. */
-const OPEN_LOOP_SHARE = 0.5;
+/**
+ * See `worthClosing`: the least a line beyond the finish setting must add, as a share of the
+ * square on the missing piece.
+ */
+const OPEN_LOOP_SHARE = 0.4;
+
+/** Per track: the distance that counted as "along" when it was last asked for, and the answer. */
+const alongShares = new WeakMap<readonly string[], [nearM: number, share: number]>();
+
+/**
+ * The share of the straight line from finish to start that runs along the route: that has some
+ * of the route within `nearM` beside it. (A stretch of the route covers the piece of the line it
+ * lies beside, so a street that crosses the line covers next to nothing of it, and the two
+ * stretches that lead up to the line's ends cover only what they run along.) Tracks never change
+ * once stored, so the answer is kept per track.
+ */
+function alongShare(activity: Pick<Activity, 'track'>, nearM: number): number {
+  const known = alongShares.get(activity.track);
+  if (known && known[0] === nearM) return known[1];
+  const segments = unwrapLongitudes(decodeTrack(activity)).filter((s) => s.length > 0);
+  const start = segments[0]?.[0];
+  const last = segments[segments.length - 1];
+  const finish = last?.[last.length - 1];
+  let share = 0;
+  if (start && finish) {
+    const proj = makeLocalProjection(start);
+    const [fx, fy] = proj.toXY(finish);
+    const length = Math.hypot(fx, fy);
+    // Where a point is: how far along the line (from the start) and how far to the side of it.
+    const place = (p: LngLat): [along: number, aside: number] => {
+      const [x, y] = proj.toXY(p);
+      return [(x * fx + y * fy) / length, (y * fx - x * fy) / length];
+    };
+    const beside: [number, number][] = [];
+    for (const segment of length > 0 ? segments : []) {
+      let [t0, d0] = place(segment[0]!);
+      for (let i = 1; i < segment.length; i++) {
+        const [t1, d1] = place(segment[i]!);
+        // The part of this stretch that is within `nearM` of the line, as fractions of it.
+        let from = 0;
+        let to = Math.abs(d0) <= nearM ? 1 : -1;
+        if (d0 !== d1) {
+          const a = (-nearM - d0) / (d1 - d0);
+          const b = (nearM - d0) / (d1 - d0);
+          from = Math.max(0, Math.min(a, b));
+          to = Math.min(1, Math.max(a, b));
+        }
+        if (to > from) {
+          const a = t0 + from * (t1 - t0);
+          const b = t0 + to * (t1 - t0);
+          const lo = Math.max(0, Math.min(a, b));
+          const hi = Math.min(length, Math.max(a, b));
+          if (hi > lo) beside.push([lo, hi]);
+        }
+        [t0, d0] = [t1, d1];
+      }
+    }
+    beside.sort((a, b) => a[0] - b[0]);
+    let covered = 0;
+    let reach = 0;
+    for (const [lo, hi] of beside) {
+      if (hi <= reach) continue;
+      covered += hi - Math.max(lo, reach);
+      reach = hi;
+    }
+    if (length > 0) share = Math.min(1, covered / length);
+  }
+  alongShares.set(activity.track, [nearM, share]);
+  return share;
+}
 
 /**
  * Why finish and start were left apart, as the loop finder gives the reason. Nothing is worked
