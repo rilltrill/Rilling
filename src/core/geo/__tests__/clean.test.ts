@@ -541,6 +541,54 @@ describe('cleanTrack', () => {
       expect(far(shape(out).last, [0, SHORT])).toBeLessThan(5);
       expect(far(shape(out).first, [0, 0])).toBeLessThan(5);
     });
+
+    it('keeps a true last few seconds after the watch drew on past the corner for longer', () => {
+      // The watch draws on past the last corner for 55 s and finds the runner 18 s before they
+      // stop, 80 m short of the start. Then the same for 70 s, half a minute before a runner
+      // who comes all the way home stops. The seconds after the jump are fewer than the ones the
+      // watch was lost for, but they are somebody running for home, and a wrong fix does not.
+      for (const [drift, stop] of [
+        [55, SHORT],
+        [70, 0],
+      ] as const) {
+        const pts = densify(
+          [
+            [0, 0],
+            [1200, 0],
+            [1200, 300],
+            [0, 300],
+            [0, stop],
+          ],
+          3,
+        );
+        const corner = pts.findIndex(([x, y]) => x === 0 && y === 300);
+        for (let i = 1; i <= drift; i++) pts[corner + i] = [-3 * i, 300];
+        const out = clean(pts);
+        expect(out.segments.length, `${drift} s`).toBe(1);
+        expect(far(shape(out).last, [0, stop]), `${drift} s`).toBeLessThan(5);
+        expect(far(shape(out).first, [0, 0]), `${drift} s`).toBeLessThan(5);
+      }
+    });
+
+    it('does not take a wrong last position for a runner because it moved', () => {
+      // After the runner has stopped the position jumps 130 m off and slides 60 m towards the
+      // start in half a minute, at two thirds of the pace of the run. Running home is faster.
+      const door = sitting([0, SHORT], 5);
+      const slide = Array.from({ length: 30 }, (_, i): XY => [-125 + 1.9 * i, 40 - 0.61 * i]);
+      expectTheLap(clean([...lap(), ...door, ...slide]), 'slides');
+      // Or it sits there for ten seconds and then 76 m nearer the start for another ten: as far
+      // as a runner gets in that time, but not by running.
+      const twoPlaces = [...sitting([-130, 60], 10), ...sitting([-60, 30], 10)];
+      expectTheLap(clean([...lap(), ...door, ...twoPlaces]), 'two places');
+      // Or there are two samples of it five seconds and 22 m apart: a runner's speed, but two
+      // places show nothing of the way between them.
+      const before = [...lap(), ...door];
+      const sparse = timed(
+        [...before, [-80, -49], [-60, -40]],
+        [...before.map((_, i) => T0 + i), T0 + before.length, T0 + before.length + 5],
+      );
+      expectTheLap(cleanTrack([sparse], 'full', 'run'), 'two samples');
+    });
   });
 
   describe('a receiver that stops moving', () => {

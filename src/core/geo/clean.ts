@@ -106,6 +106,11 @@ const ANCHOR_SAMPLES = 150;
 const MAX_CORRECTION_M = 400;
 const MAX_CORRECTION_GAP_S = 15;
 /**
+ * A piece has to get this far, as the crow flies, before it can be said to have been going
+ * somewhere at a runner's speed (see `keptGoing`): a few times what a position shimmers by.
+ */
+const KEPT_GOING_M = 20;
+/**
  * On foot, a long way covered during a pause at well above the pace of the rest of the recording
  * is a lift (a tram with its waiting time is slower than a sprint, but not than this runner).
  */
@@ -729,6 +734,11 @@ interface DoubtfulEnds {
  *  - It brings the two ends of the recording nearer together. A run mostly ends where it began; a
  *    position that hung at the front door while the runner set off is where the run will end,
  *    and a wrong fix has no reason to be.
+ *
+ * The receiver is taken to have been lost for no longer than the doubtful piece lasts, with one
+ * exception: a piece at the very end that is itself somebody running on (see `keptGoing`). The
+ * watch drew straight on past the last corner for a minute and found the runner again a few
+ * seconds before they stopped: those seconds are short, but a wrong fix does not run for home.
  */
 function believed(
   before: Sample[],
@@ -739,10 +749,35 @@ function believed(
   const ends = doubtful.leading.get(before);
   const begins = doubtful.trailing.get(next);
   if (ends === undefined && begins === undefined) return true;
-  if (!ranOn(before, next, reachMps)) return false;
   if (ends !== undefined && !nearer(ends, before[0]!, next[0]!)) return false;
   if (begins !== undefined && !nearer(begins, lastOf(next), lastOf(before))) return false;
-  return true;
+  return ranOn(before, next, reachMps, begins !== undefined && keptGoing(next, reachMps));
+}
+
+/**
+ * Is this piece somebody on their way at a runner's speed? As the crow flies it gets somewhere
+ * (KEPT_GOING_M) at between half of `reachMps` and all of it, which on foot is from three quarters
+ * of the pace of the recording to one and a half times it, and halfway through its time it is
+ * about halfway there. A fix that sits in a wrong place does none of that, one that slides away
+ * is slower, and one that sits in two places is nowhere near halfway at half time.
+ */
+function keptGoing(piece: readonly Sample[], reachMps: number): boolean {
+  const first = piece[0]!;
+  const last = piece[piece.length - 1]!;
+  const span = last.t - first.t;
+  const way = haversineM(first.p, last.p);
+  if (!(span > 0) || way < KEPT_GOING_M) return false;
+  if (way < (reachMps / 2) * span || way > reachMps * span) return false;
+  let mid = 0;
+  while (piece[mid]!.t - first.t < span / 2) mid++;
+  const half = piece[mid]!;
+  const share = (half.t - first.t) / span;
+  // (Two samples, or a hole in the middle, show nothing of how it got there.)
+  if (share > 0.75) return false;
+  return (
+    Math.abs(haversineM(first.p, half.p) - share * way) <= way / 4 &&
+    Math.abs(haversineM(half.p, last.p) - (1 - share) * way) <= way / 4
+  );
 }
 
 /**
@@ -754,16 +789,21 @@ function believed(
  * seconds does not pass: nobody gets there, or back from there, that fast.
  *
  * The stretch the receiver is taken to have been lost for is the shorter story here too: it may
- * not outlast `next`.
+ * not outlast `next`, unless the caller has a reason to believe `next` anyway (`mayOutlast`).
  */
-function ranOn(before: readonly Sample[], next: readonly Sample[], reachMps: number): boolean {
+function ranOn(
+  before: readonly Sample[],
+  next: readonly Sample[],
+  reachMps: number,
+  mayOutlast = false,
+): boolean {
   const end = before[before.length - 1]!;
   const first = next[0]!;
   const nextSpan = next[next.length - 1]!.t - first.t;
   for (let k = before.length - 1; k >= 0; k--) {
     const from = before[k]!;
     const lost = end.t - from.t;
-    if (!(lost <= MAX_STRAY_S && lost <= nextSpan)) break;
+    if (!(lost <= MAX_STRAY_S && (mayOutlast || lost <= nextSpan))) break;
     if (haversineM(from.p, first.p) <= reachMps * (first.t - from.t)) return true;
   }
   return false;
