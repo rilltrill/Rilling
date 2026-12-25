@@ -891,7 +891,12 @@ describe('runs with loops', () => {
       expect(verdict.detail).not.toMatch(/all of it new/);
       // The rule behind it is quoted with the user's own "near misses" distance.
       expectAbout(lengthsIn(verdict.detail)[0], 25, 'gap rule');
-      expect(verdict.detail).toMatch(/street/);
+      expect(verdict.detail).toMatch(
+        /: gaps under \S+ (m|ft) wide, such as a street, are filled in\.$/,
+      );
+      // Nothing is said about ground held before: there may have been none (see the first run
+      // further down, whose own two loops lie a street apart).
+      expect(verdict.detail).not.toMatch(/held/);
       // The list shows everything gained, street included.
       expectAbout(areasIn(verdict.short)[0], 43_000, 'gain in the list');
     },
@@ -1050,9 +1055,7 @@ describe('runs with loops', () => {
         expect(verdict.canForceClose).toBe(true);
         expect(verdict.state).toBe(gained ? 'claimed' : 'held');
         expect(verdict.detail).toMatch(/ Start and finish, \S+ (m|ft) apart, were not joined: /);
-        expect(verdict.detail).toMatch(
-          / If the route went round more than this, you can close it by hand\.$/,
-        );
+        expect(verdict.detail).toMatch(/ If you went round more, you can close it by hand\.$/);
         const lengths = lengthsIn(verdict.detail.slice(verdict.detail.indexOf('Start and finish')));
         expectAbout(lengths[0], 260, `${units} gap`);
         expectAbout(lengths[1], 200, `${units} limit`);
@@ -1075,7 +1078,7 @@ describe('runs with loops', () => {
       );
       expect(short.canForceClose).toBe(true);
       expect(short.detail).toMatch(
-        / Start and finish, 150 m apart, were not joined: that is more than a quarter of the whole route\. If the route went round more than this, you can close it by hand\.$/,
+        / Start and finish, 150 m apart, were not joined: that is more than a quarter of the whole route\. If you went round more, you can close it by hand\.$/,
       );
 
       const corner = told(METRIC, {
@@ -1161,6 +1164,8 @@ describe('runs with loops', () => {
 
   it('never says "all of it new" about a loop that was partly held, across 600 random cases', () => {
     const r = rng(2026);
+    let nearlyAll = 0;
+    let twoFigures = 0;
     for (let i = 0; i < 600; i++) {
       const settings = r() < 0.5 ? METRIC : IMPERIAL;
       const areaM2 = 10 ** (3 + r() * 4.5);
@@ -1192,14 +1197,61 @@ describe('runs with loops', () => {
       expectAbout(areas[0], areaM2, `loop area (${what})`, step);
       if (held >= 0.01) {
         // At least 1 % was already held: claiming the whole loop as new would be false.
-        expect(verdict.detail, what).not.toMatch(/all of it new/);
-        expectAbout(areas[1], gained, `new ground (${what})`, step);
-        expect(areas[1]!, what).toBeLessThanOrEqual(areas[0]!);
+        expect(verdict.detail, what).not.toMatch(/(?<!nearly )all of it new/);
+        if (/, nearly all of it new ground\./.test(verdict.detail)) {
+          // Written out, the new ground would have read the same as the loop: one figure, then.
+          nearlyAll++;
+          expect(areas, what).toHaveLength(1);
+          expect(held, what).toBeLessThan(0.1);
+        } else {
+          expectAbout(areas[1], gained, `new ground (${what})`, step);
+          // Two figures side by side read as two different amounts.
+          expect(areas[1]!, what).toBeLessThan(areas[0]!);
+          twoFigures++;
+        }
       }
-      if (held === 0) expect(verdict.detail, what).toMatch(/all of it new ground/);
+      if (held === 0) expect(verdict.detail, what).toMatch(/[^y] all of it new ground/);
       // Nothing was joined up, so no street may be mentioned.
       expect(verdict.detail, what).not.toMatch(/street/);
     }
+    expect(nearlyAll).toBeGreaterThan(0);
+    expect(twoFigures).toBeGreaterThan(300);
+  });
+
+  it('does not put two figures side by side that read the same', () => {
+    // A 400 x 400 m lap with a 40 x 40 m corner already held: 159,982 m² and 158,435 m² both
+    // round to 0.16 km².
+    const activity = runOf();
+    const loops = loopsFor(activity, METRIC, { areaM2: 159_982 });
+    expect(explainRun(activity, loops, gain(activity, loops, 158_435), METRIC).detail).toBe(
+      'One loop around 0.16 km², nearly all of it new ground.',
+    );
+    // The same lap across a 12 m street from ground already held: 164,695 m² gained.
+    expect(explainRun(activity, loops, gain(activity, loops, 164_695), METRIC).detail).toBe(
+      'One loop around 0.16 km². It added a little more than that: gaps under 25 m wide, such as a street, are filled in.',
+    );
+    // Across a 20 m street the difference shows, and is shown.
+    expect(explainRun(activity, loops, gain(activity, loops, 167_718), METRIC).detail).toMatch(
+      /^One loop around 0\D16 km²\. It added 0\D17 km²: gaps under /,
+    );
+  });
+
+  it('writes two areas that are compared in one unit where that reads well', () => {
+    const told = (areaM2: number, gained: number, settings: Settings) => {
+      const activity = runOf();
+      const loops = loopsFor(activity, settings, { areaM2 });
+      return explainRun(activity, loops, gain(activity, loops, gained), settings).detail;
+    };
+    // Hectares and square metres: both in square metres.
+    expect(told(12_000, 3400, METRIC)).toMatch(/^One loop around 12,000 m²; 3,400 m² of that /);
+    // Square kilometres and hectares: both in hectares.
+    expect(told(160_000, 62_000, METRIC)).toMatch(/^One loop around 16\D0 ha; 6\D20 ha of that /);
+    expect(told(98_000, 104_000, METRIC)).toMatch(
+      /^One loop around 9\D80 ha\. It added 10\D4 ha: /,
+    );
+    expect(told(8000, 300, IMPERIAL)).toMatch(/^One loop around 86,111 ft²; 3,229 ft² of that /);
+    // A number too long to take in is worse than two units: 3.2 km² is not 3,200,000 m².
+    expect(told(3_200_000, 4000, METRIC)).toMatch(/^One loop around 3\D20 km²; 4,000 m² of that /);
   });
 });
 
@@ -1276,6 +1328,23 @@ describe('when the file did not say what kind of activity it was', () => {
         expect(
           explainRun(activity, loops, gain(activity, loops, gained), settings).detail,
         ).not.toMatch(/guess|does not say/i);
+      }
+    }
+  });
+
+  it('does not say what the file says: a type is also a guess when the file named another', () => {
+    // A file that says "run" but only ever moved at the speed of traffic is filed as a ride,
+    // marked as a guess. "The file does not say what kind of activity this was" is false of it.
+    for (const [, base] of BOTH) {
+      const settings = settingsFor('ride', base);
+      const ride = runOf({ sport: 'ride', sportGuessed: true });
+      const loops = loopsFor(ride, settings);
+      for (const gained of [0, 40_000]) {
+        const { detail } = explainRun(ride, loops, gain(ride, loops, gained), settings);
+        expect(detail).toMatch(
+          / The type "Ride" is a guess from the pace, which you can correct below\.$/,
+        );
+        expect(detail).not.toMatch(/file|does not say/);
       }
     }
   });
@@ -1369,6 +1438,11 @@ describe('every verdict, in both unit systems', () => {
     { name: 'ends far apart', activity: runOf(), loops: without(2345) },
     { name: 'ends 10 miles apart', activity: runOf({ distanceM: 16_500 }), loops: without(16_093) },
     { name: 'short horseshoe', activity: runOf({ distanceM: 420 }), loops: without(140) },
+    {
+      name: 'ends far apart, a bend',
+      activity: runOf(),
+      loops: (a, s) => noLoops(a, s, 2345, 0.1 * 2345 ** 2),
+    },
     { name: 'out and back', activity: runOf(), loops: without(6) },
     { name: 'closed by hand, no use', activity: runOf({ forceClose: true }), loops: without(800) },
     { name: 'nothing new', activity: runOf(), loops: withLoops({ count: 2 }), gained: 0 },
@@ -1408,8 +1482,34 @@ describe('every verdict, in both unit systems', () => {
     {
       name: 'closed by hand, worked',
       activity: runOf({ forceClose: true }),
-      loops: withLoops({ endGapM: 950, bridge: BRIDGE }),
+      loops: withLoops({ endGapM: 950, bridge: BRIDGE, byHandM2: 31_000 }),
       gained: 22_000,
+    },
+    {
+      name: 'closed by hand, nothing added',
+      activity: runOf({ forceClose: true }),
+      loops: withLoops({ endGapM: 260, bridge: BRIDGE, byHandM2: 0 }),
+      gained: 40_000,
+    },
+    {
+      name: 'loops and a street, ends left apart, type guessed',
+      activity: runOf({ sportGuessed: true }),
+      loops: withLoops({ count: 2, endGapM: 260, unjoined: 'far', byHandM2: 300_000 }),
+      gained: 43_000,
+    },
+    {
+      name: 'both ends joined to the route',
+      activity: runOf(),
+      loops: withLoops({
+        endGapM: 150,
+        unjoined: 'passed',
+        byHandM2: 0,
+        joins: [
+          { end: 'start', line: BRIDGE, lengthM: 31 },
+          { end: 'finish', line: BRIDGE, lengthM: 64 },
+        ],
+      }),
+      gained: 12_500,
     },
   ];
   const matrix = cases.flatMap((c) =>
@@ -1440,17 +1540,110 @@ describe('every verdict, in both unit systems', () => {
     expect(text, text).not.toMatch(units === 'metric' ? IMPERIAL_UNIT : METRIC_UNIT);
     // A "+" in the list means ground was gained, and only then.
     expect(verdict.short.startsWith('+')).toBe(verdict.state === 'claimed');
-    // Closing by hand is only ever offered for a run without loops that has not tried it yet.
-    if (verdict.canForceClose) {
-      expect(verdict.state).toBe('none');
-      expect(activity.forceClose).toBeFalsy();
-    }
+    // Closing by hand is only ever offered for a run that has not tried it yet.
+    if (verdict.canForceClose) expect(activity.forceClose).toBeFalsy();
     expect(/close it by hand/.test(verdict.detail)).toBe(verdict.canForceClose);
+    // No sentence sets feet against miles, or metres against kilometres.
+    const length = new RegExp(`${NUMBER}\\s(km|m|ft|mi)(?![a-z²])`, 'g');
+    for (const sentence of verdict.detail.split(/(?<=\.) /)) {
+      const written = new Set([...sentence.matchAll(length)].map((m) => m[1]));
+      expect(written.size, sentence).toBeLessThanOrEqual(1);
+    }
     // The preview note belongs to verdicts about geometry, on preview tracks only.
     const geometric = ['claimed', 'held', 'none'].includes(verdict.state);
     expect(/simplified preview/.test(verdict.detail)).toBe(trackDetail === 'summary' && geometric);
     // Asking again gives the same answer and changes nothing.
     expect(explainRun(activity, loops, contribution, settings)).toEqual(verdict);
+  });
+});
+
+describe('how long the card gets', () => {
+  const words = (text: string) => text.trim().split(/\s+/).length;
+  const off = (base: Settings): Settings => ({
+    ...base,
+    loopParams: { ...base.loopParams, finishSnapM: 0 },
+  });
+  // Everything that can be said about the two ends of a run with loops.
+  const ENDS: [string, Partial<ActivityLoops>, Partial<Activity>][] = [
+    ['nothing', { endGapM: 6 }, {}],
+    ['joined', { endGapM: 180, bridge: BRIDGE }, {}],
+    ['by hand', { endGapM: 950, bridge: BRIDGE, byHandM2: 31_000 }, { forceClose: true }],
+    ['by hand, nothing added', { endGapM: 260, bridge: BRIDGE, byHandM2: 0 }, { forceClose: true }],
+    ['finish joined', { joins: [{ end: 'finish', line: BRIDGE, lengthM: 64 }] }, {}],
+    [
+      'both joined',
+      {
+        joins: [
+          { end: 'start', line: BRIDGE, lengthM: 31 },
+          { end: 'finish', line: BRIDGE, lengthM: 64 },
+        ],
+      },
+      {},
+    ],
+    ['apart', { endGapM: 260, unjoined: 'far', byHandM2: 300_000 }, {}],
+    ['apart, long', { endGapM: 150, unjoined: 'long', byHandM2: 20_000 }, {}],
+    ['apart, passed', { endGapM: 150, unjoined: 'passed', wayRoundM: 480, byHandM2: 9000 }, {}],
+  ];
+
+  it('takes 55 words at most for the ground and the two ends, and a dozen or so for each note', () => {
+    let longest = 0;
+    for (const [, base] of BOTH) {
+      for (const settings of [base, off(base)]) {
+        for (const [name, patch, run] of ENDS) {
+          for (const count of [1, 3]) {
+            for (const gained of [0, 12_500, 40_000, 43_000]) {
+              const told = (more: Partial<Activity>) => {
+                const activity = runOf({ ...run, ...more });
+                const loops = loopsFor(activity, settings, { count, ...patch });
+                return explainRun(activity, loops, gain(activity, loops, gained), settings).detail;
+              };
+              const plain = told({});
+              expect(words(plain), `${name}: ${plain}`).toBeLessThanOrEqual(55);
+              longest = Math.max(longest, words(plain));
+              const noted = told({
+                trackDetail: 'summary',
+                sportGuessed: true,
+                sport: 'trail-run',
+              });
+              expect(words(noted) - words(plain), noted).toBeLessThanOrEqual(12 + 15);
+            }
+          }
+        }
+        // Without a loop: the reason, what little the route does go round, the offer.
+        for (const gap of [0, 150, 260, 2600]) {
+          for (const tooSmallM2 of [0, 420]) {
+            const activity = runOf({ distanceM: 500 });
+            const loops = {
+              ...noLoops(activity, settings, gap),
+              ...(tooSmallM2 ? { tooSmallM2 } : {}),
+            };
+            const { detail } = explainRun(activity, loops, undefined, settings);
+            expect(words(detail), detail).toBeLessThanOrEqual(55);
+            longest = Math.max(longest, words(detail));
+          }
+        }
+      }
+    }
+    // The bound is the longest there is, not a round number above it.
+    expect(longest).toBe(55);
+  });
+
+  it('says a block across a street from old ground, its ends left apart, in 46 words', () => {
+    // Once 68 words, and 91 with the note on a guessed type (now 60).
+    const told = (run: Partial<Activity>) => {
+      const activity = runOf(run);
+      const loops = loopsFor(activity, METRIC, {
+        endGapM: 230,
+        unjoined: 'far',
+        byHandM2: 60_000,
+      });
+      return explainRun(activity, loops, gain(activity, loops, 42_900), METRIC).detail;
+    };
+    expect(told({})).toBe(
+      'One loop around 4.00 ha. It added 4.29 ha: gaps under 25 m wide, such as a street, are filled in. Start and finish, 230 m apart, were not joined: the limit is 200 m. If you went round more, you can close it by hand.',
+    );
+    expect(words(told({}))).toBe(46);
+    expect(words(told({ sportGuessed: true }))).toBe(60);
   });
 });
 
@@ -1498,7 +1691,7 @@ describe('checked against the real loop finder', () => {
     expect(verdict.state).toBe('claimed');
     expect(contribution!.gainedM2).toBeGreaterThan(loops.areaM2 + 2000);
     expect(verdict.detail).toMatch(
-      /It added .* in all: the new ground inside, plus the street between it and ground you already held/,
+      /^One loop around 4\D00 ha\. It added 4\D2\d ha: gaps under 25 m wide, such as a street, are filled in\.$/,
     );
     const [around, total] = areasIn(verdict.detail);
     expectAbout(around, 40_000, 'loop');
@@ -1640,7 +1833,7 @@ describe('checked against the real loop finder', () => {
     expect(open.verdict.state).toBe('claimed');
     expect(open.verdict.canForceClose).toBe(true);
     expect(open.verdict.detail).toMatch(
-      /^One loop around 3\D00 ha, all of it new ground\. Start and finish, 260 m apart, were not joined: the limit is 200 m\. If the route went round more than this, you can close it by hand\.$/,
+      /^One loop around 3\D00 ha, all of it new ground\. Start and finish, 260 m apart, were not joined: the limit is 200 m\. If you went round more, you can close it by hand\.$/,
     );
 
     const closed = replay([imported('park', shape, { patch: { forceClose: true } })], METRIC);
@@ -1848,6 +2041,14 @@ describe('checked against the real loop finder', () => {
       expect(off.state).toBe('off');
       expect(off.detail).toMatch(/^Rides do not claim territory/);
       expect(off.detail).toMatch(/guessed from the pace; correct it below if it is wrong/);
+      // With rides switched on it claims ground, and the note does not pretend the file was
+      // silent: it said "run".
+      const on = replay([stated], { ...METRIC, countedSports: ['ride'] }).verdict;
+      expect(on.state).toBe('claimed');
+      expect(on.detail).toMatch(
+        / The type "Ride" is a guess from the pace, which you can correct below\.$/,
+      );
+      expect(on.detail).not.toMatch(/does not say/);
     });
   });
 

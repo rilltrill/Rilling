@@ -88,9 +88,11 @@ export function explainRun(
   }
 
   const n = loops.polygons.length;
-  // A ride mistaken for a run claims ground it should not; say so where it would matter.
+  // A ride mistaken for a run claims ground it should not; say so where it would matter. (The
+  // type is a guess both when the file names none and when it names one that no runner could
+  // have recorded, so nothing is said about what the file says.)
   const guessed = activity.sportGuessed
-    ? ` The file does not say what kind of activity this was: "${SPORT_LABEL[activity.sport]}" is a guess${
+    ? ` The type "${SPORT_LABEL[activity.sport]}" is a guess${
         activity.durationS ? ' from the pace' : ''
       }, which you can correct below.`
     : '';
@@ -114,17 +116,24 @@ export function explainRun(
   }
   const gained = contribution.gainedM2;
   const extra = gained - loops.areaM2;
-  const around = `${count} around ${areaText(loops.areaM2, u)}`;
   let what: string;
   if (extra > Math.max(50, loops.areaM2 * 0.01)) {
-    // Joining a loop to its neighbours also claims the sliver of street between them. How the
-    // gain splits between the two is not known here (part of the loop may have been held
-    // already), so only the total is stated.
-    what = `${around}. It added ${areaText(gained, u)} in all: the new ground inside, plus the street between it and ground you already held (gaps narrower than ${shortLengthText(rules.gapM, u)} are closed up).`;
+    // Territory closes up narrow gaps: between this run's loops and ground held before, between
+    // its own loops, in a notch of one loop. Which of these it was is not known here, and neither
+    // is how the gain splits between new ground inside the loops and the gaps (part of a loop
+    // may have been held already). So the total is stated, and the rule.
+    const [around, total] = areaPair(loops.areaM2, gained, u);
+    what = `${count} around ${around}. It added ${
+      total === around ? 'a little more than that' : total
+    }: gaps under ${shortLengthText(rules.gapM, u)} wide, such as a street, are filled in.`;
   } else if (gained >= loops.areaM2 * 0.995) {
-    what = `${around}, all of it new ground.`;
+    what = `${count} around ${areaText(loops.areaM2, u)}, all of it new ground.`;
   } else {
-    what = `${around}; ${areaText(gained, u)} of that was new ground.`;
+    const [around, fresh] = areaPair(loops.areaM2, gained, u);
+    what =
+      fresh === around
+        ? `${count} around ${around}, nearly all of it new ground.`
+        : `${count} around ${around}; ${fresh} of that was new ground.`;
   }
   return {
     state: 'claimed',
@@ -228,7 +237,7 @@ function endsText(
   // Left apart. Only worth a sentence with the offer: a run from one town to the next is not a
   // loop that failed to close, and neither is one whose ends a line would join to no effect.
   if (!offer) return '';
-  return ` ${apartText(loops, settings)} If the route went round more than this, you can close it by hand.`;
+  return ` ${apartText(loops, settings)} If you went round more, you can close it by hand.`;
 }
 
 /** The ground a route went round that is too small to count, against the size that would. */
