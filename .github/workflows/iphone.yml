@@ -28,7 +28,9 @@ name: iPhone app
 
 on:
   push:
-    branches: [main, 'claude/sleepy-cannon-*']
+    # main, and the branches a Claude Code session works on: with no Mac at hand, this check is
+    # the only place where a change to the app is tried on an iPhone before it is merged.
+    branches: [main, 'claude/**']
     paths:
       - 'ios/**'
       - 'native/**'

@@ -229,6 +229,8 @@ membership it lasts a year, or use TestFlight as below.
 The **iPhone app** workflow (`.github/workflows/iphone.yml`) builds the app on GitHub's Macs. It
 compiles the app, starts it in the iOS Simulator and has a test tap through it: Connect Apple
 Health, Apple's permission sheet, then territory from sample workouts read back out of Health.
+It runs for every change to the app that reaches `main` or a `claude/…` working branch, so a
+change is tried before it is merged.
 
 Three limits of that check:
 
