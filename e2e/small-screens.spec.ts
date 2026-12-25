@@ -383,7 +383,7 @@ test('on a phone held sideways the banner about new ground waits until the sheet
   await expect(banner).toHaveCount(0, { timeout: 8_000 });
 });
 
-test('in a low window on a computer the banner about new ground shows above the open panel, and has its time', async ({
+test('in a window on a computer between 441 and 520 px high the banner about new ground shows above the open panel, and has its time', async ({
   page,
 }) => {
   test.skip(isPhoneLayout(page), 'This is about a window on a computer');
@@ -405,6 +405,38 @@ test('in a low window on a computer the banner about new ground shows above the 
   // Its 14 seconds run while the panel is open, and then it goes.
   await expect(banner).toHaveCount(0, { timeout: 20_000 });
   await expect(panel).toBeVisible();
+});
+
+test('in a window on a computer as low as a phone held sideways the banner waits for the panel to be closed, as it does on the phone', async ({
+  page,
+}) => {
+  test.skip(isPhoneLayout(page), 'This is about a window on a computer');
+  // Up to 440 px high the layout is the low one on any device: the panel has the whole height,
+  // 234 px of it for its contents here. With the banner above it, 129 would be left.
+  await page.setViewportSize({ width: 1024, height: 400 });
+  await openApp(page);
+  await importFiles(page, [
+    gpxFile({ lat: 51.5, lon: -0.12, sizeM: 400, start: '2026-04-03T07:00:00Z' }),
+  ]);
+  await expect(subline(page)).toHaveText('1 loop from 1 run', { timeout: 30_000 });
+  await settled(page);
+  const panel = page.locator('.sheet');
+  await expect(panel.getByRole('heading', { name: 'Add runs', exact: true })).toBeVisible();
+  const banner = page.locator('.gain');
+  await expect(banner).toHaveCount(1);
+  await expect(banner).toBeHidden();
+  const body = await boxOf(panel.locator('.sheet-body'));
+  expect(body.bottom - body.top).toBeGreaterThanOrEqual(230);
+  // Longer than the banner lasts: where it cannot be seen its seconds do not run.
+  await page.waitForTimeout(15_000);
+  await expect(banner).toHaveCount(1);
+  await panel.getByRole('button', { name: 'Close', exact: true }).click();
+  await expect(banner).toBeVisible();
+  await expect(banner).toContainText('of new ground');
+  // Seen, it has its time and then goes as it does anywhere.
+  await page.waitForTimeout(10_000);
+  await expect(banner).toBeVisible();
+  await expect(banner).toHaveCount(0, { timeout: 8_000 });
 });
 
 // ------------------------------------------------------------------ the progress bar

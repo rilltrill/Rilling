@@ -650,10 +650,14 @@ code {
    card (the sheet came out 26 px high on a screen of 320). It gives way to them and is back when
    they are closed: its seconds do not run meanwhile (GainBanner.tsx, which names this condition
    too).
-   On touch screens only, which is what such a low screen is: a phone, small or held sideways. In
-   a low window on a computer the panel is left open for as long as the user likes, also when
-   runs have just been added through it, and the banner would not be seen at all. */
-@media (max-height: 520px) and (hover: none), (max-height: 520px) and (pointer: coarse) {
+   Up to 440 px high that goes for any screen: it is the low layout, in which the headline gives
+   way as well. From there to 520 px it goes for touch screens only, which is a small phone held
+   upright. In a window that high on a computer the banner stays, above the panel: the panel is
+   left open there for as long as the user likes, also when runs have just been added through it,
+   and the banner would not be seen until it was closed. */
+@media (max-height: 440px),
+  (max-height: 520px) and (hover: none),
+  (max-height: 520px) and (pointer: coarse) {
   .sheet-open .gain,
   .card-open .gain {
     display: none;
