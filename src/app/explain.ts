@@ -64,10 +64,7 @@ export function explainRun(
     return { state: 'pending', short: '…', detail: 'Looking for loops…', canForceClose: false };
   }
 
-  const preview =
-    activity.trackDetail === 'summary'
-      ? ' This route is the simplified preview Strava provides, so edges are approximate.'
-      : '';
+  const preview = sourceNote(activity);
   const rules = settings.loopParams;
   const offer = worthClosing(activity, loops, rules);
 
@@ -79,13 +76,14 @@ export function explainRun(
     // True when the two ends are the reason: what the route goes round on the way is an aside.
     let ends = false;
     if (activity.forceClose) {
+      const joined = activity.hiddenEnds ? 'its ends joined' : 'finish joined to start';
       why = small
-        ? `Even with finish joined to start, the route only goes round ${small}.`
-        : `Even with finish joined to start, ${nothing}.`;
+        ? `Even with ${joined}, the route only goes round ${small}.`
+        : `Even with ${joined}, ${nothing}.`;
     } else if (loops.unjoined && (loops.byHandM2 ?? 0) > 0) {
       // The ends were left apart, and a line between them would enclose ground: that is why
       // there is no loop. (Whether it is also worth offering is another matter: see worthClosing.)
-      why = apartText(loops, settings);
+      why = apartText(activity, loops, settings);
       ends = true;
     } else if (small) {
       why = `The route goes round ${small}.`;
@@ -264,26 +262,58 @@ function alongShare(activity: Pick<Activity, 'track'>, nearM: number): number {
 }
 
 /**
+ * A route as Strava gave it, in the words that are said last on the card: that it is a simplified
+ * preview, or, where Strava left the start or the finish of the run out of it (`hiddenEnds`),
+ * that it did and where they are to be had. A loop that closes in the part left out is found
+ * there, or made by closing the run by hand where that is offered. (In no more words than are
+ * said of a preview that has both its ends, so that the card of such a run is no longer.)
+ */
+function sourceNote(activity: Activity): string {
+  const preview = activity.trackDetail === 'summary';
+  const hidden = activity.hiddenEnds;
+  if (!hidden) {
+    return preview
+      ? ' This route is the simplified preview Strava provides, so edges are approximate.'
+      : '';
+  }
+  const [part, it] = hidden === 'both' ? ['the start and finish', 'both'] : [`the ${hidden}`, 'it'];
+  return ` Strava’s ${preview ? 'preview' : 'route'} lacks ${part}; your Strava export has ${it}.`;
+}
+
+/**
+ * What the two ends of the route are called. Of a route that came without its start or its
+ * finish the card knows the ends of the line, not where the run began and stopped.
+ */
+function endsOf(activity: Activity): string {
+  return activity.hiddenEnds ? 'the route’s ends' : 'finish and start';
+}
+
+/**
  * Why finish and start were left apart, as the loop finder gives the reason. Nothing is worked
  * out again here: `long` and `passed` are both the quarter rule, measured against the whole route
  * in one case and against the shorter way the route itself takes between the two in the other.
+ *
+ * A route that came without its start or its finish is not the whole route, so a quarter of it
+ * explains nothing: of such a route only the distance is given as a reason, where that is the
+ * reason. (What is missing, and what to do about it, is said by `sourceNote`.)
  */
-function apartText(loops: ActivityLoops, settings: Settings): string {
+function apartText(activity: Activity, loops: ActivityLoops, settings: Settings): string {
   const u = settings.units;
   const gap = loops.endGapM;
   const snap = settings.loopParams.finishSnapM;
+  const ends = activity.hiddenEnds ? 'The route’s ends' : 'Start and finish';
   if (loops.unjoined === 'far') {
     if (snap <= 0) {
-      return `Start and finish, ${shortLengthText(gap, u)} apart, were not joined: that is switched off (“Start and finish” in Settings).`;
+      return `${ends}, ${shortLengthText(gap, u)} apart, were not joined: that is switched off (“Start and finish” in Settings).`;
     }
     const pair = lengthPair(gap, snap, u);
     // So far apart that the limit would have to be written in another unit: it explains nothing.
-    if (!pair)
-      return `Start and finish are ${shortLengthText(gap, u)} apart, too far to be joined for you.`;
+    if (!pair) return `${ends} are ${shortLengthText(gap, u)} apart, too far to be joined for you.`;
     const [apart, limit] = pair;
-    return `Start and finish, ${apart === limit ? `just over ${apart}` : apart} apart, were not joined: the limit is ${limit}.`;
+    return `${ends}, ${apart === limit ? `just over ${apart}` : apart} apart, were not joined: the limit is ${limit}.`;
   }
-  return `Start and finish, ${shortLengthText(gap, u)} apart, were not joined: that is more than a quarter of ${
+  if (activity.hiddenEnds) return `${ends}, ${shortLengthText(gap, u)} apart, were not joined.`;
+  return `${ends}, ${shortLengthText(gap, u)} apart, were not joined: that is more than a quarter of ${
     loops.unjoined === 'long' ? 'the whole route' : 'the way between them along the route'
   }.`;
 }
@@ -302,6 +332,7 @@ function endsText(
 ): string {
   const u = settings.units;
   const gap = loops.endGapM;
+  const between = `between ${endsOf(activity)}`;
   // The map draws these lines broken into dashes, where they are long enough on screen for that:
   // a short one in a long run shows as a single stub until the map is moved in. So no more is
   // said than that the line is there.
@@ -317,14 +348,14 @@ function endsText(
       // the setting the line is there because it was asked for and for no other reason, and it
       // is the line that added nothing.
       if (line && gap <= settings.loopParams.finishSnapM)
-        return ' Finish and start are joined on the map; closing by hand is not needed.';
+        return ` ${activity.hiddenEnds ? 'The route’s ends' : 'Finish and start'} are joined on the map; closing by hand is not needed.`;
       return ' You closed this one by hand, but that added no ground to speak of.';
     }
     if (!line) return '';
-    return ` You closed this one by hand: the ${shortLengthText(gap, u)} between finish and start was joined with a straight line ${drawn}.`;
+    return ` You closed this one by hand: the ${shortLengthText(gap, u)} ${between} was joined with a straight line ${drawn}.`;
   }
   if (loops.bridge) {
-    return ` The ${shortLengthText(gap, u)} between finish and start was joined with a straight line ${drawn}.`;
+    return ` The ${shortLengthText(gap, u)} ${between} was joined with a straight line ${drawn}.`;
   }
   // A join goes straight on from its end to ground the route covers at another time, and is
   // never drawn from an end that already lies on such ground: the end did stop short of it.
@@ -346,7 +377,7 @@ function endsText(
   // Left apart. Only worth a sentence with the offer: a run from one town to the next is not a
   // loop that failed to close, and neither is one whose ends a line would join to no effect.
   if (!offer) return '';
-  return ` ${apartText(loops, settings)} If you went round more, you can close it by hand.`;
+  return ` ${apartText(activity, loops, settings)} If you went round more, you can close it by hand.`;
 }
 
 /** The ground a route went round that is too small to count, against the size that would. */
