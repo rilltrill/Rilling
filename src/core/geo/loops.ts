@@ -81,7 +81,11 @@ export interface LoopGeometry {
   endGapM: number;
   /** The finish-to-start line that was added to close the loop, if any. */
   bridge: [LngLat, LngLat] | null;
-  /** Why finish and start were left apart, when they were (and do not touch as it is). */
+  /**
+   * Why finish and start were left apart, when they were. Not set for ends that meet, or that are
+   * within the near-miss distance of each other and touch as they are; set for ends that near
+   * when a line between them would add ground all the same (they did not quite touch).
+   */
   unjoined?: Unjoined;
   /** With `passed`: how far it is from finish to start along the route itself, metres. */
   wayRoundM?: number;
@@ -645,6 +649,12 @@ interface Closing {
   /** The lines that are joins to ground covered at another time, in order. */
   joins: { end: 'finish' | 'start'; line: Line64 }[];
   unjoined?: Unjoined;
+  /**
+   * Why no line was drawn between two ends that are within the near-miss distance of each other.
+   * Such ends are expected to touch as they are; this is the reason to give if they turn out
+   * not to (see `findLoops`).
+   */
+  ifApart?: Unjoined;
   /** With `passed`: the way from finish to start along the route, in path units. */
   way?: number;
 }
@@ -693,7 +703,11 @@ interface Closing {
  *
  * Ends no further apart than the near-miss setting touch anyway. The line is still drawn between
  * them, because a straight edge is truer than the dent the ribbon would leave (and a very small
- * loop does not survive the dent).
+ * loop does not survive the dent). Where the line may not be drawn (the finish setting is lower
+ * still, or the route is too short for it), the ends are left to touch by themselves, which at
+ * the last metre or two of the near-miss distance they do not always do: `findLoops` looks at
+ * what came of it, and where a line would have made a difference it says that the ends were left
+ * apart, and why, as it does for ends further apart.
  */
 function closeEnds(
   paths: Paths64,
@@ -722,7 +736,8 @@ function closeEnds(
   // Ends no further apart than the near-miss setting count as touching, like any two parts of a
   // route. No line that short can cut a corner worth the name.
   if (endGap <= touching) {
-    return { lines: short && endGap <= snap ? [direct] : [], bridged: false, joins: [] };
+    if (short && endGap <= snap) return { lines: [direct], bridged: false, joins: [] };
+    return { lines: [], bridged: false, joins: [], ifApart: endGap > snap ? 'far' : 'long' };
   }
   if (endGap > snap) return { lines: [], bridged: false, joins: [], unjoined: 'far' };
   if (!short) return { lines: [], bridged: false, joins: [], unjoined: 'long' };
@@ -1008,7 +1023,7 @@ export function findLoops(
     line: toLine(line),
     lengthM: Math.hypot(line[1].x - line[0].x, line[1].y - line[0].y) / SCALE,
   }));
-  const unjoined = closing.unjoined;
+  let unjoined = closing.unjoined;
   const wayRound = closing.way !== undefined ? { wayRoundM: Math.round(closing.way / SCALE) } : {};
   // 1 + 2: ribbon, then keep only its outer contours (i.e. fill every hole). 3 to 5: see groundOf.
   const filled = ribbonOf(paths, d);
@@ -1064,7 +1079,7 @@ export function findLoops(
         ? 0
         : countedM2(tree, minAreaM2) -
           countedM2(groundOf(ribbonOf(route.concat(own.lines), d), d, w), minAreaM2);
-  } else if (unjoined) {
+  } else if (unjoined ?? closing.ifApart) {
     // A line that only runs along the route (back down the street the run went out on) encloses
     // nothing, and is told apart cheaply. For any other line the area steps are run once more,
     // on the ribbon with the line added.
@@ -1085,6 +1100,17 @@ export function findLoops(
         ) - countedM2(tree, minAreaM2);
     }
   }
+  // Less than the smallest patch that can count (a circle as wide as the narrowest ground that
+  // survives step 4) is an edge moving a little, not more ground.
+  if (byHandM2 !== undefined && byHandM2 < Math.PI * w * w) byHandM2 = 0;
+  if (closing.ifApart) {
+    // Ends within the near-miss distance of each other, and no line between them. Where a line
+    // would add ground all the same, they did not touch after all (or touch with a dent that
+    // cost the run a loop): they were left apart like any others. Otherwise there is nothing
+    // to say about them.
+    if (byHandM2) unjoined = closing.ifApart;
+    else byHandM2 = undefined;
+  }
 
   found.sort((a, b) => b.areaM2 - a.areaM2);
   return {
@@ -1097,10 +1123,6 @@ export function findLoops(
     ...wayRound,
     ...(found.length && joins.length ? { joins } : {}),
     ...(tooSmallM2 > 0 ? { tooSmallM2: Math.round(tooSmallM2) } : {}),
-    // Less than the smallest patch that can count (a circle as wide as the narrowest ground that
-    // survives step 4) is an edge moving a little, not more ground.
-    ...(byHandM2 !== undefined
-      ? { byHandM2: byHandM2 >= Math.PI * w * w ? Math.round(byHandM2) : 0 }
-      : {}),
+    ...(byHandM2 !== undefined ? { byHandM2: Math.round(byHandM2) } : {}),
   };
 }

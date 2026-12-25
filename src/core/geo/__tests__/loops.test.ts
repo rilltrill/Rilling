@@ -1540,6 +1540,53 @@ describe('findLoops: what closing by hand is worth', () => {
       expect(apart.byHandM2).toBeGreaterThan(1000);
     }
   });
+  it('says so when ends within the near-miss distance did not touch after all', () => {
+    const sum = (areas: number[]) => areas.reduce((a, b) => a + b, 0);
+    const lap = (short: number): LngLat[][] => [
+      place(
+        densify([
+          [0, 0],
+          [200, 0],
+          [200, 120],
+          [0, 120],
+          [0, short],
+        ]),
+        NYC,
+      ),
+    ];
+    // "Start and finish" below the 25 m of "Near misses": no line is drawn between ends that
+    // close to each other, they are left to touch. Stopped 24.5 m short they do not quite: the
+    // lap stays open, and the result says that the ends were left apart, and what a line between
+    // them would be worth.
+    for (const finishSnapM of [0, 20]) {
+      const open = findLoops(lap(24.5), { ...rules, finishSnapM });
+      expect(sum(open.areasM2), `${finishSnapM}`).toBe(0);
+      expect(open.endGapM, `${finishSnapM}`).toBeCloseTo(24.5, 0);
+      expect(open.unjoined, `${finishSnapM}`).toBe('far');
+      expect(open.bridge, `${finishSnapM}`).toBeNull();
+      expect(open.byHandM2! / 24000, `${finishSnapM}`).toBeCloseTo(1, 2);
+      // Closing it by hand does what the figure says.
+      const byHand = findLoops(lap(24.5), { ...rules, finishSnapM }, { forceClose: true });
+      expect(sum(byHand.areasM2) / open.byHandM2!, `${finishSnapM}`).toBeCloseTo(1, 2);
+      expect(byHand.unjoined, `${finishSnapM}`).toBeUndefined();
+      // Two metres nearer the ends do touch, the lap is there, and nothing is said about them:
+      // a line would only straighten the dent between them.
+      const closed = findLoops(lap(22.5), { ...rules, finishSnapM });
+      expect(sum(closed.areasM2), `${finishSnapM}`).toBeGreaterThan(23500);
+      expect(closed.unjoined, `${finishSnapM}`).toBeUndefined();
+      expect(closed.byHandM2, `${finishSnapM}`).toBeUndefined();
+    }
+    // With the finish setting above the near-miss distance the line is simply drawn.
+    const joined = findLoops(lap(24.5), rules);
+    expect(sum(joined.areasM2) / 24000).toBeCloseTo(1, 2);
+    expect(joined.unjoined).toBeUndefined();
+    expect(joined.byHandM2).toBeUndefined();
+    // The same at another near-miss setting: 10 m, stopped 9.6 m short.
+    const fine = findLoops(lap(9.6), { gapM: 10, finishSnapM: 0, minAreaM2: 1000 });
+    expect(sum(fine.areasM2)).toBe(0);
+    expect(fine.unjoined).toBe('far');
+    expect(fine.byHandM2! / 24000).toBeCloseTo(1, 2);
+  });
 });
 
 describe('findLoops: parameters', () => {

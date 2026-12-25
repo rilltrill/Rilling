@@ -185,8 +185,11 @@ export interface ActivityLoops {
   /** The straight line that was added from finish to start to close the loop, if one was. */
   bridge: [LngLat, LngLat] | null;
   /**
-   * Why finish and start were left apart, when they were and do not touch as it is. `far`: beyond
-   * the finish setting. `long`: the joining line would be more than a quarter of the route.
+   * Why finish and start were left apart, when they were. Not set for ends that meet, or that are
+   * within the near-miss distance of each other and touch as they are; set for ends that near
+   * when a line between them would add ground all the same (they did not quite touch, and
+   * `byHandM2` is then above 0). `far`: beyond the finish setting. `long`: the joining line would
+   * be more than a quarter of the route.
    * `passed`: the route itself already leads from one to the other by a short way (it came back
    * past its start, say), so the line would only have cut a corner.
    */
