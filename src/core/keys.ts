@@ -49,19 +49,23 @@ function trackHash(track: readonly string[]): string {
 /**
  * Identifies one (track, rules, algorithm) combination; cached loops are valid while it matches.
  * Whatever of a run the loop finder goes by is part of it: the route, whether the run was closed
- * by hand, and which of its ends are missing (a run that has them all keeps the key it had).
+ * by hand, which of its ends are missing and what is known of the missing part (a run that has
+ * them all keeps the key it had).
  */
 export function loopCacheKey(
-  activity: Pick<Activity, 'track' | 'forceClose' | 'hiddenEnds'>,
+  activity: Pick<Activity, 'track' | 'forceClose' | 'hiddenEnds' | 'hiddenPart'>,
   params: LoopParams,
 ): string {
+  const part = activity.hiddenEnds ? activity.hiddenPart : undefined;
   return [
     ENGINE_VERSION,
     params.gapM,
     params.finishSnapM,
     params.minAreaM2,
     activity.forceClose ? 'f' : '-',
-    ...(activity.hiddenEnds ? [activity.hiddenEnds] : []),
+    ...(activity.hiddenEnds
+      ? [part ? `${activity.hiddenEnds}~${part.endsApartM}~${part.wandersM}` : activity.hiddenEnds]
+      : []),
     trackHash(activity.track),
   ].join(':');
 }

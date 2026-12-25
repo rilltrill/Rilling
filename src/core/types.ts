@@ -56,6 +56,8 @@ export interface ParsedActivity {
   detail?: TrackDetail;
   /** Set when the route does not reach the start or the finish of the run (see `HiddenEnds`). */
   hiddenEnds?: HiddenEnds;
+  /** With `hiddenEnds`: what the source says of the missing part (see `HiddenPart`). */
+  hiddenPart?: HiddenPart;
 }
 
 export type TrackDetail = 'summary' | 'full';
@@ -66,6 +68,25 @@ export type TrackDetail = 'summary' | 'full';
  * line then begins or stops somewhere along the run, not where the runner did.
  */
 export type HiddenEnds = 'start' | 'finish' | 'both';
+
+/**
+ * What the source says of the part of a run that its route leaves out (see `HiddenEnds`), in
+ * whole metres. The loop finder goes by it when it decides whether a straight line between the
+ * two ends of the route can stand for that part: see `closeEnds` in `geo/loops.ts`.
+ */
+export interface HiddenPart {
+  /** From where the run began to where it stopped, as the source reports the two places. */
+  endsApartM: number;
+  /**
+   * How much longer the missing part is than it need be. The need: from the end of the route to
+   * where the run stopped, on to where it began, and from there to the beginning of the route,
+   * each as the crow flies. What there is: the distance the source reports, less the length of
+   * its route. A tenth of the distance is taken off first, which a reported distance and the
+   * length of a simplified line may differ by anyway. 0 when nothing is over, and when the
+   * source reports no distance.
+   */
+  wandersM: number;
+}
 
 /** A stored activity. `track` is the CLEANED route, one encoded polyline (precision 6) per segment. */
 export interface Activity {
@@ -121,10 +142,13 @@ export interface Activity {
   forceClose?: boolean;
   /**
    * Set when `track` does not reach the start or the finish of the run (see `HiddenEnds`). The
-   * loop finder joins no end of such a run to a street it seems to stop short of: see
-   * `closeEnds` in `geo/loops.ts`.
+   * loop finder joins no end of such a run to a street it seems to stop short of, and its two
+   * ends to each other only when a straight line can stand for what is missing: see `closeEnds`
+   * in `geo/loops.ts`.
    */
   hiddenEnds?: HiddenEnds;
+  /** With `hiddenEnds`: what the source says of the missing part (see `HiddenPart`). */
+  hiddenPart?: HiddenPart;
 }
 
 /** The few fields needed to recognise duplicates without shipping whole tracks around. */
@@ -198,8 +222,11 @@ export interface ActivityLoops {
    * and the line would have cut that corner); or part of the route is run there and back or lies
    * off the way round (a warm-up, a lap on the side), and the line would have stood in for too
    * much of the loop that is left.
+   * `hidden`: the route came without its start or its finish (`hiddenEnds` on the run), and a
+   * straight line between its two ends cannot stand for what is missing. See `closeEnds` in
+   * `geo/loops.ts`.
    */
-  unjoined?: 'far' | 'long' | 'passed';
+  unjoined?: 'far' | 'long' | 'passed' | 'hidden';
   /** With `passed`: how far it is from finish to start along the route itself, metres. */
   wayRoundM?: number;
   /**
@@ -220,6 +247,9 @@ export interface ActivityLoops {
    * less than the smallest patch that could count as ground on its own (about 530 m² with a 25 m
    * gap), or a line that only runs back along the route. Absent in every other case (the ends
    * meet or touch, or the line between them was drawn without being asked for).
+   *
+   * On a run that came without its start or its finish, closing by hand also draws the lines to
+   * a street that such a run does not get by itself, and this is what all of them are worth.
    */
   byHandM2?: number;
 }

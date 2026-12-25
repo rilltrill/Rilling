@@ -646,6 +646,55 @@ describe('a run the user deleted', () => {
       }
     });
 
+    it('remembers what is known of the missing part of a route', async () => {
+      // The loop finder goes by it, so a run must come back with it to come back the same.
+      const hiddenPart = { endsApartM: 12, wandersM: 340 };
+      await sync([{ ...listed('14000000001', 0), hiddenEnds: 'both', hiddenPart }]);
+      const { cachedAt: _, ...run } = store.getState().activities[0]!;
+      expect(run.hiddenPart).toEqual(hiddenPart);
+      const { loops, settings } = store.getState();
+      expect(loops.get(run.id)!.key).toBe(loopCacheKey(run, settings.loopParams));
+      expect(loops.get(run.id)!.key).toContain(':both~12~340:');
+      await actions.deleteEverything();
+      await actions.restoreBackup(backup({ activities: [JSON.parse(JSON.stringify(run))] }));
+      await actions.territorySettled();
+      const [restored] = store.getState().activities;
+      expect(restored!.hiddenPart).toEqual(hiddenPart);
+      expect(store.getState().loops.get(restored!.id)!.key).toBe(
+        loopCacheKey(run, settings.loopParams),
+      );
+      // It goes with the missing ends, or not at all.
+      const { hiddenEnds: __, ...whole } = run;
+      await actions.deleteEverything();
+      await actions.restoreBackup(backup({ activities: [whole] }));
+      expect(store.getState().activities[0]).not.toHaveProperty('hiddenPart');
+      // Nonsense in the field is dropped, not stored: the run then says nothing of the part.
+      for (const part of [
+        'far',
+        7,
+        null,
+        [12, 340],
+        {},
+        { endsApartM: 12 },
+        { endsApartM: -1, wandersM: 0 },
+        { endsApartM: 1.5, wandersM: 0 },
+        { endsApartM: 12, wandersM: '340' },
+        { endsApartM: 12, wandersM: Infinity },
+      ]) {
+        await actions.deleteEverything();
+        await actions.restoreBackup(backup({ activities: [{ ...run, hiddenPart: part }] }));
+        const [kept] = store.getState().activities;
+        expect(kept!.hiddenEnds).toBe('both');
+        expect(kept).not.toHaveProperty('hiddenPart');
+      }
+      // Nothing else comes in with it.
+      await actions.deleteEverything();
+      await actions.restoreBackup(
+        backup({ activities: [{ ...run, hiddenPart: { ...hiddenPart, extra: 'x' } }] }),
+      );
+      expect(store.getState().activities[0]!.hiddenPart).toEqual(hiddenPart);
+    });
+
     it('carries the deletion to the device it is restored on', async () => {
       await actions.restoreBackup(
         backup({

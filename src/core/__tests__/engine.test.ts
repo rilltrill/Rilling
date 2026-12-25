@@ -343,6 +343,14 @@ describe('ingestActivity', () => {
     for (const hiddenEnds of ['start', 'finish', 'both'] as const) {
       expect(ingestActivity(parsed({ hiddenEnds }), 'strava', NOW)!.hiddenEnds).toBe(hiddenEnds);
     }
+    // What the source says of the missing part goes with it, and with nothing else.
+    const hiddenPart = { endsApartM: 12, wandersM: 340 };
+    const kept = ingestActivity(parsed({ hiddenEnds: 'both', hiddenPart }), 'strava', NOW)!;
+    expect(kept.hiddenPart).toEqual(hiddenPart);
+    expect(ingestActivity(parsed({ hiddenEnds: 'both' }), 'strava', NOW)).not.toHaveProperty(
+      'hiddenPart',
+    );
+    expect(ingestActivity(parsed({ hiddenPart }), 'strava', NOW)).not.toHaveProperty('hiddenPart');
   });
 
   it('returns null without a usable route', () => {
@@ -401,6 +409,67 @@ describe('computeLoops', () => {
     expect(loopCacheKey(a, DEFAULT_LOOP_PARAMS)).toBe(
       `${ENGINE_VERSION}:25:200:1000:-:${hashString(a.track.join('|'))}`,
     );
+    // What is known of the missing part decides whether the two ends are joined: it is in the
+    // key as well, and only on a run that has an end missing.
+    const parts = [undefined, [0, 0], [0, 1], [1, 0], [250, 0], [0, 250]].map((part) =>
+      loopCacheKey(
+        {
+          ...missing,
+          ...(part ? { hiddenPart: { endsApartM: part[0]!, wandersM: part[1]! } } : {}),
+        },
+        DEFAULT_LOOP_PARAMS,
+      ),
+    );
+    expect(new Set(parts).size).toBe(6);
+    expect(parts[4]).toBe(
+      `${ENGINE_VERSION}:25:200:1000:-:both~250~0:${hashString(missing.track.join('|'))}`,
+    );
+    expect(parts[0]).toBe(
+      `${ENGINE_VERSION}:25:200:1000:-:both:${hashString(missing.track.join('|'))}`,
+    );
+    expect(
+      loopCacheKey({ ...a, hiddenPart: { endsApartM: 250, wandersM: 0 } }, DEFAULT_LOOP_PARAMS),
+    ).toBe(loopCacheKey(a, DEFAULT_LOOP_PARAMS));
+  });
+
+  it('tells the loop finder what is known of the missing part', () => {
+    // A zigzag up a hill and the same way down, of which Strava shows the way up from the end
+    // of the first leg and a few metres of the way down (see the loop finder's own tests). The
+    // two ends of the line are 157 m apart, and joining them fences in the top of the hill.
+    const hill: XY[] = [
+      [0, 0],
+      [594, -127],
+      [611, -51],
+      [16, 77],
+      [33, 153],
+      [627, 26],
+    ];
+    const run = trimmed([...hill, ...hill.slice(0, -1).reverse()], 0, 20);
+    const line = trimmed(run, 605, 1935);
+    const listed = { segments: [raw(densify(line, 3))], sport: 'run' as const };
+    const blind = computeLoops(
+      ingestActivity({ ...listed, hiddenEnds: 'both' }, 'strava', NOW)!,
+      DEFAULT_LOOP_PARAMS,
+    );
+    expect(blind.bridge).not.toBeNull();
+    expect(blind.areaM2).toBeGreaterThan(45_000);
+    // 2,540 m of the run are missing where 1,220 m would do.
+    const a = ingestActivity(
+      { ...listed, hiddenEnds: 'both', hiddenPart: { endsApartM: 20, wandersM: 937 } },
+      'strava',
+      NOW,
+    )!;
+    const found = computeLoops(a, DEFAULT_LOOP_PARAMS);
+    expect(found).toMatchObject({ areaM2: 0, polygons: [], bridge: null, unjoined: 'hidden' });
+    expect(found.byHandM2! / blind.areaM2).toBeCloseTo(1, 2);
+    expect(found.key).not.toBe(blind.key);
+    // The same once the run was stored and read again.
+    const copy = JSON.parse(JSON.stringify(a)) as Activity;
+    expect(computeLoops(copy, DEFAULT_LOOP_PARAMS)).toEqual(found);
+    // Closed by hand, the two ends are joined all the same.
+    const byHand = computeLoops({ ...a, forceClose: true }, DEFAULT_LOOP_PARAMS);
+    expect(byHand.bridge).not.toBeNull();
+    expect(byHand.areaM2 / blind.areaM2).toBeCloseTo(1, 3);
   });
 
   it('tells the loop finder which ends of the route are missing', () => {
@@ -427,8 +496,13 @@ describe('computeLoops', () => {
     for (const hiddenEnds of ['start', 'finish', 'both'] as const) {
       const a = ingestActivity({ segments, sport: 'run', hiddenEnds }, 'strava', NOW)!;
       const found = computeLoops(a, DEFAULT_LOOP_PARAMS);
-      expect(found).toMatchObject({ areaM2: 0, polygons: [], unjoined: 'passed', byHandM2: 0 });
+      expect(found).toMatchObject({ areaM2: 0, polygons: [], unjoined: 'passed' });
       expect(found.joins).toBeUndefined();
+      // Closing it by hand would draw the line the whole run got, and is worth as much.
+      expect(found.byHandM2! / whole.areaM2).toBeCloseTo(1, 2);
+      const closed = computeLoops({ ...a, forceClose: true }, DEFAULT_LOOP_PARAMS);
+      expect(closed.joins?.length).toBe(1);
+      expect(closed.areaM2 / whole.areaM2).toBeCloseTo(1, 3);
       // The same once the run was stored and read again.
       const copy = JSON.parse(JSON.stringify(a)) as Activity;
       expect(computeLoops(copy, DEFAULT_LOOP_PARAMS)).toEqual(found);

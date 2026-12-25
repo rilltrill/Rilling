@@ -108,11 +108,19 @@ to it. Things to know first:
   when you deleted it. (One deleted as a file or as a workout from Apple Health stays away.)
 - **A start or finish that Strava hides is left open.** With a privacy zone around your home,
   Strava's preview stops short of it, and Rilling does not guess the missing part. The two ends
-  of the preview are joined to each other when they are near enough (the rule for a finish near
-  the start, above). Neither is joined to a street it seems to stop short of: it stops where
-  Strava cut it, not where you did. Otherwise a loop that closes in the hidden part claims
-  nothing until you press **Close the loop** on the run's card, or import the export, whose
-  files hold the whole route.
+  of the preview are joined to each other when they are near enough (the rules for a finish
+  near the start, above) and a straight line can stand for what is missing between them. It
+  cannot when the run itself stopped more than 200 m from where it began, when the preview is
+  cut on a street it passes a second time (what is missing most likely goes on along that
+  street), or when the distance Strava gives for the run leaves much more missing than the way
+  from one end to the other needs. When either end is missing, neither end is joined to a
+  street it seems to stop short of, because the stretch that would show what it stands on may
+  be the missing one. A loop left open in one of these ways claims nothing unless **Close the
+  loop**, where the run's card offers it, closes it, or you import the export, whose files hold
+  the whole route. (Closing such a run by hand joins the two ends of the preview, and an end
+  to a street it stops just short of as well, where a whole run would have been joined to it.)
+  An end is taken as hidden when the preview stops 20 m or more from where Strava says the run
+  began or ended; closer than that it counts as the run's own.
 - **The title you gave a run on Strava goes with the synced copy.** When the same run also comes
   from a file or from Apple Health, that permanent copy takes its place under a plain name
   ("Morning run"), because nothing fetched from Strava may be kept beyond the week.

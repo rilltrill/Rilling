@@ -653,9 +653,11 @@ export async function syncStrava(options: { quiet?: boolean } = {}): Promise<voi
  * own rules; and one that claims no ground whatever its loops (the user took it out of the
  * count, or its kind of activity is switched off).
  *
- * The loop finder joins the two ends of such a run to each other when they are near enough, and
- * neither of them to a street it seems to stop short of (see `closeEnds` in core/geo/loops.ts):
- * a run that a line to a street would have closed, had it come whole, is left open and counted.
+ * The loop finder joins the two ends of such a run to each other when they are near enough and
+ * a straight line can stand for what is missing, and neither of them to a street it seems to
+ * stop short of (see `closeEnds` in core/geo/loops.ts). A run that a line to a street would have
+ * closed, had it come whole, is left open and counted; so is one whose two ends are near each
+ * other with more missing between them than a line can stand for.
  */
 function leftOpen(hiddenEnds: ReadonlySet<string>): number {
   if (!hiddenEnds.size) return 0;
