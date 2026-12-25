@@ -1,7 +1,7 @@
 import { loopCacheKey } from '../core/keys';
 import type { Activity, ActivityContribution, ActivityLoops } from '../core/types';
-import type { Settings } from '../data/settings';
-import { SPORT_LABEL, SPORT_PLURAL, areaText, shortLengthText } from './format';
+import type { Settings, Units } from '../data/settings';
+import { SPORT_LABEL, SPORT_PLURAL, areaText, formatArea, shortLengthText } from './format';
 
 /** What a run did for the territory, in words. The point of this app is never to leave that a mystery. */
 export interface Verdict {
@@ -26,7 +26,7 @@ export function explainRun(
     return {
       state: 'off',
       short: 'Not counted',
-      detail: 'You set this run aside, so it claims no territory.',
+      detail: 'You set this one aside, so it claims no territory.',
       canForceClose: false,
     };
   }
@@ -53,41 +53,32 @@ export function explainRun(
     activity.trackDetail === 'summary'
       ? ' This route is the simplified preview Strava provides, so edges are approximate.'
       : '';
+  const rules = settings.loopParams;
+  const offer = worthClosing(activity, loops);
 
   if (!loops.polygons.length) {
-    const rules = settings.loopParams;
-    const gap = loops.endGapM;
     // Ground the route did go round, but which is smaller than the smallest loop that counts.
-    const small = loops.tooSmallM2
-      ? `${areaText(loops.tooSmallM2, u)}, and loops smaller than ${areaText(rules.minAreaM2, u)} are left out (“Smallest loop” in Settings)`
-      : '';
-    // Whether to offer closing by hand, and whether the two ends are the reason there is no loop:
-    // they are when a line between them would enclose ground (see `worthClosing`).
-    const offer = worthClosing(activity, loops);
-    const ends = !!loops.unjoined && (loops.byHandM2 ?? 0) > 0;
+    const small = loops.tooSmallM2 ? smallText(loops.tooSmallM2, rules.minAreaM2, u) : '';
+    const nothing = `the route never goes all the way round ${narrowText(rules.gapM, u)}`;
     let why: string;
+    // True when the two ends are the reason: what the route goes round on the way is an aside.
+    let ends = false;
     if (activity.forceClose) {
       why = small
         ? `Even with finish joined to start, the route only goes round ${small}.`
-        : 'Even with finish joined to start, the route encloses no ground wider than a street.';
-    } else if (ends && loops.unjoined === 'far') {
-      // The loop finder says why it left the two ends apart; the reason is not worked out again
-      // here, where only the distance the source reported would be at hand.
-      why =
-        rules.finishSnapM > 0
-          ? `You finished ${overText(gap, rules.finishSnapM, u)} from where you started; a loop closes when that gap is ${shortLengthText(rules.finishSnapM, u)} or less.`
-          : `You finished ${shortLengthText(gap, u)} from where you started, and joining finish to start is switched off (“Start and finish” in Settings is at zero).`;
-    } else if (ends && loops.unjoined === 'long') {
-      why = `Start and finish are ${shortLengthText(gap, u)} apart, which is too much of a run this short to call it a closed loop.`;
-    } else if (ends) {
-      why = `Start and finish are ${shortLengthText(gap, u)} apart, but ${wayRound(loops, u)}: a line between them would cut a corner, not close a loop.`;
+        : `Even with finish joined to start, ${nothing}.`;
+    } else if (loops.unjoined && (loops.byHandM2 ?? 0) > 0) {
+      // The ends were left apart, and a line between them would enclose ground: that is why
+      // there is no loop. (Whether it is also worth offering is another matter: see worthClosing.)
+      why = apartText(loops, settings);
+      ends = true;
     } else if (small) {
       why = `The route goes round ${small}.`;
     } else {
-      why =
-        'The route never goes all the way round anything wider than a street: out and back along the same streets encloses no ground.';
+      // Also where the ends were left apart: a line between them would enclose nothing either.
+      why = `${nothing[0]!.toUpperCase()}${nothing.slice(1)}.`;
     }
-    if (ends && !activity.forceClose && small) why += ` On the way it goes round ${small}.`;
+    if (ends && small) why += ` On the way the route goes round ${small}.`;
     return {
       state: 'none',
       short: 'No loop',
@@ -103,8 +94,7 @@ export function explainRun(
         activity.durationS ? ' from the pace' : ''
       }, which you can correct below.`
     : '';
-  const ends = endsText(activity, loops, settings);
-  const closed = ends.text;
+  const closed = endsText(activity, loops, settings, offer);
   if (!contribution) {
     return {
       state: 'pending',
@@ -113,23 +103,24 @@ export function explainRun(
       canForceClose: false,
     };
   }
+  const count = n === 1 ? 'One loop' : `${n} loops`;
   if (contribution.gainedM2 <= 0) {
     return {
       state: 'held',
       short: 'Nothing new',
-      detail: `${n === 1 ? 'One loop' : `${n} loops`} around ${areaText(loops.areaM2, u)}, all of it ground you already held.${closed}${preview}${guessed}`,
-      canForceClose: ends.offer,
+      detail: `${count} around ${areaText(loops.areaM2, u)}, all of it ground you already held.${closed}${preview}${guessed}`,
+      canForceClose: offer,
     };
   }
-  const around = `${n === 1 ? 'One loop' : `${n} loops`} around ${areaText(loops.areaM2, u)}`;
   const gained = contribution.gainedM2;
   const extra = gained - loops.areaM2;
+  const around = `${count} around ${areaText(loops.areaM2, u)}`;
   let what: string;
   if (extra > Math.max(50, loops.areaM2 * 0.01)) {
     // Joining a loop to its neighbours also claims the sliver of street between them. How the
     // gain splits between the two is not known here (part of the loop may have been held
     // already), so only the total is stated.
-    what = `${around}. It added ${areaText(gained, u)} in all: the new ground inside, plus the street between it and ground you already held (gaps narrower than ${shortLengthText(settings.loopParams.gapM, u)} are closed up).`;
+    what = `${around}. It added ${areaText(gained, u)} in all: the new ground inside, plus the street between it and ground you already held (gaps narrower than ${shortLengthText(rules.gapM, u)} are closed up).`;
   } else if (gained >= loops.areaM2 * 0.995) {
     what = `${around}, all of it new ground.`;
   } else {
@@ -139,7 +130,7 @@ export function explainRun(
     state: 'claimed',
     short: `+${areaText(gained, u)}`,
     detail: `${what}${closed}${preview}${guessed}`,
-    canForceClose: ends.offer,
+    canForceClose: offer,
   };
 }
 
@@ -165,10 +156,29 @@ function worthClosing(activity: Activity, loops: ActivityLoops): boolean {
 /** See `worthClosing`: the least a line beyond the finish setting must add, as a share of its square. */
 const OPEN_LOOP_SHARE = 0.5;
 
-function wayRound(loops: ActivityLoops, u: Settings['units']): string {
-  return loops.wayRoundM === undefined
-    ? 'the route itself already leads from one to the other by a short way'
-    : `the route itself leads from one to the other in about ${shortLengthText(loops.wayRoundM, u)}`;
+/**
+ * Why finish and start were left apart, as the loop finder gives the reason. Nothing is worked
+ * out again here: `long` and `passed` are both the quarter rule, measured against the whole route
+ * in one case and against the shorter way the route itself takes between the two in the other.
+ */
+function apartText(loops: ActivityLoops, settings: Settings): string {
+  const u = settings.units;
+  const gap = loops.endGapM;
+  const snap = settings.loopParams.finishSnapM;
+  if (loops.unjoined === 'far') {
+    if (snap <= 0) {
+      return `Start and finish, ${shortLengthText(gap, u)} apart, were not joined: that is switched off (“Start and finish” in Settings).`;
+    }
+    const pair = lengthPair(gap, snap, u);
+    // So far apart that the limit would have to be written in another unit: it explains nothing.
+    if (!pair)
+      return `Start and finish are ${shortLengthText(gap, u)} apart, too far to be joined for you.`;
+    const [apart, limit] = pair;
+    return `Start and finish, ${apart === limit ? `just over ${apart}` : apart} apart, were not joined: the limit is ${limit}.`;
+  }
+  return `Start and finish, ${shortLengthText(gap, u)} apart, were not joined: that is more than a quarter of ${
+    loops.unjoined === 'long' ? 'the whole route' : 'the way between them along the route'
+  }.`;
 }
 
 /**
@@ -181,83 +191,107 @@ function endsText(
   activity: Activity,
   loops: ActivityLoops,
   settings: Settings,
-): { text: string; offer: boolean } {
+  offer: boolean,
+): string {
   const u = settings.units;
-  const rules = settings.loopParams;
   const gap = loops.endGapM;
   const dashed = '(dashed on the map)';
   if (activity.forceClose) {
     // The line is there because the user asked for it. What it is worth is said of the asking,
     // not of the line: the same line may be one that would have been drawn anyway.
-    if (loops.byHandM2 === 0) {
-      return {
-        text: ' You closed this one by hand, but that added no ground to speak of.',
-        offer: false,
-      };
-    }
+    if (loops.byHandM2 === 0)
+      return ' You closed this one by hand, but that added no ground to speak of.';
     // Closed by hand over next to nothing: there is no line to speak of.
-    if (!loops.bridge || gap < 0.5) return { text: '', offer: false };
-    return {
-      text: ` You closed this one by hand: the ${shortLengthText(gap, u)} between finish and start are joined with a straight line ${dashed}.`,
-      offer: false,
-    };
+    if (!loops.bridge || gap < 0.5) return '';
+    return ` You closed this one by hand: the ${shortLengthText(gap, u)} between finish and start was joined with a straight line ${dashed}.`;
   }
   if (loops.bridge) {
-    return {
-      text:
-        gap < 0.5
-          ? ''
-          : ` The ${shortLengthText(gap, u)} between finish and start was joined with a straight line ${dashed}.`,
-      offer: false,
-    };
+    return ` The ${shortLengthText(gap, u)} between finish and start was joined with a straight line ${dashed}.`;
   }
+  // A join goes straight on from its end to ground the route covers at another time, and is
+  // never drawn from an end that already lies on such ground: the end did stop short of it.
   const finish = loops.joins?.find((j) => j.end === 'finish');
   const start = loops.joins?.find((j) => j.end === 'start');
   if (finish && start) {
-    return {
-      text: ` The recording starts ${shortLengthText(start.lengthM, u)} from ground you covered later and stops ${shortLengthText(finish.lengthM, u)} short of ground you had already covered; both gaps were joined with straight lines ${dashed}.`,
-      offer: false,
-    };
+    const [first, last] = lengthPair(start.lengthM, finish.lengthM, u) ?? [
+      shortLengthText(start.lengthM, u),
+      shortLengthText(finish.lengthM, u),
+    ];
+    return ` The recording starts ${first} from ground you covered later and stops ${last} short of ground you had already covered; both gaps were joined with straight lines ${dashed}.`;
   }
   if (finish) {
-    return {
-      text: ` You stopped ${shortLengthText(finish.lengthM, u)} short of ground you had already covered; that gap was joined with a straight line ${dashed}.`,
-      offer: false,
-    };
+    return ` You stopped ${shortLengthText(finish.lengthM, u)} short of ground you had already covered; that gap was joined with a straight line ${dashed}.`;
   }
   if (start) {
-    return {
-      text: ` The recording starts ${shortLengthText(start.lengthM, u)} from ground you covered later; that gap was joined with a straight line ${dashed}.`,
-      offer: false,
-    };
+    return ` The recording starts ${shortLengthText(start.lengthM, u)} from ground you covered later; that gap was joined with a straight line ${dashed}.`;
   }
   // Left apart. Only worth a sentence with the offer: a run from one town to the next is not a
   // loop that failed to close, and neither is one whose ends a line would join to no effect.
-  if (!worthClosing(activity, loops)) return { text: '', offer: false };
-  const hint = 'If the run went round more than this, you can close it by hand.';
-  if (loops.unjoined === 'far') {
-    return {
-      text:
-        rules.finishSnapM > 0
-          ? ` Finish and start were left apart: they are ${overText(gap, rules.finishSnapM, u)} from each other, and are joined at ${shortLengthText(rules.finishSnapM, u)} or less. ${hint}`
-          : ` Finish and start, ${shortLengthText(gap, u)} from each other, were left apart: joining them is switched off (“Start and finish” in Settings is at zero). ${hint}`,
-      offer: true,
-    };
-  }
-  if (loops.unjoined === 'long') {
-    return {
-      text: ` Finish and start were left apart: they are ${shortLengthText(gap, u)} from each other, which is too much of a run this short. ${hint}`,
-      offer: true,
-    };
-  }
-  return {
-    text: ` Finish and start, ${shortLengthText(gap, u)} from each other, were left apart: ${wayRound(loops, u)}, so a line between them would cut a corner. ${hint}`,
-    offer: true,
-  };
+  if (!offer) return '';
+  return ` ${apartText(loops, settings)} If the route went round more than this, you can close it by hand.`;
 }
 
-/** A length that exceeds `limit`, written so that it also reads as more than the limit. */
-function overText(m: number, limit: number, units: Settings['units']): string {
-  const text = shortLengthText(m, units);
-  return text === shortLengthText(limit, units) ? `just over ${text}` : text;
+/** The ground a route went round that is too small to count, against the size that would. */
+function smallText(tooSmallM2: number, minAreaM2: number, u: Units): string {
+  const [found, least] = areaPair(tooSmallM2, minAreaM2, u);
+  // Written out, the two can read the same: 2.4996 ha against 2.50 ha.
+  return `${found === least ? `just under ${least}` : found}, and loops smaller than ${least} are left out (“Smallest loop” in Settings)`;
+}
+
+/**
+ * The narrowest ground that can count: a little more than the "near misses" distance, and never
+ * less than about 21 m (`MIN_WIDTH_M` in the loop finder, plus the metre it adds). A route that
+ * encloses nothing may still have gone round something narrower: an out-and-back on two
+ * pavements, a lap of a block no wider than this.
+ */
+function narrowText(gapM: number, u: Units): string {
+  const width = `anything wider than about ${shortLengthText(Math.max(gapM, 20) + 1, u)}, the least that counts`;
+  // Below 20 m the setting no longer decides the width, so there is nothing to point to.
+  return gapM >= 20 ? `${width} (“Near misses” in Settings)` : width;
+}
+
+// ------------------------------------------------- two quantities that are read against each other
+
+const whole = (n: number): string => Math.round(n).toLocaleString();
+const fixed = (n: number, digits: number): string =>
+  n.toLocaleString(undefined, { minimumFractionDigits: digits, maximumFractionDigits: digits });
+
+/**
+ * Two lengths in one unit: both in metres (or feet), which they are while the longer one is
+ * under a kilometre (a mile). `null` beyond that, where one unit no longer serves both.
+ */
+function lengthPair(a: number, b: number, u: Units): [string, string] | null {
+  const per = u === 'imperial' ? 3.28084 : 1;
+  const limit = u === 'imperial' ? 5280 : 1000;
+  const unit = u === 'imperial' ? 'ft' : 'm';
+  if (!(Math.round(Math.max(a, b) * per) < limit)) return null;
+  return [`${whole(a * per)} ${unit}`, `${whole(b * per)} ${unit}`];
+}
+
+/** Square metres in each unit `formatArea` writes areas in. */
+const M2_PER: Record<string, number> = {
+  'm²': 1,
+  ha: 10_000,
+  'km²': 1_000_000,
+  'ft²': 0.09290304,
+  acres: 4046.8564224,
+  'mi²': 2_589_988.110336,
+};
+
+/**
+ * Two areas in one unit where that reads well: when each would be written in a unit of its own,
+ * both are written in the smaller one's, unless that makes the larger a number too long to take
+ * in (a million square metres, a thousand hectares). Then each keeps its own unit.
+ */
+function areaPair(a: number, b: number, u: Units): [string, string] {
+  const own: [string, string] = [areaText(a, u), areaText(b, u)];
+  const [small, large] = a <= b ? [a, b] : [b, a];
+  const unit = formatArea(small, u).unit;
+  const size = M2_PER[unit];
+  if (formatArea(large, u).unit === unit || size === undefined) return own;
+  const counted = unit === 'm²' || unit === 'ft²';
+  const value = large / size;
+  if (!(value < (counted ? 1_000_000 : 1_000))) return own;
+  const text = `${counted ? whole(value) : fixed(value, value >= 99.95 ? 0 : value >= 9.995 ? 1 : 2)} ${unit}`;
+  return a <= b ? [own[0], text] : [text, own[1]];
 }
