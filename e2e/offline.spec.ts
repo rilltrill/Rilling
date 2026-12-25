@@ -215,6 +215,59 @@ test('on a host that sends index.html on to the folder address the app opens aga
   }
 });
 
+test('Reload on the "map could not be loaded" screen shows that it is at work', async ({
+  page,
+  baseURL,
+}) => {
+  const site = await mirror(baseURL!);
+  try {
+    await page.goto(`${site.url}?map=blank`);
+    await expect(subline(page)).toHaveText('Add runs to claim your first ground');
+    await untilOfflineReady(page);
+    // Some runs, so that the map is what the screen is about (not the welcome card over it).
+    await page.getByRole('button', { name: 'Try it with demo runs' }).click();
+    await expect(subline(page)).toHaveText(/^\d+ loops from \d+ runs$/, { timeout: 30_000 });
+    await expect(page.locator('.jobbar')).toHaveCount(0, { timeout: 30_000 });
+    // The file the map is in is lost: gone from the copy on this device and from the host.
+    const dropped = await page.evaluate(async () => {
+      let count = 0;
+      for (const name of await caches.keys()) {
+        const cache = await caches.open(name);
+        for (const request of await cache.keys()) {
+          if (/\/assets\/MapView-[^/]*\.js$/.test(request.url) && (await cache.delete(request))) {
+            count++;
+          }
+        }
+      }
+      return count;
+    });
+    expect(dropped).toBe(1);
+    site.withoutMap = true;
+    await page.reload();
+    await expect(page.getByText('The map could not be loaded.')).toBeVisible();
+    // Everything else still works.
+    await expect(subline(page)).toHaveText(/^\d+ loops from \d+ runs$/);
+
+    // Reload first asks the host for a newer version, and the host says nothing for a while.
+    site.silentAboutVersions = true;
+    const reload = page.locator('.map-failed').getByRole('button');
+    await expect(reload).toHaveText('Reload');
+    await expect(reload).toBeEnabled();
+    const loadedAgain = page.waitForEvent('load', { timeout: 20_000 });
+    await reload.click();
+    // The press is seen to have done something, and cannot start a second round.
+    await expect(reload).toHaveText('Looking for a newer version…');
+    await expect(reload).toBeDisabled();
+    // When the wait is over the page is loaded afresh, and the button is ready again.
+    await loadedAgain;
+    await expect(page.getByText('The map could not be loaded.')).toBeVisible();
+    await expect(page.locator('.map-failed').getByRole('button')).toHaveText('Reload');
+    await expect(page.locator('.map-failed').getByRole('button')).toBeEnabled();
+  } finally {
+    await site.close();
+  }
+});
+
 test('the page forbids scripts from anywhere but the app itself', async ({ page }) => {
   await openApp(page);
   const policy = await page
