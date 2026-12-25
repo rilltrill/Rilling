@@ -307,12 +307,20 @@ function endsText(
   // said than that the line is there.
   const drawn = '(drawn on the map)';
   if (activity.forceClose) {
-    // The line is there because the user asked for it. What it is worth is said of the asking,
-    // not of the line: the same line may be one that would have been drawn anyway.
-    if (loops.byHandM2 === 0)
-      return ' You closed this one by hand, but that added no ground to speak of.';
     // Closed by hand over next to nothing: there is no line to speak of.
-    if (!loops.bridge || gap < 0.5) return '';
+    const line = loops.bridge !== null && gap >= 0.5;
+    if (loops.byHandM2 === 0) {
+      // Asking for the line made no difference to the ground. Within the finish setting the line
+      // may be one that would be drawn anyway (the run was closed by hand under a lower setting,
+      // say), and the loop may exist only through it: so the ends are said to be joined, and of
+      // the asking only that it is not needed, in as many words as the sentence below. Beyond
+      // the setting the line is there because it was asked for and for no other reason, and it
+      // is the line that added nothing.
+      if (line && gap <= settings.loopParams.finishSnapM)
+        return ' Finish and start are joined on the map; closing by hand is not needed.';
+      return ' You closed this one by hand, but that added no ground to speak of.';
+    }
+    if (!line) return '';
     return ` You closed this one by hand: the ${shortLengthText(gap, u)} between finish and start was joined with a straight line ${drawn}.`;
   }
   if (loops.bridge) {

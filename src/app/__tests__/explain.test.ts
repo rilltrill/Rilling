@@ -1063,6 +1063,45 @@ describe('runs with loops', () => {
     }
   });
 
+  it('says that closing by hand is not needed where the line may be drawn anyway', () => {
+    // Ends within the finish setting, closed by hand, and the asking made no difference to the
+    // ground: the line may be one that is drawn anyway, and the loop there only through it. The
+    // card says the ends are joined, in no more words than it once took to say "that added no
+    // ground to speak of".
+    for (const [, settings] of BOTH) {
+      for (const gained of [0, 12_500, 40_000]) {
+        const activity = runOf({ forceClose: true });
+        const loops = loopsFor(activity, settings, { endGapM: 190, bridge: BRIDGE, byHandM2: 0 });
+        const verdict = explainRun(activity, loops, gain(activity, loops, gained), settings);
+        const said = ' Finish and start are joined on the map; closing by hand is not needed.';
+        expect(verdict.detail.endsWith(said)).toBe(true);
+        expect(verdict.detail).not.toMatch(/You closed|no ground/);
+        expect(lengthsIn(verdict.detail)).toEqual([]);
+        expect(said.trim().split(' ')).toHaveLength(
+          'You closed this one by hand, but that added no ground to speak of.'.split(' ').length,
+        );
+        expect(verdict.canForceClose).toBe(false);
+        // The same run under a setting the ends are beyond: the line is there by hand alone.
+        for (const finishSnapM of [0, 100, 189]) {
+          const lower: Settings = {
+            ...settings,
+            loopParams: { ...settings.loopParams, finishSnapM },
+          };
+          const then = loopsFor(activity, lower, { endGapM: 190, bridge: BRIDGE, byHandM2: 0 });
+          expect(explainRun(activity, then, gain(activity, then, gained), lower).detail).toMatch(
+            / You closed this one by hand, but that added no ground to speak of\.$/,
+          );
+        }
+      }
+    }
+    // Closed by hand over next to nothing: no line to speak of, whatever the setting.
+    const activity = runOf({ forceClose: true });
+    const met = loopsFor(activity, METRIC, { endGapM: 0.3, bridge: BRIDGE, byHandM2: 0 });
+    expect(explainRun(activity, met, gain(activity, met, 40_000), METRIC).detail).toMatch(
+      /all of it new ground\. You closed this one by hand, but that added no ground to speak of\.$/,
+    );
+  });
+
   describe('a run with a loop whose own ends were left apart', () => {
     // A lap of a park on the way, say: the park is claimed, the route as a whole is not closed.
     const told = (
@@ -1601,6 +1640,7 @@ describe('how long the card gets', () => {
     ['joined', { endGapM: 180, bridge: BRIDGE }, {}],
     ['by hand', { endGapM: 950, bridge: BRIDGE, byHandM2: 31_000 }, { forceClose: true }],
     ['by hand, nothing added', { endGapM: 260, bridge: BRIDGE, byHandM2: 0 }, { forceClose: true }],
+    ['by hand, not needed', { endGapM: 180, bridge: BRIDGE, byHandM2: 0 }, { forceClose: true }],
     ['finish joined', { joins: [{ end: 'finish', line: BRIDGE, lengthM: 64 }] }, {}],
     [
       'both joined',
@@ -1674,7 +1714,7 @@ describe('how long the card gets', () => {
           [settings, 420],
           [coarse, 24_996],
         ] as const) {
-          for (const [, patch] of [['touching', { endGapM: 6 }, {}] as const, ...ENDS.slice(6)]) {
+          for (const [, patch] of [['touching', { endGapM: 6 }, {}] as const, ...ENDS.slice(7)]) {
             for (const endGapM of [patch.endGapM!, 10 * patch.endGapM!]) {
               const activity = runOf();
               const loops = loopsFor(activity, rules, {
@@ -1981,6 +2021,33 @@ describe('checked against the real loop finder', () => {
     expect(verdict.state).toBe('none');
     expect(verdict.detail).toMatch(/^Even with finish joined to start/);
     expect(verdict.canForceClose).toBe(false);
+  });
+
+  it('a run closed by hand whose line is now drawn anyway is told the line is there', () => {
+    // Three sides: 290 m up, 190 m across, 290 m down. With "Start and finish" at 100 m the ends
+    // are too far apart and the run was closed by hand. Back at 200 m the same line is drawn
+    // without being asked for: the loop is there through the line, not through the asking.
+    const three = imported('three', [pt(0, 0), pt(0, 290), pt(190, 290), pt(190, 0)], {
+      patch: { forceClose: true },
+    });
+    const low: Settings = { ...METRIC, loopParams: { ...METRIC.loopParams, finishSnapM: 100 } };
+    const byHand = replay([three], low);
+    expect(byHand.loops.byHandM2).toBeGreaterThan(50_000);
+    expect(byHand.verdict.detail).toBe(
+      'One loop around 5.51 ha, all of it new ground. You closed this one by hand: the 190 m between finish and start was joined with a straight line (drawn on the map).',
+    );
+    const anyway = replay([three], METRIC);
+    expect(anyway.loops.byHandM2).toBe(0);
+    expect(anyway.loops.areaM2).toBeCloseTo(byHand.loops.areaM2, 0);
+    expect(anyway.verdict.detail).toBe(
+      'One loop around 5.51 ha, all of it new ground. Finish and start are joined on the map; closing by hand is not needed.',
+    );
+    // And it is not: left to itself the run has the same loop, through the same line.
+    const alone = replay([{ ...three, forceClose: false }], METRIC);
+    expect(alone.loops.areaM2).toBeCloseTo(anyway.loops.areaM2, 0);
+    expect(alone.verdict.detail).toBe(
+      'One loop around 5.51 ha, all of it new ground. The 190 m between finish and start was joined with a straight line (drawn on the map).',
+    );
   });
 
   describe('the offer to close a run by hand', () => {
