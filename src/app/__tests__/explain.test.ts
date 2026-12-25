@@ -1813,6 +1813,56 @@ describe('checked against the real loop finder', () => {
     });
   });
 
+  describe('an end that already lies on ground the route covers at another time', () => {
+    // Once the card said "You stopped 80 m short of ground you had already covered" of a finish
+    // on a street already run, and a dashed line crossed the block from there. The loop finder
+    // no longer joins such an end to anything: it stopped short of nothing. The card then has no
+    // line to report, and none to offer, since a line home would run along the route.
+    const ON_THE_ROUTE: [string, XY[]][] = [
+      [
+        'the finish, 160 m along the first side of a block just lapped',
+        [pt(0, 0), pt(300, 0), pt(300, 80), pt(0, 80), pt(0, 0), pt(160, 0)],
+      ],
+      [
+        'the start, on the home street the run comes back along before rounding the home block',
+        [pt(0, 0), pt(840, 0), pt(840, 5), pt(-147, 5), pt(-147, 71), pt(134, 71), pt(134, 13)],
+      ],
+    ];
+
+    it.each(ON_THE_ROUTE)('%s: no line, and no word about stopping short', (name, shape) => {
+      for (const [, settings] of BOTH) {
+        const { loops, verdict } = replay([imported(name, shape)], settings);
+        expect(loops.polygons).toHaveLength(1);
+        expect(loops.joins).toBeUndefined();
+        expect(loops.bridge).toBeNull();
+        expect(verdict.detail).toMatch(/^One loop around \S+ (ha|acres), all of it new ground\.$/);
+        expect(verdict.canForceClose).toBe(false);
+      }
+    });
+
+    it('an out-and-back on two pavements is not closed across the block it passes', () => {
+      // Up a side street, along the main street, round a corner and back the same way on the
+      // other pavement: the finish is 4 m from the way out. A line from there across to the
+      // turning point once claimed 1.6 ha that nobody went round.
+      const shape = [
+        pt(0, -120),
+        pt(0, 0),
+        pt(300, 0),
+        pt(300, 80),
+        pt(100, 80),
+        pt(300, 80),
+        pt(300, 4),
+        pt(100, 4),
+      ];
+      const { loops, verdict } = replay([imported('pavements', shape)], METRIC);
+      expect(loops.polygons).toHaveLength(0);
+      expect(loops.joins).toBeUndefined();
+      expect(verdict.state).toBe('none');
+      expect(verdict.detail).not.toMatch(/short of ground|joined with/);
+      expect(verdict.detail).toMatch(/^Start and finish, 159 m apart, were not joined: /);
+    });
+  });
+
   it('a lap of a park on the way does not hide that the route itself nearly closed', () => {
     // Round a 200 x 150 m park first, then three sides of a 600 x 500 m block, stopping 260 m
     // from the start: beyond the 200 m at which the ends are joined.
