@@ -2366,6 +2366,71 @@ describe('checked against the real loop finder', () => {
       }
     });
 
+    it('is made for a lap stopped a little short with both settings turned down', () => {
+      // A lap of a 200 x 120 m block, stopped on its last side. With "Near misses" and "Start
+      // and finish" both low, neither closes it: the block is not claimed, the card says which
+      // setting left the ends apart, and by hand the block is claimed.
+      const lap = (shortM: number) => [
+        pt(0, 0),
+        pt(200, 0),
+        pt(200, 120),
+        pt(0, 120),
+        pt(0, shortM),
+      ];
+      const off = 'that is switched off (“Start and finish” in Settings)';
+      const cases: [gapM: number, finishSnapM: number, shortM: number, said: string][] = [
+        // Further apart than "Near misses".
+        [5, 0, 7, `7 m apart, were not joined: ${off}`],
+        [10, 0, 12, `12 m apart, were not joined: ${off}`],
+        [20, 0, 21, `21 m apart, were not joined: ${off}`],
+        [15, 10, 16, '16 m apart, were not joined: the limit is 10 m'],
+        [5, 10, 12, '12 m apart, were not joined: the limit is 10 m'],
+        [5, 10, 10.5, 'just over 10 m apart, were not joined: the limit is 10 m'],
+        // Just within "Near misses", where the two ends do not quite touch by themselves.
+        [5, 0, 5, `5 m apart, were not joined: ${off}`],
+        [15, 0, 15, `15 m apart, were not joined: ${off}`],
+        [15, 10, 15, '15 m apart, were not joined: the limit is 10 m'],
+        [25, 0, 25, `25 m apart, were not joined: ${off}`],
+        [25, 20, 25, '25 m apart, were not joined: the limit is 20 m'],
+        [40, 0, 40, `40 m apart, were not joined: ${off}`],
+        [40, 30, 40, '40 m apart, were not joined: the limit is 30 m'],
+      ];
+      for (const [gapM, finishSnapM, shortM, said] of cases) {
+        const name = `near misses ${gapM} m, start and finish ${finishSnapM} m, ${shortM} m short`;
+        const settings: Settings = {
+          ...METRIC,
+          loopParams: { gapM, finishSnapM, minAreaM2: 1000 },
+        };
+        const { open, closed, addedM2 } = pressed('lap', lap(shortM), settings);
+        expect(open.loops.polygons, name).toHaveLength(0);
+        expect(open.loops.unjoined, name).toBe('far');
+        expect(open.verdict.detail, name).toBe(
+          `Start and finish, ${said}. If you did go all the way round, you can close it by hand.`,
+        );
+        expect(open.verdict.canForceClose, name).toBe(true);
+        expect(open.loops.byHandM2, name).toBeGreaterThan(23_900);
+        expect(addedM2, name).toBeGreaterThan(23_800);
+        expect(closed.verdict.detail, name).toMatch(
+          /^One loop around 2\.(39|40) ha, all of it new ground\. You closed this one by hand: the \d+ m between finish and start was joined with a straight line \(drawn on the map\)\.$/,
+        );
+      }
+      // Well within "Near misses" the ends touch as they are: the block is claimed, and there
+      // is nothing to say or to offer.
+      for (const [gapM, shortM] of [
+        [25, 20],
+        [15, 12],
+        [40, 36],
+      ] as const) {
+        const settings: Settings = {
+          ...METRIC,
+          loopParams: { gapM, finishSnapM: 0, minAreaM2: 1000 },
+        };
+        const { open } = pressed('lap', lap(shortM), settings);
+        expect(open.verdict.detail).toMatch(/^One loop around 2\.\d\d ha, all of it new ground\.$/);
+        expect(open.verdict.canForceClose).toBe(false);
+      }
+    });
+
     it('is made for a lap that stops short of the street it set out on, far from the start', () => {
       // Out along a street, round a 250 x 200 m park at the end of it, and stopped before the
       // street is reached again. The line from finish to start runs back along the street: the
