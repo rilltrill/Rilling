@@ -347,6 +347,12 @@ async function adoptStored(): Promise<boolean> {
       const found = s.loops.get(mine.id);
       if (found && found.key === loopCacheKey(next, params)) loops.set(next.id, found);
     }
+    // For a run that is still away, what the user chose by hand before "Delete all" goes on
+    // top of the stored note: the page's own note knew nothing of what was stored.
+    for (const [id, choice] of meanwhile.choices) {
+      const d = kept[id];
+      if (d && !byId.has(id)) notes[id] = noteWithChoice(d, choice);
+    }
   } else {
     const before = meanwhile.forgotDeleted.size
       ? withoutDeleted(storedDecisions, meanwhile.forgotDeleted)
@@ -1197,6 +1203,17 @@ function withChoice(activity: Activity, choice: Choice | undefined): Activity {
     next.sportGuessed = false;
     next.sportEdited = true;
   }
+  return next;
+}
+
+/** A note about a run with what the user chose by hand put on top of what it says. */
+function noteWithChoice(note: Decision, choice: Choice): Decision {
+  const next = { ...note };
+  if (choice.excluded === true) next.excluded = true;
+  else if (choice.excluded === false) delete next.excluded;
+  if (choice.forceClose === true) next.forceClose = true;
+  else if (choice.forceClose === false) delete next.forceClose;
+  if (choice.sport !== undefined) next.sport = choice.sport;
   return next;
 }
 
@@ -2137,8 +2154,11 @@ export async function deleteEverything(): Promise<void> {
     s.strava.connected ? s.activities.filter((a) => a.cachedAt !== undefined).map((a) => a.id) : [],
   );
   decisions = Object.fromEntries(Object.entries(decisions).filter(([id]) => returning.has(id)));
-  // The same goes for the stored runs when they have not been read yet (see `adoptStored`).
-  meanwhile.choices.clear();
+  // The same goes for the stored runs when they have not been read yet (see `adoptStored`), and
+  // there what the user chose by hand about a run that will return is the newer word.
+  for (const id of [...meanwhile.choices.keys()]) {
+    if (!returning.has(id)) meanwhile.choices.delete(id);
+  }
   meanwhile.unasked.clear();
   meanwhile.forgotDeleted.clear();
   meanwhile.syncedReturn = s.strava.connected;

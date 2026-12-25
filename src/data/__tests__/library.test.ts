@@ -1545,6 +1545,49 @@ describe('a start at which storage could not be opened', () => {
     ]);
   });
 
+  it('"Delete all runs" meanwhile does not lose what was chosen by hand just before it', async () => {
+    const connected = () =>
+      store.setState({ strava: { ...store.getState().strava, connected: true } });
+    const both = () => [listed('14000000001', 0), listed('14000000002', 2000, T0 + DAY)];
+    connected();
+    // Stored: the first run closed by hand, the second set aside and its type corrected.
+    await sync(both(), { cachedAt: T0 });
+    await actions.updateActivity('strava:14000000001', { forceClose: true });
+    await actions.updateActivity('strava:14000000002', { excluded: true, sport: 'hike' });
+
+    await openAppBlind();
+    connected();
+    await sync(both(), { cachedAt: T0 + DAY });
+    // "Count this run" on the second run, then "Delete all runs".
+    await actions.updateActivity('strava:14000000002', { excluded: false });
+    await actions.deleteEverything();
+    await storageBack();
+    const after = await stored();
+    expect(after.runs).toEqual([]);
+    // The newer word about the second run on top of what was stored; the first run untouched.
+    expect(after.decisions).toEqual({
+      'strava:14000000001': { forceClose: true },
+      'strava:14000000002': { sport: 'hike' },
+    });
+    await sync(both(), { cachedAt: T0 + 2 * DAY });
+    expect(runs()).toEqual([
+      'strava:14000000001 closed summary synced',
+      'strava:14000000002 hike summary synced',
+    ]);
+  });
+
+  it('"Delete all runs" meanwhile forgets a choice made before it when Strava is not connected', async () => {
+    await sync([listed('14000000001', 0)], { cachedAt: T0 });
+    await actions.updateActivity('strava:14000000001', { excluded: true });
+
+    await openAppBlind();
+    await sync([listed('14000000001', 0)], { cachedAt: T0 + DAY });
+    await actions.updateActivity('strava:14000000001', { forceClose: true });
+    await actions.deleteEverything();
+    await storageBack();
+    expect(await stored()).toEqual({ runs: [], decisions: {} });
+  });
+
   it('does not take the settings of a backup restored meanwhile: the app is unread, not empty', async () => {
     await fromFile(three());
     const file = new File(
