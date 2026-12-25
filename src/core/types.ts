@@ -187,10 +187,17 @@ export interface ActivityLoops {
   /** The straight line that was added from finish to start to close the loop, if one was. */
   bridge: [LngLat, LngLat] | null;
   /**
-   * Why finish and start were left apart, when they were and do not touch as it is. `far`: beyond
-   * the finish setting. `long`: the joining line would be more than a quarter of the route.
-   * `passed`: the route itself already leads from one to the other by a short way (it came back
-   * past its start, say), so the line would only have cut a corner.
+   * Why finish and start were left apart, when they were. Not set for ends that meet, or that are
+   * within the near-miss distance of each other and touch as they are; set for ends that near
+   * when a line between them would add ground all the same (they did not quite touch, and
+   * `byHandM2` is then above 0). `far`: beyond the finish setting. `long`: the joining line would
+   * be more than a quarter of the route.
+   * `passed`: the line would be at most a quarter of the route, but more than a quarter of the
+   * way the route itself leads from finish to start (`wayRoundM`), which is the shorter of the
+   * two. Either the route meets itself on the way (it came back past its start and went on, say,
+   * and the line would have cut that corner); or part of the route is run there and back or lies
+   * off the way round (a warm-up, a lap on the side), and the line would have stood in for too
+   * much of the loop that is left.
    */
   unjoined?: 'far' | 'long' | 'passed';
   /** With `passed`: how far it is from finish to start along the route itself, metres. */
@@ -207,11 +214,12 @@ export interface ActivityLoops {
    * What closing the run by hand (a straight line from finish to start) is worth, in m². While
    * the ends are left apart (`unjoined` is set): how much more ground the run would enclose with
    * that line than it does now. On a run that is closed by hand: how much of its ground is there
-   * because of the line, compared with what the run would enclose left to itself. 0 in both
-   * cases when the line makes no difference worth the name: none at all, less than the smallest
-   * patch that could count as ground on its own (about 530 m² with a 25 m gap), or a line that
-   * only runs back along the route. Absent in every other case (the ends meet or touch, or the
-   * line between them was drawn without being asked for).
+   * because of the line, compared with what the run would enclose left to itself; below 0 where
+   * it would enclose more left to itself (the line took the place of joins that closed more),
+   * by that much. 0 in both cases when the line makes no difference worth the name: none at all,
+   * less than the smallest patch that could count as ground on its own (about 530 m² with a 25 m
+   * gap), or a line that only runs back along the route. Absent in every other case (the ends
+   * meet or touch, or the line between them was drawn without being asked for).
    */
   byHandM2?: number;
 }

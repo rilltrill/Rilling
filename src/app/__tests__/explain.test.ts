@@ -585,8 +585,10 @@ describe('runs without a loop', () => {
       const verdict = explainRun(activity, loops, undefined, settings);
       const tooFar = gap > 200;
       const tooMuchOfTheRun = gap > 0.25 * distanceM && gap > 25;
-      // Beyond the finish setting the route has to look like a loop: half the square at least.
-      const worthIt = share > 0 && (!tooFar || share >= 0.5);
+      // Beyond the finish setting the route has to look like a loop: two fifths of the square on
+      // the line at least. (These routes are one straight stretch, so there is nothing else for
+      // the line to run along.)
+      const worthIt = share > 0 && (!tooFar || share >= 0.4);
       const what = `gap ${gap} of ${distanceM}, share ${share}`;
       expect(verdict.canForceClose, what).toBe((tooFar || tooMuchOfTheRun) && worthIt);
       expect(/by hand/.test(verdict.detail), what).toBe(verdict.canForceClose);
@@ -939,8 +941,8 @@ describe('runs with loops', () => {
         const without = explainRun(activity, plain, gain(activity, plain, gained), settings);
         const withBridge = explainRun(activity, joined, gain(activity, joined, gained), settings);
         // A run whose ends met on their own says nothing about joining, whatever the gap figure.
-        expect(without.detail).not.toMatch(/joined|straight line|dashed/);
-        expect(withBridge.detail).toMatch(/joined with a straight line \(dashed on the map\)\.$/);
+        expect(without.detail).not.toMatch(/joined|straight line|on the map/);
+        expect(withBridge.detail).toMatch(/joined with a straight line \(drawn on the map\)\.$/);
         expect(withBridge.detail.startsWith(without.detail)).toBe(true);
         const added = withBridge.detail.slice(without.detail.length);
         const lengths = lengthsIn(added);
@@ -978,7 +980,7 @@ describe('runs with loops', () => {
           expect(verdict.canForceClose).toBe(false);
           expect(verdict.state).toBe(base.state);
           const added = verdict.detail.slice(base.detail.length);
-          expect(added).toMatch(/\(dashed on the map\)\.$/);
+          expect(added).toMatch(/\(drawn on the map\)\.$/);
           // The distance between finish and start is not what was joined, and is not quoted.
           for (const length of lengthsIn(added)) expect(Math.abs(length - 160)).toBeGreaterThan(20);
           return added;
@@ -1007,7 +1009,7 @@ describe('runs with loops', () => {
     const joined = loopsFor(activity, METRIC, { endGapM: 430, bridge: BRIDGE, byHandM2: 31_000 });
     const verdict = explainRun(activity, joined, gain(activity, joined, 40_000), METRIC);
     expect(verdict.detail).toMatch(
-      / You closed this one by hand: the 430 m between finish and start was joined with a straight line \(dashed on the map\)\.$/,
+      / You closed this one by hand: the 430 m between finish and start was joined with a straight line \(drawn on the map\)\.$/,
     );
     expect(verdict.canForceClose).toBe(false);
     // Closed by hand although the ends already met: there is no line to speak of.
@@ -1015,6 +1017,32 @@ describe('runs with loops', () => {
     const quiet = explainRun(activity, met, gain(activity, met, 40_000), METRIC);
     expect(quiet.detail).toMatch(/^One loop around 4\D00 ha, all of it new ground\.$/);
     expect(quiet.canForceClose).toBe(false);
+  });
+
+  it('says that a closing line is drawn on the map, and not how it looks there', () => {
+    // The map breaks such a line into dashes where it is long enough on screen. A 30 m join in a
+    // run of some kilometres, fitted to the screen, is a stub of a few pixels: "dashed" was not
+    // true of it.
+    const finish = { end: 'finish' as const, line: BRIDGE, lengthM: 30 };
+    const start = { end: 'start' as const, line: BRIDGE, lengthM: 45 };
+    const lines: [Partial<ActivityLoops>, Partial<Activity>][] = [
+      [{ endGapM: 120, bridge: BRIDGE }, {}],
+      [{ endGapM: 430, bridge: BRIDGE, byHandM2: 31_000 }, { forceClose: true }],
+      [{ endGapM: 430, unjoined: 'far', byHandM2: 0, joins: [finish] }, {}],
+      [{ endGapM: 150, unjoined: 'passed', wayRoundM: 300, byHandM2: 0, joins: [start] }, {}],
+      [{ endGapM: 150, unjoined: 'long', byHandM2: 0, joins: [start, finish] }, {}],
+    ];
+    for (const [, settings] of BOTH) {
+      for (const [patch, run] of lines) {
+        const activity = runOf(run);
+        const loops = loopsFor(activity, settings, patch);
+        const { detail } = explainRun(activity, loops, gain(activity, loops, 40_000), settings);
+        expect(detail).toMatch(
+          / joined with (a straight line|straight lines) \(drawn on the map\)\.$/,
+        );
+        expect(detail).not.toMatch(/dash|dotted|broken/);
+      }
+    }
   });
 
   it('says so when closing a run by hand added nothing', () => {
@@ -1028,11 +1056,50 @@ describe('runs with loops', () => {
         expect(verdict.detail).toMatch(
           / You closed this one by hand, but that added no ground to speak of\.$/,
         );
-        expect(verdict.detail).not.toMatch(/straight line|dashed/);
+        expect(verdict.detail).not.toMatch(/straight line|on the map/);
         expect(lengthsIn(verdict.detail)).toEqual([]);
         expect(verdict.canForceClose).toBe(false);
       }
     }
+  });
+
+  it('says that closing by hand is not needed where the line may be drawn anyway', () => {
+    // Ends within the finish setting, closed by hand, and the asking made no difference to the
+    // ground: the line may be one that is drawn anyway, and the loop there only through it. The
+    // card says the ends are joined, in no more words than it once took to say "that added no
+    // ground to speak of".
+    for (const [, settings] of BOTH) {
+      for (const gained of [0, 12_500, 40_000]) {
+        const activity = runOf({ forceClose: true });
+        const loops = loopsFor(activity, settings, { endGapM: 190, bridge: BRIDGE, byHandM2: 0 });
+        const verdict = explainRun(activity, loops, gain(activity, loops, gained), settings);
+        const said = ' Finish and start are joined on the map; closing by hand is not needed.';
+        expect(verdict.detail.endsWith(said)).toBe(true);
+        expect(verdict.detail).not.toMatch(/You closed|no ground/);
+        expect(lengthsIn(verdict.detail)).toEqual([]);
+        expect(said.trim().split(' ')).toHaveLength(
+          'You closed this one by hand, but that added no ground to speak of.'.split(' ').length,
+        );
+        expect(verdict.canForceClose).toBe(false);
+        // The same run under a setting the ends are beyond: the line is there by hand alone.
+        for (const finishSnapM of [0, 100, 189]) {
+          const lower: Settings = {
+            ...settings,
+            loopParams: { ...settings.loopParams, finishSnapM },
+          };
+          const then = loopsFor(activity, lower, { endGapM: 190, bridge: BRIDGE, byHandM2: 0 });
+          expect(explainRun(activity, then, gain(activity, then, gained), lower).detail).toMatch(
+            / You closed this one by hand, but that added no ground to speak of\.$/,
+          );
+        }
+      }
+    }
+    // Closed by hand over next to nothing: no line to speak of, whatever the setting.
+    const activity = runOf({ forceClose: true });
+    const met = loopsFor(activity, METRIC, { endGapM: 0.3, bridge: BRIDGE, byHandM2: 0 });
+    expect(explainRun(activity, met, gain(activity, met, 40_000), METRIC).detail).toMatch(
+      /all of it new ground\. You closed this one by hand, but that added no ground to speak of\.$/,
+    );
   });
 
   describe('a run with a loop whose own ends were left apart', () => {
@@ -1106,7 +1173,7 @@ describe('runs with loops', () => {
         expect(verdict.canForceClose, JSON.stringify(patch)).toBe(false);
       };
       // From one town to the next, with a lap of a park on the way: a line home would enclose
-      // the inside of a bend, far less than half the square on it.
+      // the inside of a bend, far less than two fifths of the square on it.
       quiet({ endGapM: 3200, unjoined: 'far', byHandM2: 900_000 }, { distanceM: 21_000 });
       quiet({ endGapM: 450, unjoined: 'far', byHandM2: 60_000 }, { distanceM: 1500 });
       // Stopped the watch 60 m past the front door, or 260 m short of it on the street the run
@@ -1122,8 +1189,8 @@ describe('runs with loops', () => {
     });
 
     it('goes by what a line between the ends would enclose, not by how far apart they are', () => {
-      // Beyond the finish setting: offered from half the square on the line up, at any distance
-      // and whatever the source says the run's length was.
+      // Beyond the finish setting: offered from two fifths of the square on the line up, at any
+      // distance and whatever the source says the run's length was.
       for (const finishSnapM of [0, 200, 600]) {
         const settings: Settings = { ...METRIC, loopParams: { ...METRIC.loopParams, finishSnapM } };
         for (const endGapM of [700, 1100, 1300, 5000]) {
@@ -1134,9 +1201,9 @@ describe('runs with loops', () => {
                 { endGapM, unjoined: 'far', byHandM2: share * endGapM ** 2 },
                 { distanceM },
               ).canForceClose;
-            expect(offered(0.5)).toBe(true);
+            expect(offered(0.4)).toBe(true);
             expect(offered(2)).toBe(true);
-            expect(offered(0.49)).toBe(false);
+            expect(offered(0.39)).toBe(false);
             expect(offered(0)).toBe(false);
           }
         }
@@ -1416,6 +1483,154 @@ describe('whatever kind of activity it was', () => {
   });
 });
 
+describe('a run that came from Strava without its start or its finish', () => {
+  // Strava left the first or the last stretch out of the line. The card knows the two ends of
+  // that line, not where the run began and stopped; the loop may close in the part left out.
+  const PARTS = [
+    ['start', ' Strava’s preview lacks the start; your Strava export has it.'],
+    ['finish', ' Strava’s preview lacks the finish; your Strava export has it.'],
+    ['both', ' Strava’s preview lacks the start and finish; your Strava export has both.'],
+  ] as const;
+  // Words that say more than is known: where the run began or stopped, or a share of a route
+  // that is not the whole route. (“Start and finish” in quotes is the name of the setting.)
+  const TOO_MUCH =
+    /(^|[^“])Start and finish|finish and start|finish joined to start|You stopped|recording starts|a quarter of|approximate/;
+  const off: Settings = { ...METRIC, loopParams: { ...METRIC.loopParams, finishSnapM: 0 } };
+
+  it.each(PARTS)('speaks of the ends of the route (%s left out)', (hiddenEnds, note) => {
+    const told = (
+      settings: Settings,
+      patch: Partial<ActivityLoops> & { count?: number },
+      run: Partial<Activity> = {},
+    ) => {
+      const activity = runOf({
+        source: 'strava',
+        cachedAt: T0,
+        trackDetail: 'summary',
+        hiddenEnds,
+        ...run,
+      });
+      const loops = loopsFor(activity, settings, patch);
+      const gained = patch.count === 0 ? undefined : gain(activity, loops, 40_000);
+      const verdict = explainRun(activity, loops, gained, settings);
+      expect(verdict.detail).not.toMatch(TOO_MUCH);
+      // What is missing and where the whole route is to be had: said once, last.
+      expect(verdict.detail.endsWith(note)).toBe(true);
+      expect(verdict.detail.match(/Strava’s preview/g)).toHaveLength(1);
+      return { ...verdict, detail: verdict.detail.slice(0, -note.length) };
+    };
+    const far = { endGapM: 260, unjoined: 'far', byHandM2: 300_000 } as const;
+    const offer = ' If you did go all the way round, you can close it by hand.';
+
+    // No loop, the two ends apart. The distance is given as the reason where it is the reason.
+    expect(told(METRIC, { count: 0, ...far })).toMatchObject({
+      detail: `The route’s ends, 260 m apart, were not joined: the limit is 200 m.${offer}`,
+      canForceClose: true,
+    });
+    expect(told(off, { count: 0, ...far }).detail).toBe(
+      `The route’s ends, 260 m apart, were not joined: that is switched off (“Start and finish” in Settings).${offer}`,
+    );
+    expect(told(METRIC, { count: 0, endGapM: 3200, unjoined: 'far', byHandM2: 900_000 })).toEqual(
+      expect.objectContaining({
+        detail: 'The route’s ends are 3.20 km apart, too far to be joined for you.',
+        canForceClose: false,
+      }),
+    );
+    // A quarter of a route that is not the whole route explains nothing: not said.
+    for (const unjoined of ['long', 'passed'] as const) {
+      expect(told(METRIC, { count: 0, endGapM: 150, unjoined, byHandM2: 9000 }).detail).toBe(
+        `The route’s ends, 150 m apart, were not joined.${offer}`,
+      );
+    }
+    // Nothing to do with the ends.
+    expect(told(METRIC, { count: 0, endGapM: 300, unjoined: 'far', byHandM2: 0 }).detail).toMatch(
+      NOTHING_ROUND,
+    );
+    expect(
+      told(METRIC, { count: 0, endGapM: 300, byHandM2: 0 }, { forceClose: true }).detail,
+    ).toMatch(/^Even with its ends joined, the route never goes all the way round /);
+
+    // With a loop.
+    const loop = 'One loop around 4.00 ha, all of it new ground.';
+    const drawn = 'was joined with a straight line (drawn on the map)';
+    expect(told(METRIC, { endGapM: 6 }).detail).toBe(loop);
+    expect(told(METRIC, { endGapM: 180, bridge: BRIDGE }).detail).toBe(
+      `${loop} The 180 m between the route’s ends ${drawn}.`,
+    );
+    expect(
+      told(METRIC, { endGapM: 950, bridge: BRIDGE, byHandM2: 31_000 }, { forceClose: true }).detail,
+    ).toBe(`${loop} You closed this one by hand: the 950 m between the route’s ends ${drawn}.`);
+    expect(
+      told(METRIC, { endGapM: 180, bridge: BRIDGE, byHandM2: 0 }, { forceClose: true }).detail,
+    ).toBe(`${loop} The route’s ends are joined on the map; closing by hand is not needed.`);
+    expect(told(METRIC, far).detail).toBe(
+      `${loop} The route’s ends, 260 m apart, were not joined: the limit is 200 m. If you went round more, you can close it by hand.`,
+    );
+    expect(told(METRIC, { endGapM: 150, unjoined: 'passed', byHandM2: 9000 }).detail).toBe(
+      `${loop} The route’s ends, 150 m apart, were not joined. If you went round more, you can close it by hand.`,
+    );
+  });
+
+  it('says nothing of the kind of a preview that has both its ends', () => {
+    const activity = runOf({ source: 'strava', cachedAt: T0, trackDetail: 'summary' });
+    const loops = loopsFor(activity, METRIC, {
+      count: 0,
+      endGapM: 260,
+      unjoined: 'far',
+      byHandM2: 300_000,
+    });
+    expect(explainRun(activity, loops, undefined, METRIC).detail).toBe(
+      'Start and finish, 260 m apart, were not joined: the limit is 200 m. If you did go all the way round, you can close it by hand. This route is the simplified preview Strava provides, so edges are approximate.',
+    );
+  });
+
+  it('takes no more words than the card of the same route with both its ends', () => {
+    const words = (text: string) => text.trim().split(/\s+/).length;
+    const cases: [Partial<ActivityLoops> & { count?: number }, Partial<Activity>][] = [
+      [{ count: 0, endGapM: 260, unjoined: 'far', byHandM2: 300_000 }, {}],
+      [{ count: 0, endGapM: 3200, unjoined: 'far', byHandM2: 900_000 }, {}],
+      [{ count: 0, endGapM: 150, unjoined: 'long', byHandM2: 9000 }, {}],
+      [{ count: 0, endGapM: 150, unjoined: 'passed', wayRoundM: 400, byHandM2: 9000 }, {}],
+      [{ count: 0, endGapM: 150, unjoined: 'passed', byHandM2: 9000, tooSmallM2: 800 }, {}],
+      [{ count: 0, endGapM: 300, unjoined: 'far', byHandM2: 0 }, {}],
+      [{ count: 0, endGapM: 300, byHandM2: 0 }, { forceClose: true }],
+      [{ count: 0, endGapM: 300, byHandM2: 0, tooSmallM2: 800 }, { forceClose: true }],
+      [{ endGapM: 6 }, {}],
+      [{ endGapM: 180, bridge: BRIDGE }, {}],
+      [{ endGapM: 950, bridge: BRIDGE, byHandM2: 31_000 }, { forceClose: true }],
+      [{ endGapM: 180, bridge: BRIDGE, byHandM2: 0 }, { forceClose: true }],
+      [{ endGapM: 950, bridge: BRIDGE, byHandM2: 0 }, { forceClose: true }],
+      [{ endGapM: 260, unjoined: 'far', byHandM2: 300_000 }, {}],
+      [{ endGapM: 150, unjoined: 'passed', wayRoundM: 400, byHandM2: 9000 }, {}],
+    ];
+    const lengths: number[] = [];
+    for (const [, base] of BOTH) {
+      for (const finishSnapM of [0, 200]) {
+        const settings: Settings = { ...base, loopParams: { ...base.loopParams, finishSnapM } };
+        for (const [patch, run] of cases) {
+          const card = (hiddenEnds?: 'start' | 'finish' | 'both') => {
+            const activity = runOf({
+              trackDetail: 'summary',
+              ...run,
+              ...(hiddenEnds && { hiddenEnds }),
+            });
+            const loops = loopsFor(activity, settings, patch);
+            const gained = patch.count === 0 ? undefined : gain(activity, loops, 40_000);
+            return words(explainRun(activity, loops, gained, settings).detail);
+          };
+          for (const [hiddenEnds] of PARTS) {
+            expect(card(hiddenEnds), JSON.stringify([patch, run, hiddenEnds])).toBeLessThanOrEqual(
+              card(),
+            );
+            lengths.push(card(hiddenEnds));
+          }
+        }
+      }
+    }
+    expect(lengths).toHaveLength(2 * 2 * cases.length * PARTS.length);
+  });
+});
+
 describe('every verdict, in both unit systems', () => {
   interface Case {
     name: string;
@@ -1573,6 +1788,8 @@ describe('how long the card gets', () => {
     ['joined', { endGapM: 180, bridge: BRIDGE }, {}],
     ['by hand', { endGapM: 950, bridge: BRIDGE, byHandM2: 31_000 }, { forceClose: true }],
     ['by hand, nothing added', { endGapM: 260, bridge: BRIDGE, byHandM2: 0 }, { forceClose: true }],
+    ['by hand, not needed', { endGapM: 180, bridge: BRIDGE, byHandM2: 0 }, { forceClose: true }],
+    ['by hand, at a loss', { endGapM: 180, bridge: BRIDGE, byHandM2: -4680 }, { forceClose: true }],
     ['finish joined', { joins: [{ end: 'finish', line: BRIDGE, lengthM: 64 }] }, {}],
     [
       'both joined',
@@ -1587,6 +1804,29 @@ describe('how long the card gets', () => {
     ['apart', { endGapM: 260, unjoined: 'far', byHandM2: 300_000 }, {}],
     ['apart, long', { endGapM: 150, unjoined: 'long', byHandM2: 20_000 }, {}],
     ['apart, passed', { endGapM: 150, unjoined: 'passed', wayRoundM: 480, byHandM2: 9000 }, {}],
+    [
+      'finish joined, more to close',
+      {
+        endGapM: 260,
+        unjoined: 'far',
+        byHandM2: 300_000,
+        joins: [{ end: 'finish', line: BRIDGE, lengthM: 64 }],
+      },
+      {},
+    ],
+    [
+      'both joined, more to close',
+      {
+        endGapM: 260,
+        unjoined: 'far',
+        byHandM2: 300_000,
+        joins: [
+          { end: 'start', line: BRIDGE, lengthM: 31 },
+          { end: 'finish', line: BRIDGE, lengthM: 64 },
+        ],
+      },
+      {},
+    ],
   ];
 
   it('takes 58 words at most for loops and the two ends, and a dozen or so for each note', () => {
@@ -1646,7 +1886,7 @@ describe('how long the card gets', () => {
           [settings, 420],
           [coarse, 24_996],
         ] as const) {
-          for (const [, patch] of [['touching', { endGapM: 6 }, {}] as const, ...ENDS.slice(6)]) {
+          for (const [, patch] of [['touching', { endGapM: 6 }, {}] as const, ...ENDS.slice(7)]) {
             for (const endGapM of [patch.endGapM!, 10 * patch.endGapM!]) {
               const activity = runOf();
               const loops = loopsFor(activity, rules, {
@@ -1806,7 +2046,7 @@ describe('checked against the real loop finder', () => {
       expect(verdict.canForceClose).toBe(false);
       expectAbout(areasIn(verdict.detail)[0], 250 * 92.5, `${units} block`, HUNDREDTH_ACRE_M2);
       expect(verdict.detail).toMatch(
-        / You stopped .* short of ground you had already covered; that gap was joined with a straight line \(dashed on the map\)\.$/,
+        / You stopped .* short of ground you had already covered; that gap was joined with a straight line \(drawn on the map\)\.$/,
       );
       const lengths = lengthsIn(verdict.detail);
       expect(lengths).toHaveLength(1);
@@ -1955,6 +2195,132 @@ describe('checked against the real loop finder', () => {
     expect(verdict.canForceClose).toBe(false);
   });
 
+  it('a run closed by hand that would enclose more left to itself is told how much', () => {
+    // Round a 248 x 126 m block and on along the home street, the recording starting 57 m up
+    // the side street. Left to itself the start is joined to the street: the whole block.
+    // Closed by hand, the line from finish to start cuts a corner of it off.
+    const home = [
+      pt(183, 62),
+      pt(183, 126),
+      pt(-65, 126),
+      pt(-65, 5),
+      pt(495, 5),
+      pt(495, 0),
+      pt(0, 0),
+    ];
+    for (const shape of [home, home.slice().reverse()]) {
+      const open = replay([imported('home', shape)], METRIC);
+      const closed = replay([imported('home', shape, { patch: { forceClose: true } })], METRIC);
+      expect(open.loops.joins).toHaveLength(1);
+      expect(open.verdict.canForceClose).toBe(false);
+      expect(open.verdict.detail).toMatch(/^One loop around 3\.10 ha, all of it new ground\./);
+      const lost = open.loops.areaM2 - closed.loops.areaM2;
+      expect(lost).toBeGreaterThan(4500);
+      expect(lost).toBeLessThan(4900);
+      expect(closed.loops.byHandM2! / -lost).toBeCloseTo(1, 1);
+      expect(closed.verdict.canForceClose).toBe(false);
+      expect(closed.verdict.detail).toBe(
+        'One loop around 2.64 ha, all of it new ground. You closed this one by hand, but it would enclose about 4,600 m² more without that.',
+      );
+    }
+  });
+
+  it('a run closed by hand whose line is now drawn anyway is told the line is there', () => {
+    // Three sides: 290 m up, 190 m across, 290 m down. With "Start and finish" at 100 m the ends
+    // are too far apart and the run was closed by hand. Back at 200 m the same line is drawn
+    // without being asked for: the loop is there through the line, not through the asking.
+    const three = imported('three', [pt(0, 0), pt(0, 290), pt(190, 290), pt(190, 0)], {
+      patch: { forceClose: true },
+    });
+    const low: Settings = { ...METRIC, loopParams: { ...METRIC.loopParams, finishSnapM: 100 } };
+    const byHand = replay([three], low);
+    expect(byHand.loops.byHandM2).toBeGreaterThan(50_000);
+    expect(byHand.verdict.detail).toBe(
+      'One loop around 5.51 ha, all of it new ground. You closed this one by hand: the 190 m between finish and start was joined with a straight line (drawn on the map).',
+    );
+    const anyway = replay([three], METRIC);
+    expect(anyway.loops.byHandM2).toBe(0);
+    expect(anyway.loops.areaM2).toBeCloseTo(byHand.loops.areaM2, 0);
+    expect(anyway.verdict.detail).toBe(
+      'One loop around 5.51 ha, all of it new ground. Finish and start are joined on the map; closing by hand is not needed.',
+    );
+    // And it is not: left to itself the run has the same loop, through the same line.
+    const alone = replay([{ ...three, forceClose: false }], METRIC);
+    expect(alone.loops.areaM2).toBeCloseTo(anyway.loops.areaM2, 0);
+    expect(alone.verdict.detail).toBe(
+      'One loop around 5.51 ha, all of it new ground. The 190 m between finish and start was joined with a straight line (drawn on the map).',
+    );
+  });
+
+  describe('a run that came from Strava without its start or its finish', () => {
+    const hiddenRun = (id: string, shape: XY[], hiddenEnds: 'start' | 'finish' | 'both') =>
+      imported(id, shape, { patch: { trackDetail: 'summary', hiddenEnds } });
+
+    it('a lap whose first and last 300 m are hidden is left open, and can be closed by hand', () => {
+      // A 500 x 500 m lap from a corner; what Strava gives ends 424 m apart, round that corner.
+      const lap = [pt(300, 0), pt(500, 0), pt(500, 500), pt(0, 500), pt(0, 300)];
+      const open = replay([hiddenRun('lap', lap, 'both')], METRIC);
+      expect(open.loops.polygons).toHaveLength(0);
+      expect(open.verdict.canForceClose).toBe(true);
+      expect(open.verdict.detail).toBe(
+        'The route’s ends, 424 m apart, were not joined: the limit is 200 m. If you did go all the way round, you can close it by hand. Strava’s preview lacks the start and finish; your Strava export has both.',
+      );
+      const closed = replay([{ ...hiddenRun('lap', lap, 'both'), forceClose: true }], METRIC);
+      expect(closed.verdict.detail).toBe(
+        'One loop around 0.21 km², all of it new ground. You closed this one by hand: the 424 m between the route’s ends was joined with a straight line (drawn on the map). Strava’s preview lacks the start and finish; your Strava export has both.',
+      );
+    });
+
+    it('a run that seems to stop 45 m short of its home street is not told that it stopped there', () => {
+      // The home block of "a run that comes home past its start". Whole, its finish is joined to
+      // the street it stops short of. Without its finish, nothing says the runner stopped there:
+      // no line is drawn, and the card speaks of the ends of the route.
+      const home = [
+        pt(0, 0),
+        pt(1000, 0),
+        pt(1000, 5),
+        pt(-100, 5),
+        pt(-100, 95),
+        pt(150, 95),
+        pt(150, 45),
+      ];
+      expect(replay([imported('home', home)], METRIC).verdict.detail).toMatch(/ You stopped /);
+      for (const [shape, hiddenEnds] of [
+        [home, 'finish'],
+        [home.slice().reverse(), 'start'],
+      ] as const) {
+        const { loops, verdict } = replay([hiddenRun('home', [...shape], hiddenEnds)], METRIC);
+        expect(loops.polygons).toHaveLength(0);
+        expect(loops.joins).toBeUndefined();
+        expect(loops.unjoined).toBe('passed');
+        expect(verdict.canForceClose).toBe(true);
+        expect(verdict.detail).toBe(
+          `The route’s ends, 157 m apart, were not joined. If you did go all the way round, you can close it by hand. Strava’s preview lacks the ${hiddenEnds}; your Strava export has it.`,
+        );
+      }
+    });
+
+    it('a lap without its last 120 m is closed between the ends of the route', () => {
+      const lap = [pt(0, 0), pt(400, 0), pt(400, 300), pt(0, 300), pt(0, 120)];
+      const { loops, verdict } = replay([hiddenRun('lap', lap, 'finish')], METRIC);
+      expect(loops.bridge).not.toBeNull();
+      expect(verdict.detail).toBe(
+        'One loop around 0.12 km², all of it new ground. The 120 m between the route’s ends was joined with a straight line (drawn on the map). Strava’s preview lacks the finish; your Strava export has it.',
+      );
+    });
+
+    it('a way from A to B without its finish is told where the whole route is, with no offer', () => {
+      const { verdict } = replay(
+        [hiddenRun('ab', [pt(0, 0), pt(3000, 0), pt(3000, 900)], 'finish')],
+        METRIC,
+      );
+      expect(verdict.canForceClose).toBe(false);
+      expect(verdict.detail).toBe(
+        'The route’s ends are 3.13 km apart, too far to be joined for you. Strava’s preview lacks the finish; your Strava export has it.',
+      );
+    });
+  });
+
   describe('the offer to close a run by hand', () => {
     // What the card says and offers as the run was imported, and what becomes of the run when
     // the button is pressed.
@@ -2051,6 +2417,363 @@ describe('checked against the real loop finder', () => {
         expectAbout(lengthsIn(open.verdict.detail)[0], 300, 'gap');
         expect(addedM2).toBeGreaterThan(70_000);
         expect(closed.verdict.detail).toMatch(/ You closed this one by hand: the 300 m between /);
+      }
+    });
+
+    it('is made for a lap stopped a little short with both settings turned down', () => {
+      // A lap of a 200 x 120 m block, stopped on its last side. With "Near misses" and "Start
+      // and finish" both low, neither closes it: the block is not claimed, the card says which
+      // setting left the ends apart, and by hand the block is claimed.
+      const lap = (shortM: number) => [
+        pt(0, 0),
+        pt(200, 0),
+        pt(200, 120),
+        pt(0, 120),
+        pt(0, shortM),
+      ];
+      const off = 'that is switched off (“Start and finish” in Settings)';
+      const cases: [gapM: number, finishSnapM: number, shortM: number, said: string][] = [
+        // Further apart than "Near misses".
+        [5, 0, 7, `7 m apart, were not joined: ${off}`],
+        [10, 0, 12, `12 m apart, were not joined: ${off}`],
+        [20, 0, 21, `21 m apart, were not joined: ${off}`],
+        [15, 10, 16, '16 m apart, were not joined: the limit is 10 m'],
+        [5, 10, 12, '12 m apart, were not joined: the limit is 10 m'],
+        [5, 10, 10.5, 'just over 10 m apart, were not joined: the limit is 10 m'],
+        // Just within "Near misses", where the two ends do not quite touch by themselves.
+        [5, 0, 5, `5 m apart, were not joined: ${off}`],
+        [15, 0, 15, `15 m apart, were not joined: ${off}`],
+        [15, 10, 15, '15 m apart, were not joined: the limit is 10 m'],
+        [25, 0, 25, `25 m apart, were not joined: ${off}`],
+        [25, 20, 25, '25 m apart, were not joined: the limit is 20 m'],
+        [40, 0, 40, `40 m apart, were not joined: ${off}`],
+        [40, 30, 40, '40 m apart, were not joined: the limit is 30 m'],
+      ];
+      for (const [gapM, finishSnapM, shortM, said] of cases) {
+        const name = `near misses ${gapM} m, start and finish ${finishSnapM} m, ${shortM} m short`;
+        const settings: Settings = {
+          ...METRIC,
+          loopParams: { gapM, finishSnapM, minAreaM2: 1000 },
+        };
+        const { open, closed, addedM2 } = pressed('lap', lap(shortM), settings);
+        expect(open.loops.polygons, name).toHaveLength(0);
+        expect(open.loops.unjoined, name).toBe('far');
+        expect(open.verdict.detail, name).toBe(
+          `Start and finish, ${said}. If you did go all the way round, you can close it by hand.`,
+        );
+        expect(open.verdict.canForceClose, name).toBe(true);
+        expect(open.loops.byHandM2, name).toBeGreaterThan(23_900);
+        expect(addedM2, name).toBeGreaterThan(23_800);
+        expect(closed.verdict.detail, name).toMatch(
+          /^One loop around 2\.(39|40) ha, all of it new ground\. You closed this one by hand: the \d+ m between finish and start was joined with a straight line \(drawn on the map\)\.$/,
+        );
+      }
+      // Well within "Near misses" the ends touch as they are: the block is claimed, and there
+      // is nothing to say or to offer.
+      for (const [gapM, shortM] of [
+        [25, 20],
+        [15, 12],
+        [40, 36],
+      ] as const) {
+        const settings: Settings = {
+          ...METRIC,
+          loopParams: { gapM, finishSnapM: 0, minAreaM2: 1000 },
+        };
+        const { open } = pressed('lap', lap(shortM), settings);
+        expect(open.verdict.detail).toMatch(/^One loop around 2\.\d\d ha, all of it new ground\.$/);
+        expect(open.verdict.canForceClose).toBe(false);
+      }
+    });
+
+    it('is made for a lap that stops short of the street it set out on, far from the start', () => {
+      // Out along a street, round a 250 x 200 m park at the end of it, and stopped before the
+      // street is reached again. The line from finish to start runs back along the street: the
+      // piece that is missing is what was left to the street, not the whole line, and the park is
+      // far more than the square on that piece (and far less than the square on the line).
+      const park = (street: number, short: number, back = 0) => [
+        pt(0, 0),
+        pt(street, 0),
+        pt(street, 200),
+        pt(street + 250, 200),
+        pt(street + 250, back),
+        pt(street + short, back),
+      ];
+      const off: Settings = { ...METRIC, loopParams: { ...METRIC.loopParams, finishSnapM: 0 } };
+      const low: Settings = { ...METRIC, loopParams: { ...METRIC.loopParams, finishSnapM: 100 } };
+      const cases: [string, XY[], Settings][] = [
+        // Too far from the street to be joined to it: that is half of 200 m at most.
+        ['140 m short, 400 m of street', park(400, 140), METRIC],
+        ['140 m short, 900 m of street', park(900, 140), METRIC],
+        ['140 m short, back on the other pavement', park(400, 140, 8), METRIC],
+        // Near enough at the usual setting, where the loop finder joins it; not at these.
+        ['30 m short, joining switched off', park(400, 30), off],
+        ['60 m short, finish setting 100 m', park(400, 60), low],
+      ];
+      for (const [name, shape, settings] of cases) {
+        const { open, closed, addedM2 } = pressed('park', shape, settings);
+        expect(open.loops.polygons, name).toHaveLength(0);
+        expect(open.loops.unjoined, name).toBe('far');
+        expect(open.loops.joins, name).toBeUndefined();
+        expect(addedM2, name).toBeGreaterThan(47_000);
+        expect(addedM2, name).toBeLessThan(0.3 * open.loops.endGapM ** 2);
+        expect(open.verdict.canForceClose, name).toBe(true);
+        expect(open.verdict.detail, name).toMatch(
+          /^Start and finish[, ].* If you did go all the way round, you can close it by hand\.$/,
+        );
+        expect(closed.verdict.detail, name).toMatch(
+          /^One loop around \S+ ha, all of it new ground\./,
+        );
+      }
+      // The same lap at the usual setting, 30 m short: joined to the street, nothing to offer.
+      const joined = pressed('park', park(400, 30)).open;
+      expect(joined.loops.joins).toHaveLength(1);
+      expect(joined.verdict.canForceClose).toBe(false);
+    });
+
+    it('is made for that lap however long the street is', () => {
+      // The line from finish to start lies on the street for all of its length but the piece
+      // that is missing. Nothing is taken off what the line adds for each metre of street: at
+      // 12.5 m² a metre that was the whole park after 4 km.
+      const park = (street: number, short: number, wide = 250, deep = 200) => [
+        pt(0, 0),
+        pt(street, 0),
+        pt(street, deep),
+        pt(street + wide, deep),
+        pt(street + wide, 0),
+        pt(street + short, 0),
+      ];
+      const off: Settings = { ...METRIC, loopParams: { ...METRIC.loopParams, finishSnapM: 0 } };
+      const cases: [string, XY[], Settings, number][] = [
+        ['140 m short, 1.5 km of street', park(1500, 140), METRIC, 47_000],
+        ['140 m short, 4 km of street', park(4000, 140), METRIC, 47_000],
+        ['140 m short, 6 km of street', park(6000, 140), METRIC, 47_000],
+        // Within half the finish setting, but the 160 m run towards the street are less than
+        // twice the 90 m missing: the loop finder leaves that to the runner.
+        ['90 m short, 4 km of street', park(4000, 90), METRIC, 47_000],
+        ['90 m short of a 200 x 100 m park, 4 km', park(4000, 90, 200, 100), METRIC, 18_000],
+        ['60 m short of a 120 x 90 m park, 2.5 km', park(2500, 60, 120, 90), METRIC, 9_500],
+        ['30 m short, joining switched off, 4 km', park(4000, 30), off, 47_000],
+      ];
+      for (const [name, shape, settings, least] of cases) {
+        for (const route of [shape, shape.slice().reverse()]) {
+          const { open, closed, addedM2 } = pressed('park', route, settings);
+          expect(open.loops.polygons, name).toHaveLength(0);
+          expect(open.loops.unjoined, name).toBe('far');
+          expect(open.loops.joins, name).toBeUndefined();
+          expect(addedM2, name).toBeGreaterThan(least);
+          expect(open.verdict.canForceClose, name).toBe(true);
+          expect(open.verdict.detail, name).toMatch(
+            /^Start and finish[, ].* If you did go all the way round, you can close it by hand\.$/,
+          );
+          expect(closed.verdict.detail, name).toMatch(
+            /^One loop around \S+ ha, all of it new ground\./,
+          );
+        }
+      }
+      expect(pressed('park', park(4000, 140)).open.verdict.detail).toBe(
+        'Start and finish are 4.14 km apart, too far to be joined for you. If you did go all the way round, you can close it by hand.',
+      );
+    });
+
+    it('is not made for a road with a shallow bulge in it, however long the road', () => {
+      // A road from A to B that goes round three sides of a block on the way. Where the block
+      // is less than two fifths as deep as it is long, the line along the road adds a strip.
+      const detour = (before: number, deep: number, long: number, after: number) => [
+        pt(0, 0),
+        pt(before, 0),
+        pt(before, deep),
+        pt(before + long, deep),
+        pt(before + long, 0),
+        pt(before + long + after, 0),
+      ];
+      for (const [deep, long] of [
+        [40, 200],
+        [60, 200],
+        [60, 300],
+        [100, 300],
+      ] as const) {
+        for (const [before, after] of [
+          [60, 60],
+          [1000, 1000],
+          [300, 4000],
+        ] as const) {
+          const { open, addedM2 } = pressed('road', detour(before, deep, long, after));
+          const name = `${deep} x ${long} m after ${before} m`;
+          expect(open.loops.unjoined, name).toBe('far');
+          expect(addedM2, name).toBeGreaterThan(5000);
+          expect(open.verdict.canForceClose, name).toBe(false);
+          expect(open.verdict.detail, name).not.toMatch(/by hand/);
+        }
+      }
+      // Three sides of a block half as deep as it is long are a loop with a piece missing,
+      // with a road leading up to them as without one.
+      for (const [before, after] of [
+        [0, 0],
+        [60, 60],
+        [1000, 1000],
+      ] as const) {
+        const { open } = pressed('road', detour(before, 150, 300, after));
+        expect(open.verdict.canForceClose, `${before}`).toBe(true);
+      }
+    });
+
+    it('is made on top of a join, where the line between the ends would close more', () => {
+      // Three sides of a 400 x 300 m block, on along the street, round a 250 x 200 m park at the
+      // end of it, stopped 30 m before the street is reached again: 930 m from the start. The
+      // park is joined. The line from finish to start would close the block as well.
+      const run = (deep: number): XY[] => [
+        pt(0, 0),
+        pt(0, deep),
+        pt(400, deep),
+        pt(400, 0),
+        pt(900, 0),
+        pt(900, 200),
+        pt(1150, 200),
+        pt(1150, 0),
+        pt(930, 0),
+      ];
+      const { open, closed, addedM2 } = pressed('two', run(300));
+      expect(open.loops.unjoined).toBe('far');
+      expect(open.loops.joins?.map((j) => j.end)).toEqual(['finish']);
+      expect(open.loops.areaM2 / 50_000).toBeCloseTo(1, 1);
+      expect(open.loops.byHandM2! / 120_000).toBeCloseTo(1, 1);
+      expect(addedM2 / 120_000).toBeCloseTo(1, 1);
+      expect(open.verdict.canForceClose).toBe(true);
+      expect(open.verdict.detail).toBe(
+        'One loop around 5.01 ha, all of it new ground. You stopped 30 m short of ground you had already covered; that gap was joined with a straight line (drawn on the map). If you went round more, you can close it by hand.',
+      );
+      expect(closed.verdict.detail).toMatch(
+        /^2 loops around 0\.17 km², all of it new ground\. You closed this one by hand: the 930 m between finish and start was joined with a straight line \(drawn on the map\)\.$/,
+      );
+      // The other way round the join is at the start.
+      const back = pressed('two', run(300).reverse()).open;
+      expect(back.loops.joins?.map((j) => j.end)).toEqual(['start']);
+      expect(back.verdict.canForceClose).toBe(true);
+      expect(back.verdict.detail).toMatch(
+        /^One loop around 5\.01 ha, all of it new ground\. The recording starts 30 m from ground you covered later; that gap was joined with a straight line \(drawn on the map\)\. If you went round more, you can close it by hand\.$/,
+      );
+      // Round a block 60 m deep the same line would add a strip, a seventh as deep as the 400 m
+      // that are missing: no loop with a piece missing, and no button.
+      const strip = pressed('two', run(60));
+      expect(strip.open.loops.joins).toHaveLength(1);
+      expect(strip.addedM2).toBeGreaterThan(15_000);
+      expect(strip.open.verdict.canForceClose).toBe(false);
+      expect(strip.open.verdict.detail).not.toMatch(/by hand/);
+    });
+
+    it('is made for three sides of a block up to twice as long as it is deep', () => {
+      // The long side is the one left out, so the line is as long as it can be for the ground.
+      // The third side may stop a little short as well (429 x 203 m, 28 m short).
+      for (const shape of [
+        [pt(0, 0), pt(0, 150), pt(300, 150), pt(300, 0)],
+        [pt(0, 0), pt(0, 203), pt(429, 203), pt(429, 28)],
+        [pt(0, 0), pt(0, 250), pt(600, 250), pt(600, 0)],
+      ]) {
+        const { open, addedM2 } = pressed('three', shape);
+        expect(open.loops.unjoined).toBe('far');
+        expect(addedM2).toBeLessThan(0.51 * open.loops.endGapM ** 2);
+        expect(open.verdict.canForceClose).toBe(true);
+      }
+      // Not for a block three and a half times as long as deep, nor for half a circle: that is
+      // half way round. A little more of the circle, and it is offered.
+      const arc = (turn: number) => {
+        const shape: XY[] = [];
+        for (let i = 0; i <= 100; i++) {
+          const a = (2 * Math.PI * turn * i) / 100;
+          shape.push(pt(300 * Math.cos(a), 300 * Math.sin(a)));
+        }
+        return shape;
+      };
+      const strip = [pt(0, 0), pt(0, 80), pt(274, 80), pt(274, 0)];
+      for (const shape of [strip, arc(0.45), arc(0.5)]) {
+        const { open, addedM2 } = pressed('half', shape);
+        expect(open.loops.unjoined).toBe('far');
+        expect(addedM2).toBeGreaterThan(20_000);
+        expect(open.verdict.canForceClose).toBe(false);
+        expect(open.verdict.detail).toMatch(
+          /^Start and finish, \d+ m apart, were not joined: the limit is 200 m\.$/,
+        );
+      }
+      expect(pressed('more', arc(0.55)).open.verdict.canForceClose).toBe(true);
+    });
+
+    it('is not made for half a circle however small: leaving the line is not running along it', () => {
+      // Every route is beside the line from finish to start for a few metres at each end. Counted
+      // as "along the route", those metres made the missing piece of a small half circle shorter
+      // than the line, and the button was offered at a low "Start and finish".
+      const arc = (radiusM: number, turn: number) => {
+        const shape: XY[] = [];
+        const steps = Math.round((2 * Math.PI * radiusM * turn) / 10);
+        for (let i = 0; i <= steps; i++) {
+          const a = (2 * Math.PI * turn * i) / steps;
+          shape.push(pt(radiusM * Math.cos(a), radiusM * Math.sin(a)));
+        }
+        return shape;
+      };
+      for (const [radiusM, finishSnapM] of [
+        [60, 100],
+        [60, 0],
+        [120, 200],
+        [120, 0],
+        [500, 200],
+      ] as const) {
+        const name = `radius ${radiusM} m, start and finish ${finishSnapM} m`;
+        const settings: Settings = { ...METRIC, loopParams: { ...METRIC.loopParams, finishSnapM } };
+        const { open, addedM2 } = pressed('half', arc(radiusM, 0.5), settings);
+        expect(open.loops.unjoined, name).toBe('far');
+        expect(addedM2, name).toBeGreaterThan(0.37 * open.loops.endGapM ** 2);
+        expect(addedM2, name).toBeLessThan(0.4 * open.loops.endGapM ** 2);
+        expect(open.verdict.canForceClose, name).toBe(false);
+      }
+      // Two streets at a right angle, where the line leaves both at 45 degrees: no button either.
+      for (const legM of [150, 400]) {
+        const { open } = pressed('corner', [pt(0, 0), pt(legM, 0), pt(legM, legM)]);
+        expect(open.loops.unjoined).toBe('far');
+        expect(open.verdict.canForceClose).toBe(false);
+      }
+    });
+
+    it('is not made for a way from A to B that the line would run back along', () => {
+      // 3 km along a road with a lap of a park on the way, ending a little to one side of the
+      // road; a kilometre along a road and 60 m up a side street; a start up a side street, out
+      // and back along the road and 31 m past the corner. The line home runs along the road for
+      // most of its length and encloses a sliver beside it, which is no loop.
+      const shapes: XY[][] = [
+        [
+          pt(0, 0),
+          pt(3000, 0),
+          pt(3000, 250),
+          pt(3280, 250),
+          pt(3280, 0),
+          pt(3000, 0),
+          pt(3000, -3),
+          pt(3400, -3),
+          pt(3650, -40),
+        ],
+        [pt(0, 0), pt(1000, 0), pt(1000, 60)],
+        [pt(0, 215), pt(0, 0), pt(926, 0), pt(926, 6), pt(-31, 6)],
+        // The same road and park, ending 15 m to one side: the line home passes the park 13 m
+        // off and would move its edge out that far, 3,000 m² and more beside a piece of some
+        // 60 m that is not along the route. That strip is the park's, not a loop with a piece
+        // missing.
+        [
+          pt(0, 0),
+          pt(2983, 0),
+          pt(2983, 246),
+          pt(3263, 246),
+          pt(3263, 0),
+          pt(2983, 0),
+          pt(2983, -3),
+          pt(3368, -3),
+          pt(3613, -15.5),
+        ],
+      ];
+      for (const shape of shapes) {
+        const { open, addedM2 } = pressed('ab', shape);
+        expect(open.loops.unjoined).toBe('far');
+        expect(addedM2).toBeGreaterThan(1000);
+        expect(open.verdict.canForceClose).toBe(false);
+        expect(open.verdict.detail).not.toMatch(/by hand/);
       }
     });
 
@@ -2267,9 +2990,47 @@ describe('checked against the real loop finder', () => {
 
     it('names the quarter rule and the half for the shorter join', () => {
       expect(START_FINISH_HINT).toMatch(/at most a quarter as long as the way it stands in for/);
-      expect(START_FINISH_HINT).toMatch(/the whole route, or a shorter way back to the start/);
-      expect(START_FINISH_HINT).toMatch(/up to half this distance\.$/);
-      expect(START_FINISH_HINT).not.toMatch(/corner|\brun\b/);
+      expect(START_FINISH_HINT).toMatch(
+        /the whole route, not counting what you ran there and back, or a shorter way back where the route has one/,
+      );
+      expect(START_FINISH_HINT).toMatch(
+        /When that line is not drawn, wherever you finished, the last stretch straight on to ground you had already covered can be joined instead, up to half this distance\.$/,
+      );
+      expect(START_FINISH_HINT).not.toMatch(/corner|\brun\b|refused/);
+    });
+
+    it('is right that what is run there and back does not count', () => {
+      // Three sides of a 100 x 145 m block: 390 m of route, the ends 100 m apart. That is over a
+      // quarter, and the ends are not joined. With 20 or 40 m up the street and back first, the
+      // route is 430 or 470 m, and 100 m is under a quarter of that: not joined all the same,
+      // at the default 200 m or with the slider at its top.
+      const threeSides = (w: number, h: number, warmUpM: number) =>
+        imported('three', [
+          ...(warmUpM ? [pt(0, 0), pt(-warmUpM, 0)] : []),
+          pt(0, 0),
+          pt(0, h),
+          pt(w, h),
+          pt(w, 0),
+        ]);
+      for (const finishSnapM of [200, 300]) {
+        const settings: Settings = { ...METRIC, loopParams: { ...METRIC.loopParams, finishSnapM } };
+        for (const warmUpM of [0, 20, 40]) {
+          const open = replay([threeSides(100, 145, warmUpM)], settings);
+          expect(open.loops.polygons, `${warmUpM}`).toHaveLength(0);
+          expect(open.loops.bridge, `${warmUpM}`).toBeNull();
+          expect(open.verdict.detail, `${warmUpM}`).toMatch(
+            /^Start and finish, 100 m apart, were not joined: that is more than a quarter of (the whole route|the way between them along the route)\./,
+          );
+          expect(open.verdict.canForceClose).toBe(true);
+        }
+      }
+      // 190 x 290 m: 770 m of route, and 190 m is under a quarter of it. Joined, with the
+      // warm-up as without it.
+      for (const warmUpM of [0, 40]) {
+        const closed = replay([threeSides(190, 290, warmUpM)], METRIC);
+        expect(closed.loops.bridge, `${warmUpM}`).not.toBeNull();
+        expect(closed.verdict.detail).toMatch(/ The 190 m between finish and start was joined /);
+      }
     });
 
     it('is right about the quarter: of the whole route for a plain lap', () => {
@@ -2308,6 +3069,40 @@ describe('checked against the real loop finder', () => {
       expect(at(200).unjoined).toBe('passed');
       expect(at(200).joins).toBeUndefined();
       expect(at(300).joins?.map((j) => [j.end, Math.round(j.lengthM)])).toEqual([['finish', 110]]);
+    });
+
+    it('is right that the last stretch is joined wherever the run finished', () => {
+      // 400 m out along a street, round a 250 x 200 m park at the end of it, and stopped 30 m
+      // before the street is reached again: 430 m from the start, far beyond the distance set.
+      // No line between finish and start, at any setting; the 30 m are joined all the same,
+      // while they are no more than half the distance set.
+      const park = imported('park', [
+        pt(0, 0),
+        pt(400, 0),
+        pt(400, 200),
+        pt(650, 200),
+        pt(650, 0),
+        pt(430, 0),
+      ]);
+      const at = (finishSnapM: number) =>
+        replay([park], { ...METRIC, loopParams: { ...METRIC.loopParams, finishSnapM } });
+      for (const finishSnapM of [300, 200, 80]) {
+        const { loops, verdict } = at(finishSnapM);
+        expect(loops.endGapM).toBeGreaterThan(finishSnapM + 100);
+        expect(loops.bridge).toBeNull();
+        expect(loops.joins?.map((j) => [j.end, Math.round(j.lengthM)])).toEqual([['finish', 30]]);
+        expect(verdict.detail).toBe(
+          'One loop around 5.00 ha, all of it new ground. You stopped 30 m short of ground you had already covered; that gap was joined with a straight line (drawn on the map).',
+        );
+      }
+      // Half of 50 m is too short for those 30 m, and with the distance at nothing there is no
+      // joining at all: the lap is left open, to be closed by hand.
+      for (const finishSnapM of [50, 0]) {
+        const { loops, verdict } = at(finishSnapM);
+        expect(loops.joins).toBeUndefined();
+        expect(loops.polygons).toHaveLength(0);
+        expect(verdict.canForceClose).toBe(true);
+      }
     });
   });
 

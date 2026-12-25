@@ -81,7 +81,11 @@ export interface LoopGeometry {
   endGapM: number;
   /** The finish-to-start line that was added to close the loop, if any. */
   bridge: [LngLat, LngLat] | null;
-  /** Why finish and start were left apart, when they were (and do not touch as it is). */
+  /**
+   * Why finish and start were left apart, when they were. Not set for ends that meet, or that are
+   * within the near-miss distance of each other and touch as they are; set for ends that near
+   * when a line between them would add ground all the same (they did not quite touch).
+   */
   unjoined?: Unjoined;
   /** With `passed`: how far it is from finish to start along the route itself, metres. */
   wayRoundM?: number;
@@ -93,11 +97,12 @@ export interface LoopGeometry {
    * What closing the run by hand (a straight line from finish to start) is worth, in m². While
    * the ends are left apart (`unjoined` is set): how much more ground the run would enclose with
    * that line than it does now. On a run that is closed by hand: how much of its ground is there
-   * because of the line, compared with what the run would enclose left to itself. 0 in both
-   * cases when the line makes no difference worth the name: none at all, less than the smallest
-   * patch that could count as ground on its own (about 530 m² with a 25 m gap), or a line that
-   * only runs back along the route. Absent in every other case (the ends meet or touch, or the
-   * line between them was drawn without being asked for).
+   * because of the line, compared with what the run would enclose left to itself; below 0 where
+   * it would enclose more left to itself (the line took the place of joins that closed more),
+   * by that much. 0 in both cases when the line makes no difference worth the name: none at all,
+   * less than the smallest patch that could count as ground on its own (about 530 m² with a 25 m
+   * gap), or a line that only runs back along the route. Absent in every other case (the ends
+   * meet or touch, or the line between them was drawn without being asked for).
    */
   byHandM2?: number;
 }
@@ -105,21 +110,28 @@ export interface LoopGeometry {
 /**
  * far:    further apart than the finish setting allows.
  * long:   near enough, but the joining line would be more than a quarter of the whole route.
- * passed: near enough, but the route itself already leads from one to the other by a short way
- *         (it came back past its start, say), so the line would only cut a corner.
+ * passed: near enough, and at most a quarter of the whole route, but more than a quarter of the
+ *         way the route itself leads from finish to start (`wayRoundM`). That way is shorter
+ *         than the route where the route meets itself on the way (it came back past its start
+ *         and went on, say: the line would cut that corner). It is also shorter where part of
+ *         the route is run there and back or lies off the way round (a warm-up along the
+ *         street, a lap on the side): the line may then stand in for a whole side of the loop
+ *         that is left, and cut no corner at all.
  */
 export type Unjoined = 'far' | 'long' | 'passed';
 
 /**
  * A line from the finish (or the start) straight on, the way that end was travelling, to the first
- * ground the route covers at another time. Drawn when the runner evidently came home (finish and
- * start are within the finish setting) but the direct line between the two would cut a corner:
- * the loop is then closed the way the route itself suggests, by the few metres that are missing
- * to a street already run. `line` runs from the end to the place on the route it reaches.
+ * ground the route covers at another time. Drawn when the line between finish and start is not
+ * (`unjoined` says why), wherever the two are: the loop is then closed the way the route itself
+ * suggests, by the few metres that are missing to a street already run. `line` runs from the end
+ * to the place on the route it reaches.
  *
  * Never drawn from an end that already lies on ground the route covers at another time (it has
  * not stopped short of anything), never sideways, never to close a ring of streets that were
- * only run there and back, and never on a route that came without its start or its finish.
+ * only run there and back, and never on a route that came without its start or its finish. With
+ * `far` or `long`, only from an end that had been running straight at that ground for at least
+ * twice the length of the line.
  */
 export interface Join {
   end: 'finish' | 'start';
@@ -177,6 +189,19 @@ const HEADING_SLACK = 0.15;
 const AHEAD_HALF_WIDTH_M = 8;
 /** Stepping across counts as the route's own way while it skips at most this many reaches of it. */
 const OWN_WINDOW = 3;
+/**
+ * The route doubles back between two places when it is more than this many times as far from one
+ * to the other along the route as it is straight across. (Round a street corner it is 1.4 times
+ * as far, along a wobbling line hardly more than once.)
+ */
+const DOUBLED_BACK = 2;
+
+/**
+ * Where one may step across between two places of the route that are within reach of each other:
+ * anywhere; anywhere, with ground the route covers more than once counting nothing towards the
+ * length; or only where the route doubles back (see `RouteGraph.distancesFrom`).
+ */
+type Across = 'any' | 'once' | 'back';
 
 /**
  * The route as a network of places: where one can get to from where, and how far it is.
@@ -196,6 +221,8 @@ class RouteGraph {
   readonly finish: number;
   /** Length of the route, in the paths' units. */
   readonly total: number;
+  /** What the ways from place to place along the route add up to: its length, near enough. */
+  private readonly linked: number;
   /** The samples in the order they were run: where each one is, and which place it fell in. */
   readonly sx: number[] = [];
   readonly sy: number[] = [];
@@ -206,6 +233,7 @@ class RouteGraph {
   private readonly pieceAt: number[] = [];
   private readonly places = new Map<number, number>();
   private twice: Uint8Array | null = null;
+  private passes: { first: Float64Array; last: Float64Array } | null = null;
   /** Edges along the route, as linked lists per place. */
   private readonly head: number[] = [];
   private readonly to: number[] = [];
@@ -219,6 +247,7 @@ class RouteGraph {
     private readonly reach: number,
   ) {
     let total = 0;
+    let linked = 0;
     let last = -1;
     const sample = (x: number, y: number, place: number) => {
       this.sx.push(x);
@@ -243,7 +272,11 @@ class RouteGraph {
           const x = a.x + ((b.x - a.x) * k) / steps;
           const y = a.y + ((b.y - a.y) * k) / steps;
           const to = this.place(x, y);
-          if (to !== at) this.link(at, to, Math.hypot(x - px, y - py));
+          if (to !== at) {
+            const length = Math.hypot(x - px, y - py);
+            this.link(at, to, length);
+            linked += length;
+          }
           at = to;
           px = x;
           py = y;
@@ -254,6 +287,7 @@ class RouteGraph {
       last = at;
     }
     this.total = total;
+    this.linked = linked;
     this.start = this.place(paths[0]![0]!.x, paths[0]![0]!.y);
     this.finish = last;
     const size = Math.max(1, reach);
@@ -292,12 +326,20 @@ class RouteGraph {
   }
 
   /**
-   * The shortest way from `source` to every place (Infinity where there is none). With `once`,
-   * only ground the route covers a single time counts towards the length: a street run there and
-   * back leads somewhere, but going along it is not going round anything.
+   * The shortest way from `source` to every place (Infinity where there is none).
+   *
+   * With `once`, only ground the route covers a single time counts towards the length: a street
+   * run there and back leads somewhere, but going along it is not going round anything.
+   *
+   * With `back`, one may step across only where the route doubles back on itself or comes by
+   * again: between two places that are much further apart along the route than they are straight
+   * across (`DOUBLED_BACK`). No street corner is cut that way and no wobble straightened, so
+   * the way found is as long as the route is where it follows the route, and leaves out only
+   * what the route does besides: a stretch run there and back, a lap on the side.
    */
-  distancesFrom(source: number, once = false): Float64Array {
-    const twice = once ? this.coveredTwice() : null;
+  distancesFrom(source: number, across: Across = 'any'): Float64Array {
+    const twice = across === 'once' ? this.coveredTwice() : null;
+    const passes = across === 'back' ? this.passedAt() : null;
     const n = this.x.length;
     const best = new Float64Array(n).fill(Infinity);
     best[source] = 0;
@@ -364,6 +406,12 @@ class RouteGraph {
             const ay = this.y[j]! - y;
             const d2 = ax * ax + ay * ay;
             if (d2 > reach2) continue;
+            if (passes) {
+              const apart =
+                Math.max(passes.last[i]!, passes.last[j]!) -
+                Math.min(passes.first[i]!, passes.first[j]!);
+              if (apart <= DOUBLED_BACK * Math.sqrt(d2)) continue;
+            }
             const through = twice?.[i] && twice[j] ? d : d + Math.sqrt(d2);
             if (through < best[j]!) {
               best[j] = through;
@@ -376,13 +424,9 @@ class RouteGraph {
     return best;
   }
 
-  /**
-   * Which places lie on ground the route covers at another time as well: within reach of a place
-   * the route is at more than `OWN_WINDOW` reaches of running earlier or later. Both legs of an
-   * out-and-back are such ground, a street run once is not.
-   */
-  private coveredTwice(): Uint8Array {
-    if (this.twice) return this.twice;
+  /** How far along the route it is when it first comes to each place, and when it last does. */
+  private passedAt(): { first: Float64Array; last: Float64Array } {
+    if (this.passes) return this.passes;
     const n = this.x.length;
     const first = new Float64Array(n).fill(Infinity);
     const last = new Float64Array(n).fill(-Infinity);
@@ -392,6 +436,19 @@ class RouteGraph {
       if (along < first[place]!) first[place] = along;
       if (along > last[place]!) last[place] = along;
     }
+    this.passes = { first, last };
+    return this.passes;
+  }
+
+  /**
+   * Which places lie on ground the route covers at another time as well: within reach of a place
+   * the route is at more than `OWN_WINDOW` reaches of running earlier or later. Both legs of an
+   * out-and-back are such ground, a street run once is not.
+   */
+  private coveredTwice(): Uint8Array {
+    if (this.twice) return this.twice;
+    const n = this.x.length;
+    const { first, last } = this.passedAt();
     const twice = new Uint8Array(n);
     const size = Math.max(1, this.reach);
     const reach2 = this.reach * this.reach;
@@ -417,6 +474,21 @@ class RouteGraph {
     }
     this.twice = twice;
     return twice;
+  }
+
+  /**
+   * How much of the route is not on the way from finish to start: what it runs there and back
+   * on the way (a warm-up up the street, a look into a side street), or does on the side. Taken
+   * as the difference between the route and the shortest way back along it without cutting
+   * corners (`back`), so for a route that only leads from start to finish it is nothing at all.
+   * (Where a stretch run there and back hangs off a street corner, that one corner is cut with
+   * it: some ten metres too much.) Less than one step of the graph counts as nothing, and so
+   * does a route in pieces with no such way from one piece to the next.
+   */
+  doubledBack(): number {
+    const way = this.distancesFrom(this.finish, 'back')[this.start]!;
+    const besides = this.linked - way;
+    return Number.isFinite(besides) && besides > GRAPH_STEP ? besides : 0;
   }
 
   /**
@@ -522,6 +594,38 @@ class RouteGraph {
       if (straight) return { x: ux, y: uy };
     }
     return null;
+  }
+
+  /**
+   * True when an end had been running straight at the point (`tx`, `ty`) for at least `span`:
+   * from the first sample that far back, through the end and on to the point, the route keeps
+   * to one line. It may stray from it by as much as a heading may (`HEADING_SLACK` of the span),
+   * or by the width a street is allowed to either side where that is more.
+   */
+  ranStraightAt(end: End, tx: number, ty: number, span: number): boolean {
+    const { at, step, pieceEnd } = this.from(end);
+    const ex = this.sx[at]!;
+    const ey = this.sy[at]!;
+    let back = -1;
+    for (let i = at + step; i !== pieceEnd + step; i += step) {
+      if (Math.hypot(this.sx[i]! - ex, this.sy[i]! - ey) >= span) {
+        back = i;
+        break;
+      }
+    }
+    if (back < 0) return false;
+    const length = Math.hypot(ex - this.sx[back]!, ey - this.sy[back]!);
+    const ux = (ex - this.sx[back]!) / length;
+    const uy = (ey - this.sy[back]!) / length;
+    const slack = Math.max(HEADING_SLACK * span, AHEAD_HALF_WIDTH_M * SCALE);
+    for (let i = at + step; i !== back; i += step) {
+      const dx = this.sx[i]! - ex;
+      const dy = this.sy[i]! - ey;
+      if (Math.abs(dx * uy - dy * ux) > slack || dx * ux + dy * uy > slack) return false;
+    }
+    const dx = tx - ex;
+    const dy = ty - ey;
+    return Math.abs(dx * uy - dy * ux) <= slack && dx * ux + dy * uy > 0;
   }
 
   /**
@@ -632,6 +736,14 @@ type Line64 = [{ x: number; y: number }, { x: number; y: number }];
 /** How long a join to ground covered at another time may be, as a share of the finish setting. */
 const JOIN_SHARE = 0.5;
 /**
+ * A join from an end that is not near the other end needs a run-up: the route must have been
+ * running straight at the place joined for this many times the length of the join, and for no
+ * less than a heading is read off. (A lap of a park that stops 60 m short of the street has come
+ * 100 m and more along its last side. Twenty metres into a drive that points at a street 90 m
+ * further on is not a lap that stopped short.)
+ */
+const RUN_UP = 2;
+/**
  * A way round at least this share of the route's own length is the route itself: nothing on it
  * leads back any sooner.
  */
@@ -645,6 +757,12 @@ interface Closing {
   /** The lines that are joins to ground covered at another time, in order. */
   joins: { end: 'finish' | 'start'; line: Line64 }[];
   unjoined?: Unjoined;
+  /**
+   * Why no line was drawn between two ends that are within the near-miss distance of each other.
+   * Such ends are expected to touch as they are; this is the reason to give if they turn out
+   * not to (see `findLoops`).
+   */
+  ifApart?: Unjoined;
   /** With `passed`: the way from finish to start along the route, in path units. */
   way?: number;
 }
@@ -660,11 +778,13 @@ interface Closing {
  * past its start and went on round the corner it is the short way back along the street, and the
  * line would claim the buildings on the corner: no. (Stepping across also cuts every street
  * corner a little. A way round that is shorter than the route for that reason alone is the route
- * itself, and the line is then judged against the whole of it.)
+ * itself, and the line is then judged against the whole of it, less whatever the route runs
+ * there and back on the way: a warm-up up the street and back is no part of the way round.)
  *
- * When that line is refused although the two ends are near enough, the runner did come home, and
- * may still have stopped just short of closing a loop: round the block and 40 m before the street
- * they set out on. So an end may then be joined to the street it stopped short of:
+ * When that line is refused, for whichever reason, the runner may still have stopped just short
+ * of closing a loop: round the block and 40 m before the street they set out on, or out along a
+ * street, round the park at the end of it and 30 m before the street is reached again, a long
+ * way from the door. So an end may then be joined to the street it stopped short of:
  *
  *   - The line goes straight on, the way the end was travelling (for the start: back the way the
  *     recording would have come from), to the first of the route that lies ahead, give or take
@@ -677,7 +797,14 @@ interface Closing {
  *     run there and back are an out-and-back however they are arranged, and a line that would
  *     close a ring of them claims ground nobody went round.
  *   - Such a line has less going for it than one between the two ends, so it may be half as long
- *     at most (JOIN_SHARE of the finish setting), and never longer than the line that was refused.
+ *     at most (JOIN_SHARE of the finish setting, so none at all with the setting off), and never
+ *     longer than the line that was refused.
+ *   - Where the two ends are too far apart for a line between them, or that line would be too
+ *     much of the whole route, nothing says that the runner came home, and a few metres that
+ *     happen to point at a street are not a loop stopped short: a run from A to B that ends 20 m
+ *     into a drive, with a street it ran earlier 90 m beyond. The end must then have been running
+ *     straight at the place it is joined to for twice the length of the line (`RUN_UP`), as one
+ *     has who stops on the last side of a park. Less than that is left to closing by hand.
  *
  * Both ends are judged on the route as it was run, and the shorter line is drawn first, so the
  * same route run the other way round gets the same lines.
@@ -685,15 +812,18 @@ interface Closing {
  * A route that came without its start or its finish (`hidden`) gets no line to a street at
  * either end. Where such a line begins or stops, the runner neither set out nor stopped: they
  * were on their way, and what looks like stopping short of a street is only where the line was
- * cut. Nor can the other end be judged, when only one is missing. That the two are near each
- * other does not show that the runner came home, and the stretch that is missing lies just
- * there: whether the end that is real stands on ground covered at another time, and which
- * streets were run only once, cannot be told without it. The two ends of the line may still be
- * joined to each other under the rule at the top: what is missing then lies between them.
+ * cut. Nor can the other end be judged, when only one is missing: whether the end that is real
+ * stands on ground covered at another time, and which streets were run only once, cannot be
+ * told without the stretch that is missing. The two ends of the line may still be joined to
+ * each other under the rule at the top: what is missing then lies between them.
  *
  * Ends no further apart than the near-miss setting touch anyway. The line is still drawn between
  * them, because a straight edge is truer than the dent the ribbon would leave (and a very small
- * loop does not survive the dent).
+ * loop does not survive the dent). Where the line may not be drawn (the finish setting is lower
+ * still, or the route is too short for it), the ends are left to touch by themselves, which at
+ * the last metre or two of the near-miss distance they do not always do: `findLoops` looks at
+ * what came of it, and where a line would have made a difference it says that the ends were left
+ * apart, and why, as it does for ends further apart.
  */
 function closeEnds(
   paths: Paths64,
@@ -722,39 +852,50 @@ function closeEnds(
   // Ends no further apart than the near-miss setting count as touching, like any two parts of a
   // route. No line that short can cut a corner worth the name.
   if (endGap <= touching) {
-    return { lines: short && endGap <= snap ? [direct] : [], bridged: false, joins: [] };
+    if (short && endGap <= snap) return { lines: [direct], bridged: false, joins: [] };
+    return { lines: [], bridged: false, joins: [], ifApart: endGap > snap ? 'far' : 'long' };
   }
-  if (endGap > snap) return { lines: [], bridged: false, joins: [], unjoined: 'far' };
-  if (!short) return { lines: [], bridged: false, joins: [], unjoined: 'long' };
+  // Too far apart for the line between them, or the line would be too much of the whole route.
+  // Such ends may still be joined to a street they stop short of (see above), unless there is
+  // nothing a join could reach: further than the reach it would have to be, and nearer than
+  // `within`.
+  const refused: Unjoined | null = endGap > snap ? 'far' : !short ? 'long' : null;
+  const within = Math.min(endGap, JOIN_SHARE * snap);
+  if (refused && (hidden || within <= reach)) {
+    return { lines: [], bridged: false, joins: [], unjoined: refused };
+  }
 
   const graph = new RouteGraph(paths, reach);
-  const fromFinish = graph.distancesFrom(graph.finish);
-  const round = fromFinish[graph.start]!;
-  // (No way round at all: the route is in pieces, across a lift say. The whole of it then stands
-  // in for the way round, as far as that goes; the line cannot close a loop across the break.)
-  if (!Number.isFinite(round) || endGap <= MAX_BRIDGE_FRACTION * round) {
-    return { lines: [direct], bridged: true, joins: [] };
+  const closing: Closing = { lines: [], bridged: false, joins: [], unjoined: refused ?? 'passed' };
+  if (!refused) {
+    const fromFinish = graph.distancesFrom(graph.finish);
+    const round = fromFinish[graph.start]!;
+    // (No way round at all: the route is in pieces, across a lift say. The whole of it then
+    // stands in for the way round, as far as that goes; the line cannot close a loop across the
+    // break.)
+    if (!Number.isFinite(round) || endGap <= MAX_BRIDGE_FRACTION * round) {
+      return { lines: [direct], bridged: true, joins: [] };
+    }
+    // The way round came out shorter than the route only because corners are cut and wobble is
+    // straightened on the way: there is no shorter way back than the route itself, and the line
+    // was already found to be at most a quarter of that. This lets a line through that the
+    // measure above refused, so it is settled with a longer reach: a route that passes itself
+    // within the width that never counts as ground (`strip`) does have a shorter way back.
+    //
+    // "The route" is then the route less what it runs there and back or does on the side: a
+    // warm-up up the street and back makes the route longer, not the loop, and must not get a
+    // line through that is refused without it.
+    const wide = new RouteGraph(paths, Math.max(reach, strip));
+    if (
+      wide.distancesFrom(wide.finish)[wide.start]! >= NO_SHORTCUT * wide.ownLength() &&
+      endGap <= MAX_BRIDGE_FRACTION * (total - wide.doubledBack())
+    ) {
+      return { lines: [direct], bridged: true, joins: [] };
+    }
+    closing.way = round;
   }
-  // The way round came out shorter than the route only because corners are cut and wobble is
-  // straightened on the way: there is no shorter way back than the route itself, and the line was
-  // already found to be at most a quarter of that. This lets a line through that the measure
-  // above refused, so it is settled with a longer reach: a route that passes itself within the
-  // width that never counts as ground (`strip`) does have a shorter way back.
-  const wide = new RouteGraph(paths, Math.max(reach, strip));
-  if (wide.distancesFrom(wide.finish)[wide.start]! >= NO_SHORTCUT * wide.ownLength()) {
-    return { lines: [direct], bridged: true, joins: [] };
-  }
-
-  const closing: Closing = {
-    lines: [],
-    bridged: false,
-    joins: [],
-    unjoined: 'passed',
-    way: round,
-  };
   // An end that is not the run's own has not stopped short of anything (see above).
   if (hidden) return closing;
-  const within = Math.min(endGap, JOIN_SHARE * snap);
   /** Where a line from an end would go: straight on to the first of the route that lies ahead. */
   const ahead = (end: End, from: { x: number; y: number }) => {
     if (graph.returnsTo(end)) return null;
@@ -766,12 +907,16 @@ function closeEnds(
       { ...from },
       { x: Math.round(graph.sx[to]!), y: Math.round(graph.sy[to]!) },
     ];
+    const length = Math.hypot(line[1].x - from.x, line[1].y - from.y);
+    // Far from the other end, a few metres that happen to point at a street are not enough.
+    const runUp = Math.max(RUN_UP * length, HEADING_SPANS_M[0]! * SCALE);
+    if (refused && !graph.ranStraightAt(end, line[1].x, line[1].y, runUp)) return null;
     return {
       end,
       line,
       place: graph.sPlace[to]!,
       own: end === 'finish' ? graph.finish : graph.start,
-      length: Math.hypot(line[1].x - from.x, line[1].y - from.y),
+      length,
     };
   };
   type Ahead = NonNullable<ReturnType<typeof ahead>>;
@@ -779,7 +924,7 @@ function closeEnds(
   // covers once: a ring of streets that were each run there and back was not gone round. (A place
   // there is no way round to is on another piece of the route; a line to it would close nothing.)
   const worth = (join: Ahead) => {
-    const way = graph.distancesFrom(join.own, true)[join.place]!;
+    const way = graph.distancesFrom(join.own, 'once')[join.place]!;
     return Number.isFinite(way) && join.length <= MAX_BRIDGE_FRACTION * way;
   };
   const add = (join: Ahead) => {
@@ -829,28 +974,38 @@ function settleLongitudes(shape: LngLat[], others: LngLat[][] = []): void {
 }
 
 /**
- * True when `line` lies on the route from end to end: every few metres of it are within a few
- * metres (one or two squares of GRAPH_STEP) of somewhere the route goes.
+ * The squares `runsAlong` works on are this share of the near-miss distance at most, and never
+ * larger than GRAPH_STEP (which is what the share comes to at the default 25 m).
  */
-function runsAlong(line: Line64, route: Paths64): boolean {
+const ALONG_SHARE = 0.16;
+
+/**
+ * True when `line` lies on the route from end to end: every square of side `cell` that it crosses
+ * has the route passing through it or through a square next to it.
+ *
+ * A line like that lies inside the ribbon the route already has, and adding it changes nothing
+ * worth the name. That only holds while the squares are small against the ribbon: with `cell` at
+ * `ALONG_SHARE` of the near-miss distance, no part of the line is further from the route than
+ * 0.45 of that distance (two squares, corner to corner), and the ribbon reaches half of it. A
+ * wider tolerance would also take a line for the route where it is what closes a loop: the few
+ * metres missing between two ends that do not touch, or the way across between two pavements
+ * that do not.
+ */
+function runsAlong(line: Line64, route: Paths64, cell: number): boolean {
   const [from, to] = line;
   const length = Math.hypot(to.x - from.x, to.y - from.y);
-  const steps = Math.max(1, Math.ceil(length / GRAPH_STEP));
+  const steps = Math.max(1, Math.ceil(length / cell));
   const onLine = new Set<number>();
   for (let k = 0; k <= steps; k++) {
     onLine.add(
-      cellKey(
-        from.x + ((to.x - from.x) * k) / steps,
-        from.y + ((to.y - from.y) * k) / steps,
-        GRAPH_STEP,
-      ),
+      cellKey(from.x + ((to.x - from.x) * k) / steps, from.y + ((to.y - from.y) * k) / steps, cell),
     );
   }
   // Tick off the squares of the line that the route passes through or next to.
   const tick = (x: number, y: number) => {
     for (let dx = -1; dx <= 1 && onLine.size; dx++) {
       for (let dy = -1; dy <= 1; dy++) {
-        onLine.delete(cellKey(x + dx * GRAPH_STEP, y + dy * GRAPH_STEP, GRAPH_STEP));
+        onLine.delete(cellKey(x + dx * cell, y + dy * cell, cell));
       }
     }
   };
@@ -859,7 +1014,7 @@ function runsAlong(line: Line64, route: Paths64): boolean {
     for (let i = 1; i < path.length && onLine.size; i++) {
       const a = path[i - 1]!;
       const b = path[i]!;
-      const hops = Math.max(1, Math.ceil(Math.hypot(b.x - a.x, b.y - a.y) / GRAPH_STEP));
+      const hops = Math.max(1, Math.ceil(Math.hypot(b.x - a.x, b.y - a.y) / cell));
       for (let k = 1; k <= hops; k++) {
         tick(a.x + ((b.x - a.x) * k) / hops, a.y + ((b.y - a.y) * k) / hops);
       }
@@ -998,7 +1153,7 @@ export function findLoops(
     line: toLine(line),
     lengthM: Math.hypot(line[1].x - line[0].x, line[1].y - line[0].y) / SCALE,
   }));
-  const unjoined = closing.unjoined;
+  let unjoined = closing.unjoined;
   const wayRound = closing.way !== undefined ? { wayRoundM: Math.round(closing.way / SCALE) } : {};
   // 1 + 2: ribbon, then keep only its outer contours (i.e. fill every hole). 3 to 5: see groundOf.
   const filled = ribbonOf(paths, d);
@@ -1054,11 +1209,12 @@ export function findLoops(
         ? 0
         : countedM2(tree, minAreaM2) -
           countedM2(groundOf(ribbonOf(route.concat(own.lines), d), d, w), minAreaM2);
-  } else if (unjoined) {
+  } else if (unjoined ?? closing.ifApart) {
     // A line that only runs along the route (back down the street the run went out on) encloses
     // nothing, and is told apart cheaply. For any other line the area steps are run once more,
     // on the ribbon with the line added.
-    if (!closing.lines.length && runsAlong(direct, whole)) {
+    const cell = Math.max(1, Math.round(Math.min(GRAPH_STEP, ALONG_SHARE * gapM * SCALE)));
+    if (!closing.lines.length && runsAlong(direct, whole, cell)) {
       byHandM2 = 0;
     } else {
       const before = closing.lines.length ? ribbonOf(route, d) : filled;
@@ -1074,6 +1230,22 @@ export function findLoops(
         ) - countedM2(tree, minAreaM2);
     }
   }
+  // Less than the smallest patch that can count (a circle as wide as the narrowest ground that
+  // survives step 4) is an edge moving a little, not more ground. A run that is closed by hand
+  // can also have lost by it: the line took the place of joins that enclosed more. That much
+  // or more is reported as a loss, below zero.
+  if (byHandM2 !== undefined) {
+    const least = Math.PI * w * w;
+    if (byHandM2 < least && !(options.forceClose && byHandM2 <= -least)) byHandM2 = 0;
+  }
+  if (closing.ifApart) {
+    // Ends within the near-miss distance of each other, and no line between them. Where a line
+    // would add ground all the same, they did not touch after all (or touch with a dent that
+    // cost the run a loop): they were left apart like any others. Otherwise there is nothing
+    // to say about them.
+    if (byHandM2) unjoined = closing.ifApart;
+    else byHandM2 = undefined;
+  }
 
   found.sort((a, b) => b.areaM2 - a.areaM2);
   return {
@@ -1086,10 +1258,6 @@ export function findLoops(
     ...wayRound,
     ...(found.length && joins.length ? { joins } : {}),
     ...(tooSmallM2 > 0 ? { tooSmallM2: Math.round(tooSmallM2) } : {}),
-    // Less than the smallest patch that can count (a circle as wide as the narrowest ground that
-    // survives step 4) is an edge moving a little, not more ground.
-    ...(byHandM2 !== undefined
-      ? { byHandM2: byHandM2 >= Math.PI * w * w ? Math.round(byHandM2) : 0 }
-      : {}),
+    ...(byHandM2 !== undefined ? { byHandM2: Math.round(byHandM2) } : {}),
   };
 }

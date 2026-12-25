@@ -19,10 +19,14 @@ workouts straight from Apple Health.
 - **But a shortcut is not a loop.** The straight line is only drawn when it stands in for a small
   part of the way round (a quarter at most). If the route itself already leads from finish to
   start by a short way (you started up a side street, or came back past your front door), a line
-  between the two would cut across ground you never went round, so it is left out. What can be
-  joined instead is the last stretch straight on to a street you had already covered, when you
-  stopped a little short of it (up to half the distance above, 100 m) and that stretch is a small
-  part of the loop it closes. Never a line sideways to the next street.
+  between the two would cut across ground you never went round, so it is left out. A warm-up up
+  the street and back is no part of the way round either. What can be joined when that line is
+  not drawn, wherever you finished, is the last stretch straight on to a street you had already
+  covered, when you stopped a little short of it (up to half the distance above, 100 m) and that
+  stretch is a small part of the loop it closes. Where finish and start are too far apart for a
+  line between them, you must also have been running straight at that street for at least twice
+  as far as you stopped short of it: a few steps into a side street do not claim the block behind
+  it. Never a line sideways to the next street.
 - **Recordings are tidied first.** Positions the GPS made up (a jump across town, a fix that hangs
   where you were ten minutes ago) are dropped, and a stretch of a run covered by car or train is
   cut out, so that neither can close a loop for you.
@@ -36,9 +40,12 @@ workouts straight from Apple Health.
 - **Every run tells you what it did.** Tap a run on the map or in the list to see the ground it
   enclosed, how much of that was new, and, when it claimed nothing, why. Where finish and start
   were left apart and a straight line between them would add ground, you can close the run by
-  hand. Beyond the 200 m that is offered only for a loop with a piece missing (the line would take
-  in at least half the square on it), not for a run from A to B. You can also set a run aside or
-  correct its activity type.
+  hand. Beyond the 200 m, and for a run that already has an end joined to a street, that is offered
+  only for a loop with a piece missing, not for a run from A to B: the ground the line would add
+  has to be at least two fifths of the square on the missing piece, which is the part of the line
+  that does not run back along the route, however long the street it runs back along. A strip
+  between the line and a loop the run already has does not count as added ground. You can also
+  set a run aside or correct its activity type.
 
 All of these numbers can be changed under **Settings → What counts as a loop**; the whole territory
 is recalculated when you do. By default runs and trail runs claim territory; walks, hikes and rides

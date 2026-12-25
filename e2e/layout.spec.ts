@@ -466,7 +466,7 @@ for (const size of [
   { width: 1440, height: 900 },
   { width: 1280, height: 720 },
 ]) {
-  test(`at ${size.width}x${size.height} the line the card calls dashed is seen as dashes between the dots`, async ({
+  test(`at ${size.width}x${size.height} the line the card says is drawn on the map is seen as dashes between the dots`, async ({
     page,
   }) => {
     test.skip(isPhoneLayout(page) !== size.width < 700, 'Another test covers this layout');
@@ -474,7 +474,7 @@ for (const size of [
     await openApp(page);
     await loadDemo(page);
     await openRun(page, 'Almost made it round');
-    await expect(page.locator('.runcard .verdict')).toContainText('(dashed on the map)');
+    await expect(page.locator('.runcard .verdict')).toContainText('(drawn on the map)');
     await runInView(page, 'as opened');
     // Let the map finish drawing what it has moved to.
     await page.waitForTimeout(600);
