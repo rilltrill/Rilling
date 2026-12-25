@@ -313,20 +313,28 @@ describe('the start and finish dots', () => {
       const stops = size.slice(3) as number[];
       const zooms = stops.filter((_, i) => i % 2 === 0);
       const radii = stops.filter((_, i) => i % 2 === 1);
-      // The stops rise, as the map demands, from the small dot to the full one.
+      // The stops rise, as the map demands. The dot is full-sized at both ends of them (far out,
+      // where the line is too short to show a dash and a gap, and close in) and small in between.
       for (let i = 1; i < zooms.length; i++) expect(zooms[i]!).toBeGreaterThan(zooms[i - 1]!);
-      expect(radii[0]!).toBeCloseTo(radius * 0.6, 5);
+      expect(radii[0]!).toBeCloseTo(radius, 5);
+      expect(Math.min(...radii)).toBeCloseTo(radius * 0.6, 5);
       expect(radii[radii.length - 1]!).toBeCloseTo(radius, 5);
 
       const moved = look(map, id)['circle-translate'] as unknown[];
-      const first = (moved[4] as ['literal', [number, number]])[1];
-      const last = (moved[moved.length - 1] as ['literal', [number, number]])[1];
-      // Zoomed out the dot stands back from the line by its whole (small) radius, away from the
-      // other dot, which lies due east or west of it here. Zoomed in it is back in place.
-      expect(Math.abs(first[0])).toBeCloseTo((radius + 2.5) * 0.6, 5);
-      expect(first[1]).toBeCloseTo(0, 5);
-      expect(Math.sign(first[0])).toBe(id === 'rl-sel-finish' ? -1 : 1);
-      expect(last).toEqual([0, 0]);
+      const shifts = moved
+        .slice(3)
+        .filter((_, i) => i % 2 === 1)
+        .map((stop) => (stop as ['literal', [number, number]])[1]);
+      // Far out the dot is on its place: the ring of the start is centred on the start.
+      expect(Math.hypot(...shifts[0]!)).toBeCloseTo(0, 5);
+      // While the line is short but can be seen, the dot stands back from it by its whole (small)
+      // radius, away from the other dot, which lies due east or west of it here. Zoomed in it is
+      // back in place.
+      const furthest = shifts.reduce((a, b) => (Math.abs(b[0]) > Math.abs(a[0]) ? b : a));
+      expect(Math.abs(furthest[0])).toBeCloseTo((radius + 2.5) * 0.6, 5);
+      expect(furthest[1]).toBeCloseTo(0, 5);
+      expect(Math.sign(furthest[0])).toBe(id === 'rl-sel-finish' ? -1 : 1);
+      expect(shifts[shifts.length - 1]).toEqual([0, 0]);
     }
   });
 

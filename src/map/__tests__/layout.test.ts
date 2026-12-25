@@ -396,10 +396,10 @@ describe('a dot at the end of a closing line', () => {
     }
   });
 
-  it('leaves the line to be seen however short it is on screen', () => {
+  it('leaves the line to be seen, down to the shortest in which a dash and a gap fit', () => {
     // 17 and 12 pixels are what a 40 m gap comes to with a whole run fitted on a phone; 8 on a
     // small one. Drawn at full size and in place the two dots cover 15.5 pixels between them.
-    for (const px of [30, 24, 17, 14, 12, 8, 5]) {
+    for (const px of [30, 24, 17, 14, 12, 8, 5, 4.2]) {
       expect(seen(px), `${px} px`).toBeGreaterThanOrEqual(Math.min(px, 14) - 1e-9);
     }
   });
@@ -436,16 +436,41 @@ describe('a dot at the end of a closing line', () => {
     expect(b.radius + b.stroke + b.shift[1]).toBeCloseTo(1.5, 6);
   });
 
+  it('stays on its place, at its usual size, while the line is too short to be seen as dashed', () => {
+    // A 30 m gap in a run of some kilometres, fitted on a phone: 1.4 to 3.6 pixels. No dash and
+    // gap fit in that. The dots once stepped back from it all the same, which showed a stub and
+    // put the start's ring beside the start.
+    for (const px of [1.4, 2.4, 3.6]) {
+      const { finish, start } = between(px);
+      expect(dotLook(FINISH, finish, 14), `${px} px`).toEqual({ ...FINISH, shift: [0, 0] });
+      expect(dotLook(START, start, 14), `${px} px`).toEqual({ ...START, shift: [0, 0] });
+    }
+    // From 4.2 pixels on a dash and a gap show: the dots are small and clear of the whole line.
+    for (const px of [4.2, 5.5, 8, 12]) {
+      expect(seen(px), `${px} px`).toBeCloseTo(px, 6);
+      expect(dotLook(START, between(px).start, 14).radius).toBeCloseTo(4.5 * 0.6, 6);
+    }
+    // In between they move apart, a little at a time.
+    const part = dotLook(START, between(3.9).start, 14);
+    expect(part.shift[0]).toBeGreaterThan(1);
+    expect(part.shift[0]).toBeLessThan((2.7 + 1.5) * 1);
+    expect(part.radius).toBeGreaterThan(2.7);
+    expect(part.radius).toBeLessThan(4.5);
+  });
+
   it('changes smoothly with the zoom, and only over the zooms the map is told about', () => {
     const { finish } = between(17);
     const zooms = dotZooms(finish);
     expect(zooms.length).toBeGreaterThan(4);
     for (let i = 1; i < zooms.length; i++) expect(zooms[i]!).toBeGreaterThan(zooms[i - 1]!);
-    // 17 pixels at zoom 14: 14 pixels a little below that, 44 a good zoom level above.
-    expect(zooms[0]!).toBeCloseTo(14 + Math.log2(14 / 17), 6);
+    // 17 pixels at zoom 14: 3.6 pixels two levels below that, 44 a good zoom level above.
+    expect(zooms[0]!).toBeCloseTo(14 + Math.log2(3.6 / 17), 6);
     expect(zooms[zooms.length - 1]!).toBeCloseTo(14 + Math.log2(44 / 17), 6);
     // Outside those zooms nothing changes any more.
-    expect(dotLook(FINISH, finish, zooms[0]! - 3)).toEqual(dotLook(FINISH, finish, zooms[0]!));
+    expect(dotLook(FINISH, finish, zooms[0]! - 3)).toEqual({ ...FINISH, shift: [0, 0] });
+    const lowest = dotLook(FINISH, finish, zooms[0]!);
+    expect(lowest.radius).toBeCloseTo(6, 6);
+    expect(Math.hypot(...lowest.shift)).toBeCloseTo(0, 6);
     expect(dotLook(FINISH, finish, zooms[zooms.length - 1]! + 3)).toEqual({
       radius: 6,
       stroke: 2.5,

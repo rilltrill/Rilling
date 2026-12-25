@@ -212,6 +212,14 @@ const JOIN_CLEAR_OF_DOTS_PX = 44;
 const DOT_MIN_SCALE = 0.6;
 /** This much of a closing line is kept free of dots, or all of it when it is shorter. */
 const JOIN_SHOWN_PX = 14;
+/**
+ * A closing line no longer than the first of these on screen is one stub whatever is done: no
+ * dash and gap fit in it. From the second on they do. Up to the first the dots do not give way
+ * (it would show nothing, and it moved the ring off the start by its own width); between the two
+ * they move apart.
+ */
+const JOIN_NO_DASHES_PX = 3.6;
+const JOIN_DASHES_FROM_PX = 4.2;
 
 /** A closing line shorter than this on screen is drawn with finer dashes. */
 const FINE_DASHES_BELOW_PX = 30;
@@ -308,13 +316,20 @@ export function dotLook(
 ): DotLook {
   if (!join) return { radius: base.radius, stroke: base.stroke, shift: [0, 0] };
   const length = join.px0 * 2 ** zoom;
-  const scale = Math.max(DOT_MIN_SCALE, Math.min(1, length / JOIN_CLEAR_OF_DOTS_PX));
+  // How far the dot gives way at all: not for a line too short to be seen as dashed, where it
+  // stays on its place at its usual size, as for a run without such a line.
+  const aside = Math.max(
+    0,
+    Math.min(1, (length - JOIN_NO_DASHES_PX) / (JOIN_DASHES_FROM_PX - JOIN_NO_DASHES_PX)),
+  );
+  const smallest = Math.max(DOT_MIN_SCALE, Math.min(1, length / JOIN_CLEAR_OF_DOTS_PX));
+  const scale = 1 - aside * (1 - smallest);
   const reach = (base.radius + base.stroke) * scale;
   // How much of the line this dot may lie on: its share of what is left over once the part to be
   // shown is taken off.
   const spare = Math.max(0, length - JOIN_SHOWN_PX);
   const mayCover = join.shared ? spare / 2 : spare;
-  const back = Math.max(0, Math.min(reach, reach - mayCover));
+  const back = aside * Math.max(0, Math.min(reach, reach - mayCover));
   return {
     radius: base.radius * scale,
     stroke: base.stroke * scale,
@@ -328,8 +343,15 @@ export function dotLook(
  */
 export function dotZooms(join: JoinAtDot | null): number[] {
   if (!join || !(join.px0 > 0)) return [];
-  const from = Math.log2(JOIN_SHOWN_PX / join.px0);
-  const to = Math.log2(JOIN_CLEAR_OF_DOTS_PX / join.px0);
-  const steps = 8;
-  return Array.from({ length: steps + 1 }, (_, i) => from + ((to - from) * i) / steps);
+  const zoomAt = (px: number) => Math.log2(px / join.px0);
+  const between = (fromPx: number, toPx: number, steps: number) =>
+    Array.from(
+      { length: steps + 1 },
+      (_, i) => zoomAt(fromPx) + ((zoomAt(toPx) - zoomAt(fromPx)) * i) / steps,
+    );
+  // Twice: where the dots begin to give way to the line, and where they come back over it.
+  return [
+    ...between(JOIN_NO_DASHES_PX, JOIN_DASHES_FROM_PX, 3),
+    ...between(JOIN_SHOWN_PX, JOIN_CLEAR_OF_DOTS_PX, 8),
+  ];
 }
