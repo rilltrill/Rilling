@@ -1426,6 +1426,78 @@ describe('findLoops: what closing by hand is worth', () => {
     expect(byHand.byHandM2).toBe(0);
   });
 
+  it('is what the line adds however low the near-miss setting', () => {
+    const sum = (areas: number[]) => areas.reduce((a, b) => a + b, 0);
+    const worth = (shape: XY[], gapM: number) => {
+      const track = [place(densify(shape), NYC)];
+      const low: LoopParams = { gapM, finishSnapM: 0, minAreaM2: 1000 };
+      const asItIs = findLoops(track, low);
+      const byHand = findLoops(track, low, { forceClose: true });
+      return { asItIs, byHand, added: sum(byHand.areasM2) - sum(asItIs.areasM2) };
+    };
+    // A lap of a 200 x 120 m block stopped a few metres short of its start, with "Near misses"
+    // set lower than that and "Start and finish" off: the ends neither touch nor are joined, and
+    // the few metres between them are all that is missing.
+    for (const [gapM, short] of [
+      [5, 5.5],
+      [5, 9],
+      [5, 15.5],
+      [10, 14],
+      [15, 15.5],
+    ] as const) {
+      const { asItIs, byHand, added } = worth(
+        [
+          [0, 0],
+          [200, 0],
+          [200, 120],
+          [0, 120],
+          [0, short],
+        ],
+        gapM,
+      );
+      const label = `near misses ${gapM} m, ${short} m short`;
+      expect(asItIs.unjoined, label).toBe('far');
+      expect(sum(asItIs.areasM2), label).toBe(0);
+      expect(added, label).toBeGreaterThan(23000);
+      expect(asItIs.byHandM2! / added, label).toBeCloseTo(1, 2);
+      expect(byHand.byHandM2! / added, label).toBeCloseTo(1, 2);
+    }
+    // A lap of a 300 x 200 m block that comes back on the other pavement, 8 m from the street it
+    // set out on, and stops 60 m past the start. The line between the ends runs beside the route
+    // all the way, but with near misses at 5 m the two pavements do not touch: the line is what
+    // closes the lap.
+    const otherPavement = worth(
+      [
+        [100, 0],
+        [300, 0],
+        [300, 200],
+        [0, 200],
+        [0, 8],
+        [160, 8],
+      ],
+      5,
+    );
+    expect(otherPavement.asItIs.unjoined).toBe('far');
+    expect(otherPavement.added).toBeGreaterThan(50000);
+    expect(otherPavement.asItIs.byHandM2! / otherPavement.added).toBeCloseTo(1, 2);
+    // With the default 25 m the two pavements touch, the lap is closed as it is, and the same
+    // line adds nothing.
+    const touching = worth(
+      [
+        [100, 0],
+        [300, 0],
+        [300, 200],
+        [0, 200],
+        [0, 8],
+        [160, 8],
+      ],
+      25,
+    );
+    expect(sum(touching.asItIs.areasM2)).toBeGreaterThan(50000);
+    expect(touching.asItIs.byHandM2).toBe(0);
+    expect(Math.abs(touching.added)).toBeLessThan(500);
+  });
+
   it('is left out when the ends meet, touch or were joined without being asked', () => {
     const lap = findLoops([place(densify(rect(200, 100)), NYC)], rules);
     expect(lap.byHandM2).toBeUndefined();

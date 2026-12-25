@@ -829,28 +829,38 @@ function settleLongitudes(shape: LngLat[], others: LngLat[][] = []): void {
 }
 
 /**
- * True when `line` lies on the route from end to end: every few metres of it are within a few
- * metres (one or two squares of GRAPH_STEP) of somewhere the route goes.
+ * The squares `runsAlong` works on are this share of the near-miss distance at most, and never
+ * larger than GRAPH_STEP (which is what the share comes to at the default 25 m).
  */
-function runsAlong(line: Line64, route: Paths64): boolean {
+const ALONG_SHARE = 0.16;
+
+/**
+ * True when `line` lies on the route from end to end: every square of side `cell` that it crosses
+ * has the route passing through it or through a square next to it.
+ *
+ * A line like that lies inside the ribbon the route already has, and adding it changes nothing
+ * worth the name. That only holds while the squares are small against the ribbon: with `cell` at
+ * `ALONG_SHARE` of the near-miss distance, no part of the line is further from the route than
+ * 0.45 of that distance (two squares, corner to corner), and the ribbon reaches half of it. A
+ * wider tolerance would also take a line for the route where it is what closes a loop: the few
+ * metres missing between two ends that do not touch, or the way across between two pavements
+ * that do not.
+ */
+function runsAlong(line: Line64, route: Paths64, cell: number): boolean {
   const [from, to] = line;
   const length = Math.hypot(to.x - from.x, to.y - from.y);
-  const steps = Math.max(1, Math.ceil(length / GRAPH_STEP));
+  const steps = Math.max(1, Math.ceil(length / cell));
   const onLine = new Set<number>();
   for (let k = 0; k <= steps; k++) {
     onLine.add(
-      cellKey(
-        from.x + ((to.x - from.x) * k) / steps,
-        from.y + ((to.y - from.y) * k) / steps,
-        GRAPH_STEP,
-      ),
+      cellKey(from.x + ((to.x - from.x) * k) / steps, from.y + ((to.y - from.y) * k) / steps, cell),
     );
   }
   // Tick off the squares of the line that the route passes through or next to.
   const tick = (x: number, y: number) => {
     for (let dx = -1; dx <= 1 && onLine.size; dx++) {
       for (let dy = -1; dy <= 1; dy++) {
-        onLine.delete(cellKey(x + dx * GRAPH_STEP, y + dy * GRAPH_STEP, GRAPH_STEP));
+        onLine.delete(cellKey(x + dx * cell, y + dy * cell, cell));
       }
     }
   };
@@ -859,7 +869,7 @@ function runsAlong(line: Line64, route: Paths64): boolean {
     for (let i = 1; i < path.length && onLine.size; i++) {
       const a = path[i - 1]!;
       const b = path[i]!;
-      const hops = Math.max(1, Math.ceil(Math.hypot(b.x - a.x, b.y - a.y) / GRAPH_STEP));
+      const hops = Math.max(1, Math.ceil(Math.hypot(b.x - a.x, b.y - a.y) / cell));
       for (let k = 1; k <= hops; k++) {
         tick(a.x + ((b.x - a.x) * k) / hops, a.y + ((b.y - a.y) * k) / hops);
       }
@@ -1058,7 +1068,8 @@ export function findLoops(
     // A line that only runs along the route (back down the street the run went out on) encloses
     // nothing, and is told apart cheaply. For any other line the area steps are run once more,
     // on the ribbon with the line added.
-    if (!closing.lines.length && runsAlong(direct, whole)) {
+    const cell = Math.max(1, Math.round(Math.min(GRAPH_STEP, ALONG_SHARE * gapM * SCALE)));
+    if (!closing.lines.length && runsAlong(direct, whole, cell)) {
       byHandM2 = 0;
     } else {
       const before = closing.lines.length ? ribbonOf(route, d) : filled;
