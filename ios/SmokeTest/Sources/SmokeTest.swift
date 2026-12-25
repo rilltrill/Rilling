@@ -115,6 +115,8 @@ final class SmokeTest: XCTestCase {
             } else {
                 print("SMOKE: (the Apple Health card did not show its count)")
             }
+            // The panel is known to the test a moment before it has finished sliding in.
+            Thread.sleep(forTimeInterval: 2)
             picture("6-add-runs")
         }
     }
