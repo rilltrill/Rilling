@@ -590,6 +590,46 @@ describe('cleanTrack', () => {
       expectTheLap(cleanTrack([sparse], 'full', 'run'), 'two samples');
     });
 
+    it('keeps a true last stretch when the runner stands there before stopping the watch', () => {
+      // As above, but the runner does what runners do: arrives, stands for 6, 12 or 20 s and
+      // only then stops the watch, or walks the last 15 m. The standing and the walking are part
+      // of the piece after the jump and are not what it is judged by.
+      const ending = (drift: number, stop: number, last: XY[]) => {
+        const pts = densify(
+          [
+            [0, 0],
+            [1200, 0],
+            [1200, 300],
+            [0, 300],
+            [0, stop],
+          ],
+          3,
+        );
+        const corner = pts.findIndex(([x, y]) => x === 0 && y === 300);
+        for (let i = 1; i <= drift; i++) pts[corner + i] = [-3 * i, 300];
+        return [...pts, ...last];
+      };
+      const walk = densify(
+        [
+          [0, SHORT + 15],
+          [0, SHORT],
+        ],
+        1.2,
+      ).slice(1);
+      const cases: [label: string, pts: XY[]][] = [
+        ['stands 6 s', ending(55, SHORT, sitting([0, SHORT], 6))],
+        ['stands 12 s', ending(55, SHORT, sitting([0, SHORT], 12))],
+        ['stands 20 s', ending(55, SHORT, sitting([0, SHORT], 20))],
+        ['walks 15 m', ending(55, SHORT + 15, walk)],
+      ];
+      for (const [label, pts] of cases) {
+        const out = clean(pts);
+        expect(out.segments.length, label).toBe(1);
+        expect(far(shape(out).last, [0, SHORT]), label).toBeLessThan(6);
+        expect(far(shape(out).first, [0, 0]), label).toBeLessThan(5);
+      }
+    });
+
     it('does not take a position that is out by the same distance all along for the runner', () => {
       // Three sides of a block, 454 by 392 m, and the run ends where the fourth would begin.
       // For the last 20 s the position is 276 m out, towards the start. It moves as the runner

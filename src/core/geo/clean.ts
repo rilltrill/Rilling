@@ -780,18 +780,20 @@ function believed(
  * was heading before the jump, and it is not believed.
  */
 function foundAgain(before: readonly Sample[], next: readonly Sample[], reachMps: number): boolean {
-  if (!keptGoing(next, reachMps)) return false;
+  const way = keptGoing(next, reachMps);
+  if (way === null) return false;
   const was = drewOn(before, reachMps);
   if (was === null) return false;
   // Which way `next` sets off, and which way it gets in the end.
   const first = next[0]!;
   for (const s of next) {
+    if (s.t > way.t) break;
     if (s.t - first.t >= HEADING_MIN_S && haversineM(first.p, s.p) >= KEPT_GOING_M) {
       if (sameWay(was, heading(first.p, s.p))) return false;
       break;
     }
   }
-  return !sameWay(was, heading(first.p, next[next.length - 1]!.p));
+  return !sameWay(was, heading(first.p, way.p));
 }
 
 /**
@@ -833,10 +835,26 @@ function heading(a: LngLat, b: LngLat): [number, number] {
  * of the pace of the recording to one and a half times it, and halfway through its time it is
  * about halfway there. A fix that sits in a wrong place does none of that, one that slides away
  * is slower, and one that sits in two places is nowhere near halfway at half time.
+ *
+ * A runner who has arrived stands there for some seconds before the recording is stopped, or
+ * walks the last few steps. So the end of the piece may be left out of this, for as long as it
+ * stays within KEPT_GOING_M of where the piece ends. Returns the last sample of the part that
+ * was on its way, or null.
  */
-function keptGoing(piece: readonly Sample[], reachMps: number): boolean {
+function keptGoing(piece: readonly Sample[], reachMps: number): Sample | null {
+  const end = piece[piece.length - 1]!;
+  let arrived = piece.length - 1;
+  while (arrived > 0 && haversineM(piece[arrived - 1]!.p, end.p) <= KEPT_GOING_M) arrived--;
+  for (let last = piece.length - 1; last >= arrived && last >= 1; last--) {
+    if (onItsWay(piece, last, reachMps)) return piece[last]!;
+  }
+  return null;
+}
+
+/** `keptGoing` for the samples of a piece up to and including `to`. */
+function onItsWay(piece: readonly Sample[], to: number, reachMps: number): boolean {
   const first = piece[0]!;
-  const last = piece[piece.length - 1]!;
+  const last = piece[to]!;
   const span = last.t - first.t;
   const way = haversineM(first.p, last.p);
   if (!(span > 0) || way < KEPT_GOING_M) return false;
