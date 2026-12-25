@@ -1789,9 +1789,10 @@ describe('two tabs open at once', () => {
     told(): void;
   }
 
-  /** How many times the tabs have read the stored runs, and a way to make a read take long. */
+  /** How many times the tabs have read the stored runs, and ways to make a read take long or fail. */
   let reads = 0;
   let slow: Promise<void> | null = null;
+  let unreadable = false;
 
   /** Open the app as a tab that hears of the other tab's writes only when the test says so. */
   async function openTab(): Promise<Tab> {
@@ -1811,6 +1812,7 @@ describe('two tabs open at once', () => {
         ...real,
         loadAll: async () => {
           reads++;
+          if (unreadable) throw new Error('The stored runs could not be read.');
           const all = await real.loadAll();
           if (slow) await slow;
           return all;
@@ -1824,6 +1826,7 @@ describe('two tabs open at once', () => {
   beforeEach(() => {
     reads = 0;
     slow = null;
+    unreadable = false;
   });
 
   it('keeps a run deleted in one tab deleted when the other, not yet up to date, notes a choice', async () => {
@@ -1966,6 +1969,83 @@ describe('two tabs open at once', () => {
     expect(runs()).toEqual(page);
     expect(area()).toBe(shown);
     expect(store.getState().loops.size).toBe(3);
+  });
+
+  describe('says that everything shown is saved', () => {
+    const SAVED = 'Storage is working again. Everything you see here is saved.';
+
+    /** What the tab showed at the moment it said that everything shown is saved (null: not said). */
+    function pageWhenSaid(tab: Tab): () => string[] | null {
+      let page: string[] | null = null;
+      tab.store.subscribe(() => {
+        const state = tab.store.getState();
+        if (page === null && state.toasts.some((t) => t.text === SAVED)) {
+          page = state.activities.map(describeRun).sort();
+        }
+      });
+      return () => page;
+    }
+
+    /** Two tabs with three runs. The second deletes the first run; the first tab is not told. */
+    async function oneBehind(): Promise<{ first: Tab; second: Tab }> {
+      const first = await openTab();
+      await fromFile([
+        recorded('14000000001', 0),
+        recorded('14000000002', 2000, T0 + DAY),
+        recorded('14000000003', 4000, T0 + 2 * DAY),
+      ]);
+      const second = await openTab();
+      await second.actions.removeActivities(['strava:14000000001']);
+      return { first, second };
+    }
+
+    /** A choice made in the first tab while storage is full: the run is not saved. */
+    async function failedSave(first: Tab): Promise<void> {
+      const storage = refusing('runs');
+      await first.actions.updateActivity('strava:14000000003', { excluded: true });
+      await vi.waitFor(() => expect(first.store.getState().storageError).not.toBeNull());
+      storage.full = false;
+    }
+
+    it('only once the page has been read again, when a later save sets the catch-up off', async () => {
+      const { first } = await oneBehind();
+      const said = pageWhenSaid(first);
+      await failedSave(first);
+      // The user goes on, and the next choice is saved. What was owed is saved after it, by
+      // itself, while the territory is still being worked out for that choice.
+      await first.actions.updateActivity('strava:14000000002', { forceClose: true });
+      await vi.waitFor(() => expect(said()).not.toBeNull(), { timeout: 10_000 });
+      // The run the other tab deleted was still on this page when the saving caught up. The
+      // sentence waited for the page to be read again, and is true of what it then showed.
+      expect(said()).toEqual((await stored()).runs);
+      expect(said()).toEqual([
+        'strava:14000000002 closed full',
+        'strava:14000000003 excluded full',
+      ]);
+    });
+
+    it('not while the page cannot be read again, and reads again by itself until it can', async () => {
+      const { first } = await oneBehind();
+      const said = pageWhenSaid(first);
+      await failedSave(first);
+      // Writing works again, reading does not just now.
+      unreadable = true;
+      expect(await first.actions.retrySaving()).toBe(true);
+      expect(first.store.getState().storageError).toBeNull();
+      expect(first.store.getState().activities).toHaveLength(3);
+      expect(said()).toBeNull();
+      unreadable = false;
+      await vi.waitFor(() => expect(said()).not.toBeNull(), { timeout: 10_000 });
+      expect(said()).toEqual(['strava:14000000002 full', 'strava:14000000003 excluded full']);
+    });
+
+    it('of the page as it is stored, also when nothing was owed and "Try again" is pressed', async () => {
+      const { first } = await oneBehind();
+      const said = pageWhenSaid(first);
+      expect(first.store.getState().activities).toHaveLength(3);
+      expect(await first.actions.retrySaving()).toBe(true);
+      expect(said()).toEqual(['strava:14000000002 full', 'strava:14000000003 full']);
+    });
   });
 
   it('lets a choice stand on a run that was put back while its "deleted" note could not be dropped', async () => {

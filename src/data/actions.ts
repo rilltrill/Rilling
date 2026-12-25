@@ -173,6 +173,8 @@ interface Change {
 /** Keep in mind what a write that failed should have changed. */
 function owe(change: Change): void {
   unsaved.any = true;
+  // Not everything is saved any more: see `sayOnceRead`.
+  sayWhenRead = false;
   if (change.removes === 'all') {
     unsaved.cleared = true;
     unsaved.removed.clear();
@@ -441,22 +443,11 @@ async function catchUp(): Promise<void> {
       unsaved.any = false;
       storageWarned = false;
       setState({ storageError: null });
-      if (!whole) {
-        // Only this tab's own changes were written. If another tab stored something while
-        // this one could not save (and so did not read), the page is behind. It is read
-        // again before anything is said about what it shows, or as soon as this tab rests.
-        if (isBusy() || refreshing) {
-          reloadWanted = true;
-          scheduleReload(600);
-        } else {
-          await reloadFromStorage();
-        }
-      }
-      // (Unless a save failed again while the page was being read.)
-      if (!unsaved.any) {
-        toast('Storage is working again. Everything you see here is saved.', 'success');
-      }
       announceChange();
+      // The whole page was written just now: what it shows is what is stored. When only this
+      // tab's own changes were written, the page may be behind: see `sayOnceRead`.
+      if (whole) toast(STORAGE_WORKS, 'success');
+      else await sayOnceRead();
     }
   } catch (err) {
     console.error('Storage is still not taking everything', err);
@@ -469,6 +460,30 @@ async function catchUp(): Promise<void> {
       listenToOtherTabs();
       void refreshTerritory();
     }
+  }
+}
+
+const STORAGE_WORKS = 'Storage is working again. Everything you see here is saved.';
+
+/**
+ * Set when saving works again and the sentence that says so is still owed: it speaks of what
+ * the page shows, so it waits until the page has been read from storage again.
+ */
+let sayWhenRead = false;
+
+/**
+ * Saving works again, and what this tab owed is stored. If another tab stored something while
+ * this one could not save (and so did not read), the page is behind: a run deleted there is
+ * still shown here. So the page is read again first, now or as soon as this tab rests, and
+ * "Everything you see here is saved" is said of the page as it is then (see `reloadFromStorage`).
+ */
+async function sayOnceRead(): Promise<void> {
+  sayWhenRead = true;
+  if (isBusy() || refreshing) {
+    reloadWanted = true;
+    scheduleReload(600);
+  } else {
+    await reloadFromStorage();
   }
 }
 
@@ -713,8 +728,8 @@ export async function retrySaving(): Promise<boolean> {
       );
       storageWarned = false;
       setState({ storageError: null });
-      toast('Storage is working again. Everything you see here is saved.', 'success');
       announceChange();
+      await sayOnceRead();
       return true;
     } catch (err) {
       setState({ storageError: message(err) });
@@ -813,6 +828,13 @@ function scheduleReload(delayMs: number): void {
   }, delayMs);
 }
 
+/** How long to wait before storage is read again after a read that failed: longer each time. */
+let rereadMs = 1500;
+
+/**
+ * Put what is stored on the page in place of what the page holds. When it could not be done
+ * (the read failed, or this tab was at work meanwhile) it is tried again by itself, later.
+ */
 async function reloadFromStorage(): Promise<void> {
   // What the other tab stored was worked out under its settings: go by the same ones.
   adoptSettings();
@@ -821,9 +843,15 @@ async function reloadFromStorage(): Promise<void> {
   try {
     stored = await readStored();
   } catch (err) {
-    console.error('Could not read what another tab stored', err);
+    console.error('Could not read what is stored', err);
+    // The page stays as it is, perhaps behind what is stored: nothing is said about it, and
+    // the read is tried again.
+    reloadWanted = true;
+    scheduleReload(rereadMs);
+    rereadMs = Math.min(rereadMs * 2, 60_000);
     return;
   }
+  rereadMs = 1500;
   if (changesHere !== before || isBusy() || refreshing || unsaved.any) {
     // Something was done in this tab while storage was being read (a run set aside, an import
     // begun). What was read may lack it, and put on the page it would undo it there. It is
@@ -833,7 +861,12 @@ async function reloadFromStorage(): Promise<void> {
     return;
   }
   showStored(stored);
-  await refreshTerritory();
+  if (sayWhenRead) {
+    sayWhenRead = false;
+    toast(STORAGE_WORKS, 'success');
+  }
+  // Not waited for: with many runs it can take long, and nothing here depends on it.
+  void refreshTerritory();
 }
 
 function existing(
