@@ -253,11 +253,34 @@ test('Reload on the "map could not be loaded" screen shows that it is at work', 
     const reload = page.locator('.map-failed').getByRole('button');
     await expect(reload).toHaveText('Reload');
     await expect(reload).toBeEnabled();
+    // The line in which the wait is said is on the page from the start, and empty.
+    const status = page.locator('.map-failed').getByRole('status');
+    await expect(status).toHaveText('');
+    // Every time the host is asked for a newer version is counted.
+    await page.evaluate(() => {
+      const ask = ServiceWorkerRegistration.prototype.update;
+      const counted = window as unknown as { asked: number };
+      counted.asked = 0;
+      ServiceWorkerRegistration.prototype.update = function (this: ServiceWorkerRegistration) {
+        counted.asked++;
+        return ask.call(this);
+      };
+    });
     const loadedAgain = page.waitForEvent('load', { timeout: 20_000 });
-    await reload.click();
-    // The press is seen to have done something, and cannot start a second round.
+    // Pressed from the keyboard, as by someone who does not see the screen.
+    await reload.focus();
+    await page.keyboard.press('Enter');
+    // The press is seen to have done something: the button says so and is marked unavailable.
     await expect(reload).toHaveText('Looking for a newer version…');
     await expect(reload).toBeDisabled();
+    // It is heard as well: the keyboard is still on the button (a switched-off button would have
+    // lost it to the top of the page), and the wait is said in the status line.
+    await expect(reload).toBeFocused();
+    await expect(status).toHaveText('Looking for a newer version…');
+    // Pressed again, by key and by pointer, it starts no second round.
+    await page.keyboard.press('Enter');
+    await reload.click({ force: true });
+    expect(await page.evaluate(() => (window as unknown as { asked: number }).asked)).toBe(1);
     // When the wait is over the page is loaded afresh, and the button is ready again.
     await loadedAgain;
     await expect(page.getByText('The map could not be loaded.')).toBeVisible();
@@ -268,44 +291,94 @@ test('Reload on the "map could not be loaded" screen shows that it is at work', 
   }
 });
 
-test('on a first visit the "map could not be loaded" message is not under the welcome card', async ({
-  page,
-  baseURL,
-}) => {
-  const site = await mirror(baseURL!);
-  try {
-    // The file the map is in never arrives; nothing is stored yet, and there are no runs.
-    site.withoutMap = true;
-    await page.goto(`${site.url}?map=blank`);
-    const notice = page.locator('.map-failed');
-    await expect(notice.getByText('The map could not be loaded.')).toBeVisible();
-    // The welcome card is up, and so is everything else.
-    await expect(page.getByRole('button', { name: 'Try it with demo runs' })).toBeVisible();
-    await expect(subline(page)).toHaveText('Add runs to claim your first ground');
+/** Whether the message about the map is whole on the screen, with nothing lying over it. */
+function mapMessage(page: import('@playwright/test').Page) {
+  return page.locator('.map-failed').evaluate((box) => {
+    const button = box.querySelector('button')!;
+    const b = button.getBoundingClientRect();
+    const top = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2);
+    const r = box.getBoundingClientRect();
+    const text = box.querySelector('p')!.getBoundingClientRect();
+    const under = document.elementFromPoint(text.left + 4, text.bottom - 3);
+    return {
+      buttonOnTop: top === button || button.contains(top),
+      textOnTop: under !== null && box.contains(under),
+      onScreen: r.top >= 0 && r.left >= 0 && r.bottom <= innerHeight && r.right <= innerWidth,
+    };
+  });
+}
 
-    // The whole message is on the screen, and a tap in the middle of its button reaches the
-    // button: nothing lies over it.
-    const seen = await notice.evaluate((box) => {
-      const button = box.querySelector('button')!;
-      const b = button.getBoundingClientRect();
-      const top = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2);
-      const r = box.getBoundingClientRect();
-      const text = box.querySelector('p')!.getBoundingClientRect();
-      const under = document.elementFromPoint(text.left + 4, text.bottom - 3);
-      return {
-        buttonOnTop: top === button || button.contains(top),
-        textOnTop: under !== null && box.contains(under),
-        onScreen: r.top >= 0 && r.left >= 0 && r.bottom <= innerHeight && r.right <= innerWidth,
-      };
-    });
-    expect(seen).toEqual({ buttonOnTop: true, textOnTop: true, onScreen: true });
+for (const size of [
+  null,
+  // Small phones, and one held sideways.
+  { width: 320, height: 568 },
+  { width: 375, height: 667 },
+  { width: 568, height: 320 },
+]) {
+  test(`on a first visit${size ? ` on a ${size.width}x${size.height} screen` : ''} the "map could not be loaded" message is not under the welcome card`, async ({
+    page,
+    baseURL,
+  }) => {
+    const site = await mirror(baseURL!);
+    try {
+      if (size) await page.setViewportSize(size);
+      // The file the map is in never arrives; nothing is stored yet, and there are no runs.
+      site.withoutMap = true;
+      await page.goto(`${site.url}?map=blank`);
+      const notice = page.locator('.map-failed');
+      await expect(notice.getByText('The map could not be loaded.')).toBeVisible();
+      // The welcome card is up, and so is everything else.
+      await expect(page.locator('.welcome')).toBeVisible();
+      await expect(page.getByRole('button', { name: 'Try it with demo runs' })).toBeAttached();
+      await expect(subline(page)).toHaveText('Add runs to claim your first ground');
 
-    // It is said once.
-    await expect(page.getByText('The map could not be loaded.')).toHaveCount(1);
-  } finally {
-    await site.close();
-  }
-});
+      // The whole message is on the screen, and a tap in the middle of its button reaches the
+      // button: nothing lies over it.
+      expect(await mapMessage(page)).toEqual({
+        buttonOnTop: true,
+        textOnTop: true,
+        onScreen: true,
+      });
+      // It is said once.
+      await expect(page.getByText('The map could not be loaded.')).toHaveCount(1);
+
+      // Pressed, the button answers: the page is loaded afresh (and the map is still missing).
+      const loadedAgain = page.waitForEvent('load', { timeout: 20_000 });
+      await notice.getByRole('button').click();
+      await loadedAgain;
+      await expect(notice.getByText('The map could not be loaded.')).toBeVisible();
+    } finally {
+      await site.close();
+    }
+  });
+}
+
+for (const size of [
+  { width: 667, height: 375 },
+  { width: 360, height: 400 },
+]) {
+  test(`without a map, on a low screen (${size.width}x${size.height}), Reload is not under a map button while the banner about new ground is up`, async ({
+    page,
+    baseURL,
+  }) => {
+    const site = await mirror(baseURL!);
+    try {
+      await page.setViewportSize(size);
+      site.withoutMap = true;
+      await page.goto(`${site.url}?map=blank`);
+      await expect(page.getByText('The map could not be loaded.')).toBeVisible();
+      // Runs arrive. The banner about their ground stands below the message and pushes it up,
+      // to where the map's buttons would be: without a map there are none.
+      await page.getByRole('button', { name: 'Try it with demo runs' }).click();
+      await expect(page.locator('.gain')).toBeVisible({ timeout: 30_000 });
+      await expect(page.locator('.jobbar')).toHaveCount(0, { timeout: 30_000 });
+      await expect(page.locator('.mapctl')).toBeHidden();
+      expect(await mapMessage(page)).toMatchObject({ buttonOnTop: true, textOnTop: true });
+    } finally {
+      await site.close();
+    }
+  });
+}
 
 test('the page forbids scripts from anywhere but the app itself', async ({ page }) => {
   await openApp(page);

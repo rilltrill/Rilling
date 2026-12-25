@@ -1,6 +1,6 @@
-import { Component, useState, type ErrorInfo, type ReactNode } from 'react';
-import { reloadToNewest } from '../data/offline';
+import { Component, type ErrorInfo, type ReactNode } from 'react';
 import { isNative } from '../data/platform';
+import { ReloadButton } from './ReloadButton';
 
 interface Props {
   children: ReactNode;
@@ -36,7 +36,6 @@ export class ErrorBoundary extends Component<Props, { error: Error | null }> {
  * this screen offers the update that fixes it.
  */
 export function Crashed({ error }: { error: Error }) {
-  const [looking, setLooking] = useState(false);
   // The iPhone app carries its pages with it: there is no newer version to fetch.
   const app = isNative();
   return (
@@ -48,16 +47,7 @@ export function Crashed({ error }: { error: Error }) {
           and are not affected.
         </p>
         <div className="row">
-          <button
-            className="btn primary"
-            disabled={looking}
-            onClick={() => {
-              setLooking(true);
-              void reloadToNewest();
-            }}
-          >
-            {looking ? (app ? 'Reloading…' : 'Looking for a newer version…') : 'Reload'}
-          </button>
+          <ReloadButton className="btn primary" />
         </div>
         <p className="fineprint">
           {app

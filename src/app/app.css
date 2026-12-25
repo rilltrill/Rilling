@@ -68,7 +68,8 @@ button {
   touch-action: manipulation;
 }
 
-button:disabled {
+button:disabled,
+button[aria-disabled='true'] {
   cursor: default;
   opacity: 0.45;
 }
@@ -149,6 +150,27 @@ code {
 
 .map-failed .btn {
   flex: none;
+}
+
+/* Without a map its buttons do nothing. They are left out: on a phone the message lies across the
+   screen, and with a banner below it on a low screen its Reload button lay under one of them. */
+.map-out .mapctl {
+  display: none;
+}
+
+/* On a phone the button goes below the message where there is no room for both side by side.
+   While it waits it says "Looking for a newer version…", and beside that the message was a
+   column one word wide. */
+@media (max-width: 699px) {
+  .map-failed {
+    flex-wrap: wrap;
+  }
+  .map-failed p {
+    flex: 1 1 13em;
+  }
+  .map-failed .btn {
+    margin-left: auto;
+  }
 }
 
 /* With room beside the column it stands in the middle of the empty map instead. The column's
@@ -736,7 +758,7 @@ code {
   transition: filter 0.12s;
 }
 
-.btn:hover:not(:disabled) {
+.btn:hover:not(:disabled):not([aria-disabled='true']) {
   filter: brightness(1.15);
 }
 
