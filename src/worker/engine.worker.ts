@@ -195,7 +195,10 @@ class Ingestor {
     }
     if (this.cachedAt !== undefined) activity.cachedAt = this.cachedAt;
     if (replaced) {
-      // What the user decided about the run outlives the copy it was decided on.
+      // What the user decided about the run outlives the copy it was decided on. Its name and
+      // its link back do not, on purpose: where the copy that gives way came from Strava's API
+      // they are Strava's data, which may be kept for a week, and the copy that takes its place
+      // (a file, a workout from Apple Health) stays for good.
       if (replaced.excluded) activity.excluded = true;
       if (replaced.forceClose) activity.forceClose = true;
       if (replaced.userSport) {

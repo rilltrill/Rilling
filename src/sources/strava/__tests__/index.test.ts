@@ -68,6 +68,8 @@ const app = vi.hoisted(() => ({
    */
   closedDuringPurge: false,
   busy: false,
+  /** Who asked to be told when the app's state changes (a job ending is such a change). */
+  listeners: new Set<() => void>(),
   /** How often a running job was abandoned (its remaining results thrown away). */
   abandoned: 0,
   /** What stops the job that is running, as the progress bar's "Cancel" would. */
@@ -96,6 +98,10 @@ vi.mock('@capacitor/app', () => ({
 }));
 
 vi.mock('../../../data/store', () => ({
+  subscribe: (listener: () => void) => {
+    app.listeners.add(listener);
+    return () => app.listeners.delete(listener);
+  },
   getState: () => app.state,
   setState: (patch: Record<string, unknown>) => {
     Object.assign(app.state, patch);
@@ -445,6 +451,7 @@ beforeEach(() => {
   app.purgedAfterIngests.length = 0;
   app.closedDuringPurge = false;
   app.busy = false;
+  app.listeners.clear();
   app.abandoned = 0;
   app.cancel = null;
   app.whileStoring = null;
@@ -925,12 +932,29 @@ describe('signing in from the iPhone app', () => {
     },
   );
 
-  it('ignores a link when no sign-in was started here', async () => {
+  it('uses no link when no sign-in is waiting here, and says that the sign-in has to be started again', async () => {
     const plugin = await loadApp();
     await plugin.initStrava();
     await openAppWith(back({ state: STATE, code: strava.issueCode() }));
     expect(strava.tokenCalls()).toHaveLength(0);
     expect(status().strandedCode ?? null).toBeNull();
+    expect(isConnected(loadSession())).toBe(false);
+    // A sign-in that took too long comes back like this: without a word the user would sit
+    // before a page on which nothing happened.
+    expect(app.toasts.map((t) => t.text)).toEqual([
+      'That Strava sign-in is no longer waiting here. Press Connect with Strava again.',
+    ]);
+  });
+
+  it('says nothing about such a link when Strava is connected already', async () => {
+    strava.connected();
+    const plugin = await loadApp();
+    await plugin.initStrava();
+    await idle();
+    app.toasts.length = 0;
+    await openAppWith(back({ state: STATE, code: strava.issueCode() }));
+    expect(strava.tokenCalls()).toHaveLength(0);
+    expect(app.toasts).toEqual([]);
   });
 
   it('takes the whole address pasted by hand when iOS did not open the app', async () => {
@@ -1456,6 +1480,47 @@ describe('a sync', () => {
       vi.setSystemTime(T0 + 90 * 60_000);
       app.busy = true;
       fire('visibilitychange');
+      await settle();
+      expect(strava.calls).toHaveLength(0);
+    });
+
+    /** The other job ends: the bar is free, and whoever watches the app's state is told. */
+    const jobEnds = () => {
+      app.busy = false;
+      for (const listener of [...app.listeners]) listener();
+    };
+
+    it('makes the sync that another job kept it from as soon as that job is over', async () => {
+      await opened();
+      vi.setSystemTime(T0 + 30 * 60_000);
+      // An import, or Apple Health being read as the app starts, holds the progress bar.
+      app.busy = true;
+      fire('visibilitychange');
+      fire('visibilitychange');
+      await settle();
+      expect(strava.calls).toHaveLength(0);
+      // Other changes of state, with the job still running, start nothing.
+      for (const listener of [...app.listeners]) listener();
+      await settle();
+      expect(strava.calls).toHaveLength(0);
+
+      jobEnds();
+      await settle();
+      expect(strava.listCalls().filter((c) => c.url.searchParams.get('page') === '1')).toHaveLength(
+        1,
+      );
+      expect(loadSession()?.lastSyncAt).toBe(T0 + 30 * 60_000);
+      // It waited once; nobody is left listening.
+      expect(app.listeners.size).toBe(0);
+    });
+
+    it('does not sync after that job when the last sync is still fresh', async () => {
+      await opened();
+      vi.setSystemTime(T0 + 5 * 60_000);
+      app.busy = true;
+      fire('visibilitychange');
+      await settle();
+      jobEnds();
       await settle();
       expect(strava.calls).toHaveLength(0);
     });

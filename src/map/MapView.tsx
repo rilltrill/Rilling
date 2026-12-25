@@ -173,7 +173,7 @@ export default function MapView() {
       toast(
         reason === 'denied'
           ? isNative()
-            ? 'Location access is switched off for Rilling. Allow it in Settings → Privacy & Security → Location Services to see where you are.'
+            ? 'Rilling was not allowed to see where you are. Allow it in Settings → Privacy & Security → Location Services → Rilling. If it is allowed there already, close Rilling, open it again and allow the question that comes up.'
             : 'Location access is switched off for this site. Allow it in your browser settings to see where you are.'
           : 'Could not find your position.',
         'error',

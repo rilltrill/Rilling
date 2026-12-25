@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { isNative } from '../data/platform';
 import { useApp } from '../data/store';
 import {
   beginConnect,
@@ -69,13 +70,24 @@ function PasteCode({ waiting }: { waiting: boolean }) {
       </button>
     </form>
   );
+  // In the iPhone app Strava's page opens in Safari and comes back by opening the app; no code
+  // is shown anywhere. What can be pasted is the address Safari stopped on, should that fail.
+  const native = isNative();
   if (waiting) {
     return (
       <div className="note">
-        <p>
-          <strong>Waiting for Strava.</strong> If the sign-in finished in Safari or another window
-          and showed you a code, paste it here. It expires within minutes.
-        </p>
+        {native ? (
+          <p>
+            <strong>Waiting for Strava.</strong> When you have signed in, Strava&rsquo;s page brings
+            you back here by itself. If Safari stops on a page it cannot open instead, copy that
+            page&rsquo;s address and paste it here. It expires within minutes.
+          </p>
+        ) : (
+          <p>
+            <strong>Waiting for Strava.</strong> If the sign-in finished in Safari or another window
+            and showed you a code, paste it here. It expires within minutes.
+          </p>
+        )}
         {form}
       </div>
     );
@@ -83,10 +95,17 @@ function PasteCode({ waiting }: { waiting: boolean }) {
   return (
     <details className="more">
       <summary>Signed in at Strava but still not connected?</summary>
-      <p>
-        If Rilling is installed on your home screen, Strava&rsquo;s sign-in can open in the browser
-        instead and show you a code. Paste it here.
-      </p>
+      {native ? (
+        <p>
+          If Safari did not bring you back to Rilling after the sign-in, copy the address of the
+          page it stopped on and paste it here.
+        </p>
+      ) : (
+        <p>
+          If Rilling is installed on your home screen, Strava&rsquo;s sign-in can open in the
+          browser instead and show you a code. Paste it here.
+        </p>
+      )}
       {form}
     </details>
   );
@@ -161,8 +180,9 @@ function Setup({ onDone }: { onDone: () => void }) {
         </button>
       </div>
       <p className="fineprint">
-        The keys are saved in this browser only and are sent to Strava and nowhere else. They let
-        this copy of Rilling read your activities; it never writes to Strava.
+        The keys are saved {isNative() ? 'on this iPhone' : 'in this browser'} only and are sent to
+        Strava and nowhere else. They let this copy of Rilling read your activities; it never writes
+        to Strava.
       </p>
     </div>
   );

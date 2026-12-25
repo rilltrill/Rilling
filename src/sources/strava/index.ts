@@ -15,7 +15,7 @@ import {
   updateJob,
 } from '../../data/actions';
 import { isNative } from '../../data/platform';
-import { getState, setState, toast, type StravaStatus } from '../../data/store';
+import { getState, setState, subscribe, toast, type StravaStatus } from '../../data/store';
 import {
   APP_RETURN_ADDRESS,
   StravaError,
@@ -198,7 +198,12 @@ async function autoSync(backOnline = false): Promise<void> {
   try {
     await followSignOut();
     const session = loadSession();
-    if (
+    if (isConnected(session) && !transient.syncing && isBusy()) {
+      // Another job holds the progress bar (an import, a read of Apple Health when the app
+      // starts): the sync, and the clear-out below, which does nothing during a job, are made
+      // when it is over, not left to the next time the app comes to the front.
+      whenIdle(backOnline);
+    } else if (
       isConnected(session) &&
       navigator.onLine !== false &&
       !transient.syncing &&
@@ -211,6 +216,23 @@ async function autoSync(backOnline = false): Promise<void> {
   } finally {
     autoSyncing = false;
   }
+}
+
+/** Set while an automatic sync waits for another job to end: calling it gives the wait up. */
+let stopWaitingForIdle: (() => void) | null = null;
+
+/** Make the automatic sync as soon as no job is running. */
+function whenIdle(backOnline: boolean): void {
+  if (stopWaitingForIdle) return;
+  const stop = subscribe(() => {
+    if (isBusy()) return;
+    stopWaitingForIdle?.();
+    void autoSync(backOnline);
+  });
+  stopWaitingForIdle = () => {
+    stop();
+    stopWaitingForIdle = null;
+  };
 }
 
 /**
@@ -295,9 +317,18 @@ async function handleAppUrl(address: string): Promise<void> {
   const expected = new URL(APP_RETURN_ADDRESS);
   if (url.protocol !== expected.protocol || url.host !== expected.host) return;
   if (url.pathname !== expected.pathname || !isSignInReturn(url.searchParams)) return;
+  const pending = loadPending();
+  if (!pending) {
+    // The sign-in this answers is no longer waiting (it took longer than a sign-in may, or was
+    // called off): say so, or the user sits before a page on which nothing happened.
+    if (!isConnected(loadSession())) {
+      toast('That Strava sign-in is no longer waiting here. Press Connect with Strava again.');
+    }
+    return;
+  }
   // The app can be opened by a link on any web page. One that does not answer the sign-in
   // started here is not worth a word (in a browser it would be shown a code to carry over).
-  if (loadPending()?.state !== url.searchParams.get('state')) return;
+  if (pending.state !== url.searchParams.get('state')) return;
   await finishReturn(url.searchParams);
   await clearExpired();
 }

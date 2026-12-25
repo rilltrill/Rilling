@@ -258,7 +258,7 @@ export function SettingsPanel() {
           {isNative() ? 'deleting the app' : 'clearing your browser'} or losing the phone.
         </p>
         {storageError && <p className="error-text">Storage is not working: {storageError}</p>}
-        {persistent === false && !storageError && (
+        {persistent === false && !storageError && !isNative() && (
           <p className="fineprint">
             This browser has not promised to keep the data if the device runs low on space.
             Installing Rilling to your home screen, or simply using it regularly, makes that far

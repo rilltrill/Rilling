@@ -93,6 +93,17 @@ to it. Two things to know first:
   The routes Strava's API provides are also simplified previews, so edges are slightly approximate.
 - **A run you delete stays deleted.** A sync does not fetch it again. Importing its file again, or
   disconnecting and connecting again, brings it back.
+- **A start or finish that Strava hides is left open.** With a privacy zone around your home,
+  Strava's preview stops short of it, and Rilling does not guess the missing part: such a run
+  claims nothing until you press **Close the loop** on its card, or import the export, whose
+  files hold the whole route.
+- **The title you gave a run on Strava goes with the synced copy.** When the same run also comes
+  from a file or from Apple Health, that permanent copy takes its place under a plain name
+  ("Morning run"), because nothing fetched from Strava may be kept beyond the week.
+- **Not tried against the real Strava.** The sign-in and the sync are tested against a stand-in
+  that behaves the way Strava documents its API; nobody has run them with a real account yet,
+  neither on the website nor inside the iPhone app. If the first sign-in fails, the Strava card
+  says what Strava answered.
 
 Setup takes about five minutes, once, because Strava wants every personal app to register for its
 own keys. **Add runs → Strava → Set up Strava** walks you through it: you create an API application
