@@ -763,7 +763,10 @@ function believed(
   if (ends === undefined && begins === undefined) return true;
   if (ends !== undefined && !nearer(ends, before[0]!, next[0]!)) return false;
   if (begins !== undefined && !nearer(begins, lastOf(next), lastOf(before))) return false;
-  return ranOn(before, next, reachMps, begins !== undefined && foundAgain(before, next, reachMps));
+  // (A piece that is in doubt itself is nothing to find the runner again after.)
+  const found =
+    begins !== undefined && !doubtful.trailing.has(before) && foundAgain(before, next, reachMps);
+  return ranOn(before, next, reachMps, found);
 }
 
 /**

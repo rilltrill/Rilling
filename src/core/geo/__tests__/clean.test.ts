@@ -648,6 +648,36 @@ describe('cleanTrack', () => {
       expect(far(shape(turned).last, turns[early - 1]!)).toBeLessThan(6);
     });
 
+    it('does not join a second wrong position to the first', () => {
+      // A lap of 1.7 km at 4 m/s that comes all the way home. Then the position sits 300 m off
+      // for 39 s, jumps 200 m and moves towards the start at the runner's pace for 27 s. Neither
+      // is where the runner was. Joined to each other they would last too long to be thrown
+      // away as a wrong position at the end, and stay as a second piece of route.
+      const block = densify(rect(450, 400), 4);
+      const door = sitting([0, 0], 5);
+      const home = (from: XY, seconds: number): XY[] => {
+        const d = Math.hypot(from[0], from[1]);
+        return Array.from({ length: seconds }, (_, i): XY => [
+          from[0] * (1 - (4 * i) / d),
+          from[1] * (1 - (4 * i) / d),
+        ]);
+      };
+      const theBlock = (out: ReturnType<typeof cleanTrack>, label: string) => {
+        expect(out.segments.length, label).toBe(1);
+        expect(far(shape(out).last, [0, 0]), label).toBeLessThan(6);
+        expect(shape(out).west, label).toBeGreaterThan(-20);
+        expect(out.distanceM, label).toBeGreaterThan(1680);
+        expect(out.distanceM, label).toBeLessThan(1720);
+      };
+      const sat = [...sitting([-300, 0], 39), ...home([-330, -200], 27)];
+      theBlock(clean([...block, ...door, ...sat]), 'sat, then ran');
+      // The same when the first of them moved at the runner's pace as well, away from the start
+      // for 35 s, and the second lasts 12 s: a piece that is in doubt itself is no place for the
+      // watch to have drawn on from.
+      const away = Array.from({ length: 35 }, (_, i): XY => [-350 - 4 * i, -250]);
+      theBlock(clean([...block, ...door, ...away, ...home([-270, -250], 12)]), 'ran, then ran');
+    });
+
     it('takes a runner for found again only after a track that was drawing on', () => {
       // The run ends 80 m short of the start and the runner strolls on for 20 s, 24 m up the
       // street. Then the position jumps 130 m and makes for the start at the pace of the run for
