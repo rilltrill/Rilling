@@ -141,6 +141,9 @@ async function importZipMember(
  * Files in a folder called "routes" are passed over, and the report says how many (see
  * PLANNED_ROUTES_FOLDER), unless the archive holds nothing else: someone who zips a folder of
  * that name on its own means the files in it.
+ *
+ * The report says so before anything about the other files: it keeps only so many lines, and an
+ * export full of photos and tables (none of which can be used) would fill them all first.
  */
 async function importPlainZip(zipName: string, zip: ZipArchive, sink: ImportSink): Promise<void> {
   const files = zip.entries.filter((entry) => !entry.isDirectory && !isSystemClutter(entry.name));
@@ -150,6 +153,10 @@ async function importPlainZip(zipName: string, zip: ZipArchive, sink: ImportSink
   }
   const others = files.filter((entry) => !isInRoutesFolder(entry.name));
   const members = others.length > 0 ? others : files;
+  const planned = files.length - members.length;
+  if (planned > 0 && !isCancelled(sink)) {
+    sink.skip({ name: zipName, reason: plannedRoutesReason(planned) });
+  }
   for (const [index, entry] of members.entries()) {
     if (isCancelled(sink)) return;
     const name = `${zipName}/${entry.name}`;
@@ -160,10 +167,6 @@ async function importPlainZip(zipName: string, zip: ZipArchive, sink: ImportSink
       // One unreadable member (encrypted, exotic compression, damaged) must not cost the others.
       sink.skip({ name, reason: failureReason(err) });
     }
-  }
-  const planned = files.length - members.length;
-  if (planned > 0 && !isCancelled(sink)) {
-    sink.skip({ name: zipName, reason: plannedRoutesReason(planned) });
   }
 }
 

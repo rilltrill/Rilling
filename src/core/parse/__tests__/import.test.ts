@@ -538,8 +538,8 @@ describe('importFiles', () => {
         );
         expect(rec.names()).toEqual(['ran this']);
         expect(rec.skips).toEqual([
-          { name: 'export_1.zip/media/photo.jpg', reason: 'Not a GPX, TCX or FIT file' },
           { name: 'export_1.zip', reason: PLANNED('2 files') },
+          { name: 'export_1.zip/media/photo.jpg', reason: 'Not a GPX, TCX or FIT file' },
         ]);
         // The planned routes were not so much as opened, and progress does not count them.
         expect(vi.mocked(parseGpx).mock.calls.map((c) => c[1])).toEqual(['activities/1.gpx']);
@@ -618,7 +618,23 @@ describe('importFiles', () => {
         expect(rec.skips).toEqual([]);
       });
 
-      it('says nothing about them when the import was stopped', async () => {
+      it('says so before anything about the other files, however many of those there are', async () => {
+        // The report keeps the first hundred lines only. An export with its photos and its other
+        // tables has more files that cannot be used than that: said last, the note about the
+        // routes would never be seen.
+        const members: Record<string, Uint8Array> = {
+          'activities/1.gpx': strToU8(gpx('ran this')),
+          'routes/plan.gpx': strToU8(gpx('plan')),
+        };
+        for (let i = 0; i < 150; i++) members[`media/${i}.jpg`] = noise(200);
+        const rec = recorder();
+        await importFiles([file('export_1.zip', zipSync(members))], rec.sink);
+        expect(rec.names()).toEqual(['ran this']);
+        expect(rec.skips).toHaveLength(151);
+        expect(rec.skips[0]).toEqual({ name: 'export_1.zip', reason: PLANNED('1 file') });
+      });
+
+      it('has said so already when the import is stopped, and reads no further', async () => {
         let cancelled = false;
         const rec = recorder({
           activity() {
@@ -636,10 +652,14 @@ describe('importFiles', () => {
                 'routes/plan.gpx': strToU8(gpx('plan')),
               }),
             ),
+            file(
+              'never-opened.zip',
+              zipSync({ 'c.gpx': strToU8(gpx('c')), 'routes/plan.gpx': strToU8(gpx('plan')) }),
+            ),
           ],
           rec.sink,
         );
-        expect(rec.skips).toEqual([]);
+        expect(rec.skips).toEqual([{ name: 'stopped.zip', reason: PLANNED('1 file') }]);
         expect(vi.mocked(parseGpx).mock.calls.map((c) => c[1])).toEqual(['a.gpx']);
       });
     });
