@@ -12,7 +12,7 @@ import type {
   Sport,
 } from '../../core/types';
 import type { Settings, Units } from '../../data/settings';
-import { explainRun, type Verdict } from '../explain';
+import { START_FINISH_HINT, explainRun, type Verdict } from '../explain';
 
 /**
  * The sentence on a run's card is the app's answer to "why did this run (not) claim ground?".
@@ -2214,6 +2214,59 @@ describe('checked against the real loop finder', () => {
       expect(verdict.detail).toBe(
         'Start and finish, 180 m apart, were not joined: that is more than a quarter of the whole route. If you did go all the way round, you can close it by hand.',
       );
+    });
+  });
+
+  describe('the hint under "Start and finish" in Settings', () => {
+    // The hint once promised a closed loop within the distance "unless that line would only cut
+    // a corner". A lap stopped more than a quarter short is left open too, and no setting of the
+    // slider will close it: the hint has to say so where the number is tuned.
+    const lapShortBy = (shortM: number) =>
+      imported('lap', [pt(0, 0), pt(0, 150), pt(250, 150), pt(250, 0), pt(shortM, 0)]);
+
+    it('names the quarter rule and the half for the shorter join', () => {
+      expect(START_FINISH_HINT).toMatch(/at most a quarter as long as the way it stands in for/);
+      expect(START_FINISH_HINT).toMatch(/the whole route, or a shorter way back to the start/);
+      expect(START_FINISH_HINT).toMatch(/up to half this distance\.$/);
+      expect(START_FINISH_HINT).not.toMatch(/corner|\brun\b/);
+    });
+
+    it('is right about the quarter: of the whole route for a plain lap', () => {
+      // 250 x 150 m, stopped 180 m short: 620 m of route, 180 m of line. Not joined, at the
+      // default 200 m or with the slider at its top.
+      for (const finishSnapM of [200, 300]) {
+        const settings: Settings = { ...METRIC, loopParams: { ...METRIC.loopParams, finishSnapM } };
+        const open = replay([lapShortBy(180)], settings);
+        expect(open.loops.unjoined).toBe('long');
+        expect(open.verdict.detail).toMatch(/that is more than a quarter of the whole route\./);
+      }
+      // Stopped 150 m short: 650 m of route, and 150 m is under a quarter of it. Joined.
+      const closed = replay([lapShortBy(150)], METRIC);
+      expect(closed.loops.bridge).not.toBeNull();
+      expect(closed.verdict.detail).toMatch(/ The 150 m between finish and start was joined /);
+    });
+
+    it('is right about the half: a join is at most half the distance set', () => {
+      // Out and back along the home street, past home, round the home block (250 x 170 m), and
+      // the watch stopped 110 m before the home street: 189 m from the start as the crow flies.
+      const home = [
+        pt(0, 0),
+        pt(1000, 0),
+        pt(1000, 5),
+        pt(-100, 5),
+        pt(-100, 175),
+        pt(150, 175),
+        pt(150, 115),
+      ];
+      const at = (finishSnapM: number) =>
+        replay([imported('home', home)], {
+          ...METRIC,
+          loopParams: { ...METRIC.loopParams, finishSnapM },
+        }).loops;
+      // Half of 200 m is too short for those 110 m; half of 300 m is not.
+      expect(at(200).unjoined).toBe('passed');
+      expect(at(200).joins).toBeUndefined();
+      expect(at(300).joins?.map((j) => [j.end, Math.round(j.lengthM)])).toEqual([['finish', 110]]);
     });
   });
 

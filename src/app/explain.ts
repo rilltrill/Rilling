@@ -15,6 +15,14 @@ export interface Verdict {
   canForceClose: boolean;
 }
 
+/**
+ * What "Start and finish" in Settings does, as the hint under that slider. It stands here, next
+ * to the sentences that report the same rule on a run's card ("... were not joined: that is more
+ * than a quarter of ..."), so that the two are read, changed and tested together.
+ */
+export const START_FINISH_HINT =
+  'Finish within this distance of where you started and the loop is closed for you with a straight line. The line may be at most a quarter as long as the way it stands in for: the whole route, or a shorter way back to the start where the route has one (you came back past your front door, say). When the line is refused, the last stretch straight on to ground you had already covered can be joined instead, up to half this distance.';
+
 export function explainRun(
   activity: Activity,
   loops: ActivityLoops | undefined,

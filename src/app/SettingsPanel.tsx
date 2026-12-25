@@ -12,6 +12,7 @@ import {
 import { isNative } from '../data/platform';
 import { MAX_GAP_M, MAX_MIN_AREA_M2, TERRITORY_COLORS } from '../data/settings';
 import { useApp } from '../data/store';
+import { START_FINISH_HINT } from './explain';
 import { SPORT_PLURAL, areaText, shortLengthText } from './format';
 import { IconCheck, IconDownload, IconTrash, IconUpload } from './icons';
 import { Sheet } from './Sheet';
@@ -206,7 +207,7 @@ export function SettingsPanel() {
         <h3>What counts as a loop</h3>
         <Slider
           label="Start and finish"
-          hint="Finish within this distance of where you started and the loop is closed for you with a straight line, unless that line would only cut a corner (the route already leads from one to the other by a short way). Then the last stretch straight on to ground you had already covered can be joined instead, up to half this distance."
+          hint={START_FINISH_HINT}
           min={0}
           max={300}
           step={10}
