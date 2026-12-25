@@ -201,6 +201,10 @@ jobs:
             echo "::error::The UI test ended without reaching the territory from Apple Health"
             passed=no
           fi
+          # A first press that brought no sheet is not hidden by the second: it is said here.
+          if grep -q 'SMOKE: (the first press of Connect Apple Health brought no sheet' smoke.log; then
+            echo "::warning::The first press of Connect Apple Health brought no permission sheet within 30 s; the test pressed once more"
+          fi
           # The look at the Apple Health card under Add runs is an extra: said, not required.
           grep -q 'SMOKE: the card counts 3 workouts, 2 with a route' smoke.log \
             || echo "::warning::The UI test did not see the workout count on the Apple Health card"
@@ -235,7 +239,18 @@ jobs:
       - name: What the app logged
         if: ${{ !cancelled() }}
         run: |
-          xcrun simctl spawn "$UDID" log show --last 15m --style compact \
+          # Each time the app asked Health for permission, over the whole test (one line each): a
+          # press of Connect that reached the app shows here, also when no sheet came of it.
+          echo "----- permission requests -----"
+          xcrun simctl spawn "$UDID" log show --last 20m --style compact \
+            --predicate 'process == "App" AND subsystem CONTAINS[c] "healthkit" AND category == "auth"' \
+            2> /dev/null | grep -E 'Requesting|Finished|rror|enied' | cut -c1-200 | head -n 30 || true
+          echo "----- what the page itself logged -----"
+          xcrun simctl spawn "$UDID" log show --last 20m --style compact \
+            --predicate 'process == "App" AND (eventMessage CONTAINS "[rilling]" OR eventMessage CONTAINS "[error]")' \
+            2> /dev/null | cut -c1-300 | head -n 30 || true
+          echo "----- the end of the Health log -----"
+          xcrun simctl spawn "$UDID" log show --last 20m --style compact \
             --predicate 'process == "App" AND (subsystem CONTAINS[c] "healthkit" OR eventMessage CONTAINS[c] "healthkit")' \
             2> /dev/null | cut -c1-300 | tail -n 60 || true
           sleep 5

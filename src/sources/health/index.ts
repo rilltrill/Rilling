@@ -509,6 +509,9 @@ export async function connectHealth(): Promise<void> {
     toast(error, 'error', 12_000);
     return;
   }
+  // Pressed twice (Apple's sheet can be slow to come up): iOS answers both requests, and the
+  // read that the first answer started is the one read there is to make.
+  if (checking) return;
   setConnected(true);
   error = null;
   publish();

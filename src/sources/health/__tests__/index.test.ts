@@ -406,6 +406,19 @@ describe('connecting Apple Health', () => {
     expect(stored().connected).not.toBe(true);
   });
 
+  it('reads once, without a word about being busy, when Connect is pressed twice', async () => {
+    health.saved = history(3);
+    // Apple's sheet was slow to come up and the button was pressed again: iOS answers both.
+    await Promise.all([source.connectHealth(), source.connectHealth()]);
+    // (Each press asks iOS, and so does the read before it starts.)
+    expect(health.count('requestAccess')).toBe(3);
+    expect(health.calls.filter((c) => c.startsWith('changes:'))).toEqual(['changes:start']);
+    expect(ids()).toHaveLength(3);
+    expect(store.getState().health.connected).toBe(true);
+    expect(toasts().join(' | ')).not.toMatch(/Still busy/);
+    expect(toasts().at(-1)).toBe('Apple Health: 3 runs added');
+  });
+
   it('counts a run without a route, and a treadmill run it never asks a route for', async () => {
     const bare = outdoorRun(1);
     bare.route = null;

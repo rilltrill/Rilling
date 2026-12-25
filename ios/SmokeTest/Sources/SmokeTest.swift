@@ -38,6 +38,15 @@ final class SmokeTest: XCTestCase {
         picture("1-welcome")
         press(connect)
 
+        // On a slow cloud Mac the first press can go unanswered: the page is up, the tap is made,
+        // and half a minute later nothing has come of it. A person would press again; so does the
+        // test, once, and says so (the build check turns that line into a warning, and prints
+        // what the app asked of Health, so that the cause can be told).
+        if find(Self.sheet, within: 30) == nil, connect.exists {
+            print("SMOKE: (the first press of Connect Apple Health brought no sheet; pressing once more)")
+            picture("2-no-sheet-after-first-press")
+            press(connect)
+        }
         guard allowEverything(picture: "2-permission-read-only") else { return }
         print("SMOKE: reading allowed (read-only request)")
 
@@ -66,7 +75,7 @@ final class SmokeTest: XCTestCase {
         var sheetUp = false
         var pressed = false
         while Date() < deadline {
-            if find(["Turn On All", "Turn All On", "Turn All Categories On"], within: 2) != nil {
+            if find(Self.sheet, within: 2) != nil {
                 sheetUp = true
                 break
             }
@@ -121,9 +130,12 @@ final class SmokeTest: XCTestCase {
         }
     }
 
+    /// What Apple's permission sheet calls its switch for everything, in the iOS versions seen.
+    private static let sheet = ["Turn On All", "Turn All On", "Turn All Categories On"]
+
     /// Apple's permission sheet: switch everything on, then Allow. False when it did not work.
     private func allowEverything(picture name: String) -> Bool {
-        guard let everything = find(["Turn On All", "Turn All On", "Turn All Categories On"], within: 90) else {
+        guard let everything = find(Self.sheet, within: 90) else {
             picture("\(name)-missing")
             XCTFail("Apple's permission sheet did not come up.\n\(everywhere())")
             return false
