@@ -116,7 +116,13 @@ export type ActivityLite = Pick<
   | 'trackDetail'
   | 'importedAt'
   | 'cleaner'
->;
+> & {
+  /**
+   * The route itself (`track`), carried only by a run nobody recorded a start for. Such a run has
+   * no time to be recognised by, so it is recognised by its line: see `isSameRun`.
+   */
+  line?: readonly string[];
+};
 
 /** Tunable rules for what counts as a loop. See `src/core/geo/loops.ts` for the algorithm. */
 export interface LoopParams {

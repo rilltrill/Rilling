@@ -70,8 +70,10 @@ export function loopCacheKey(
  * a newer cleaner may have cut a drive out of one of them.
  *
  * Routes nobody recorded a start for have no time to go by. Those are recognised by their content
- * (see the id) and, failing that, by covering the same ground: the same four edges and the same
- * length, which is what the same route exported by another tool looks like.
+ * (see the id) and, failing that, by being the same line on the ground, which is what the same
+ * route exported by another tool looks like. The same four edges and the same length are not
+ * enough: on a street grid every route that goes round the same blocks by different corners has
+ * those. Without both lines to compare, two such routes are not taken for one.
  */
 export function isSameRun(a: ActivityLite, b: ActivityLite): boolean {
   if (a.startApprox || b.startApprox) {
@@ -82,7 +84,10 @@ export function isSameRun(a: ActivityLite, b: ActivityLite): boolean {
     }
     // About ten metres north-south; east-west the same figure is tighter, which errs on the
     // side of keeping both.
-    return a.bbox.every((edge, i) => Math.abs(edge - b.bbox[i]!) <= SAME_ROUTE_EDGE_DEG);
+    if (!a.bbox.every((edge, i) => Math.abs(edge - b.bbox[i]!) <= SAME_ROUTE_EDGE_DEG)) {
+      return false;
+    }
+    return a.line !== undefined && b.line !== undefined && sameLine(a.line, b.line);
   }
   const apart = Math.abs(a.startTime - b.startTime);
   if (apart > 120_000) return false;
@@ -100,12 +105,101 @@ export function isSameRun(a: ActivityLite, b: ActivityLite): boolean {
 
 const SAME_ROUTE_LENGTH = 0.02;
 const SAME_ROUTE_EDGE_DEG = 0.0001;
+/**
+ * Two lines are the same route when neither strays further than this from the other, in metres.
+ * Room for another tool's rounding and for corners it drew with fewer points; less than the width
+ * of the narrowest block a route could go round the other side of.
+ */
+const SAME_ROUTE_APART_M = 10;
+/** How closely, in metres along a line, it is checked against the other. */
+const SAME_ROUTE_STEP_M = 5;
+const M_PER_DEG = 111_195;
+
+/**
+ * Whether two stored routes are the same line on the ground: every place along either lies
+ * within SAME_ROUTE_APART_M of the other. Which way round the line was drawn and where on a loop
+ * it starts make no difference, and neither do they to the ground it encloses.
+ */
+function sameLine(a: readonly string[], b: readonly string[]): boolean {
+  const first = a.length ? decodePolyline(a[0]!, TRACK_PRECISION)[0] : undefined;
+  if (!first) return false;
+  const edgesA = edgesOf(a, first);
+  const edgesB = edgesOf(b, first);
+  if (!edgesA.length || !edgesB.length) return false;
+  return follows(edgesA, edgesB) && follows(edgesB, edgesA);
+}
+
+/**
+ * The steps of a route as x1, y1, x2, y2 in metres east and north of `origin`. Longitudes are
+ * taken the short way round from the origin, so a route across the 180 degree line stays whole.
+ */
+function edgesOf(track: readonly string[], origin: LngLat): number[] {
+  const kx = M_PER_DEG * Math.cos((Math.max(-89.5, Math.min(89.5, origin[1])) * Math.PI) / 180);
+  const out: number[] = [];
+  for (const encoded of track) {
+    const points = decodePolyline(encoded, TRACK_PRECISION);
+    let px = 0;
+    let py = 0;
+    points.forEach((p, i) => {
+      const x = ((((p[0] - origin[0] + 540) % 360) + 360) % 360) - 180;
+      const qx = x * kx;
+      const qy = (p[1] - origin[1]) * M_PER_DEG;
+      // A segment of a single point is a step of no length.
+      if (i > 0 || points.length === 1) out.push(i > 0 ? px : qx, i > 0 ? py : qy, qx, qy);
+      px = qx;
+      py = qy;
+    });
+  }
+  return out;
+}
+
+/** True when every place along the steps of `a` lies within SAME_ROUTE_APART_M of a step of `b`. */
+function follows(a: readonly number[], b: readonly number[]): boolean {
+  const count = b.length / 4;
+  const limit = SAME_ROUTE_APART_M * SAME_ROUTE_APART_M;
+  // Where on `b` the last place was found. The next is nearly always on the same step or the
+  // one after (or before, for a line drawn the other way), so the search starts there and works
+  // outwards; the same route is then confirmed in one pass over both.
+  let at = 0;
+  const near = (x: number, y: number): boolean => {
+    for (let d = 0; d <= count / 2; d++) {
+      for (const k of d === 0 ? [at] : [at + d, at - d]) {
+        const e = (((k % count) + count) % count) * 4;
+        if (toStepSq(x, y, b[e]!, b[e + 1]!, b[e + 2]!, b[e + 3]!) <= limit) {
+          at = e / 4;
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+  for (let e = 0; e < a.length; e += 4) {
+    const x1 = a[e]!;
+    const y1 = a[e + 1]!;
+    const dx = a[e + 2]! - x1;
+    const dy = a[e + 3]! - y1;
+    const parts = Math.max(1, Math.ceil(Math.hypot(dx, dy) / SAME_ROUTE_STEP_M));
+    for (let i = 0; i <= parts; i++) {
+      if (!near(x1 + (dx * i) / parts, y1 + (dy * i) / parts)) return false;
+    }
+  }
+  return true;
+}
+
+/** Squared distance in metres from a place to a step from (x1, y1) to (x2, y2). */
+function toStepSq(x: number, y: number, x1: number, y1: number, x2: number, y2: number): number {
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const len = dx * dx + dy * dy;
+  const t = len > 0 ? Math.max(0, Math.min(1, ((x - x1) * dx + (y - y1) * dy) / len)) : 0;
+  return (x - x1 - t * dx) ** 2 + (y - y1 - t * dy) ** 2;
+}
 
 export function toLite(a: Activity): ActivityLite {
   return {
     id: a.id,
     startTime: a.startTime,
-    ...(a.startApprox ? { startApprox: true } : {}),
+    ...(a.startApprox ? { startApprox: true, line: a.track } : {}),
     distanceM: a.distanceM,
     bbox: a.bbox,
     trackDetail: a.trackDetail,

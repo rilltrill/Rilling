@@ -485,6 +485,100 @@ describe('routes without a recorded start time', () => {
     expect(mergeDecision(toLite(a), [toLite(recorded)])).toEqual({ action: 'add' });
   });
 
+  describe('round the same blocks', () => {
+    // A grid of 100 m blocks. Every route below is 1600 m long and reaches the same four edges.
+    const blocks = (corners: [number, number][], step = 3): ParsedActivity => {
+      const { lat, lng } = raw(
+        densify(
+          corners.map(([i, j]): XY => [i * 100, j * 100]),
+          step,
+        ),
+      );
+      return { segments: [{ lat, lng }] };
+    };
+    const square: [number, number][] = [
+      [0, 0],
+      [4, 0],
+      [4, 4],
+      [0, 4],
+      [0, 0],
+    ];
+    // The same outer blocks with each corner block left out.
+    const cross: [number, number][] = [
+      [1, 0],
+      [3, 0],
+      [3, 1],
+      [4, 1],
+      [4, 3],
+      [3, 3],
+      [3, 4],
+      [1, 4],
+      [1, 3],
+      [0, 3],
+      [0, 1],
+      [1, 1],
+      [1, 0],
+    ];
+    // One corner block left out.
+    const notched: [number, number][] = [
+      [0, 0],
+      [4, 0],
+      [4, 3],
+      [3, 3],
+      [3, 4],
+      [0, 4],
+      [0, 0],
+    ];
+    const route = (corners: [number, number][], step?: number) =>
+      ingestActivity(blocks(corners, step), 'file', NOW)!;
+
+    it('keeps apart routes that differ only in the corners they take', () => {
+      const whole = route(square);
+      for (const other of [route(cross), route(notched)]) {
+        expect(other.distanceM).toBeCloseTo(whole.distanceM, 0);
+        other.bbox.forEach((edge, i) => expect(edge).toBeCloseTo(whole.bbox[i]!, 5));
+        expect(isSameRun(toLite(whole), toLite(other))).toBe(false);
+        // Whichever comes first, the other is added: neither is dropped as already here.
+        expect(mergeDecision(toLite(whole), [toLite(other)])).toEqual({ action: 'add' });
+        expect(mergeDecision(toLite(other), [toLite(whole)])).toEqual({ action: 'add' });
+        // And a stored one from an older cleaner is not replaced by a route it is not.
+        const { cleaner: _, ...stored } = toLite(other);
+        expect(mergeDecision(toLite(whole), [stored])).toEqual({ action: 'add' });
+      }
+    });
+
+    it('knows the same line drawn the other way round or from another corner', () => {
+      const whole = route(square);
+      const reversed = route(square.slice().reverse());
+      const fromAnotherCorner = route([...square.slice(2), ...square.slice(1, 3)]);
+      // The same line with points every 40 m instead of every 3 m.
+      const sparse = route(square, 40);
+      for (const again of [reversed, fromAnotherCorner, sparse]) {
+        expect(isSameRun(toLite(whole), toLite(again))).toBe(true);
+        expect(mergeDecision(toLite(again), [toLite(whole)])).toEqual({
+          action: 'skip',
+          existingId: whole.id,
+        });
+      }
+    });
+
+    it('does not take a route for one of which only the box and the length are known', () => {
+      // All that is kept of a run the user deleted. The line is not: no twin can be told.
+      const whole = route(square);
+      const { line: _, ...boxOnly } = toLite(route(cross));
+      expect(boxOnly.startApprox).toBe(true);
+      expect(mergeDecision(toLite(whole), [boxOnly])).toEqual({ action: 'add' });
+      const { line: __, ...sameBoxOnly } = toLite(whole);
+      expect(isSameRun(toLite(whole), sameBoxOnly)).toBe(false);
+    });
+
+    it('carries the line of an undated route only', () => {
+      const whole = route(square);
+      expect(toLite(whole).line).toBe(whole.track);
+      expect('line' in toLite(ingestActivity(parsed(), 'file', NOW)!)).toBe(false);
+    });
+  });
+
   it('does not flag recorded runs, nor runs whose source states the start', () => {
     expect(ingestActivity(parsed(), 'file', NOW)!.startApprox).toBeUndefined();
     const stated = ingestActivity({ ...timeless(400, 300), startTime: 5_000 }, 'strava', NOW)!;
