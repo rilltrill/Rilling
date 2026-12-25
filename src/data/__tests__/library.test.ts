@@ -521,6 +521,37 @@ describe('a run the user deleted', () => {
       expect(area()).toBe(before);
     });
 
+    it('nor when the run is away at that moment, cleared for being a week old', async () => {
+      await fromFile([recorded('14000000001', 0)]);
+      await actions.updateActivity('strava:14000000001', { excluded: true });
+      const file = backup({
+        activities: store.getState().activities,
+        decisions: (await stored()).decisions,
+      });
+      // Here the run is a synced one. It was set aside and counted again, and then cleared
+      // after its week: the note that the choice was taken back is kept for its return.
+      await actions.deleteEverything();
+      await sync([listed('14000000001', 0)], { cachedAt: T0 });
+      await actions.updateActivity('strava:14000000001', { excluded: true });
+      await actions.updateActivity('strava:14000000001', { excluded: false });
+      await actions.removeActivities(['strava:14000000001'], false);
+      expect(await stored()).toEqual({ runs: [], decisions: { 'strava:14000000001': {} } });
+
+      await actions.restoreBackup(file);
+      await actions.territorySettled();
+      // The backup brings the run, and what was decided here about it stands.
+      expect(runs()).toEqual(['strava:14000000001 full']);
+      expect(area()).toBeGreaterThan(300_000);
+      expect(await stored()).toEqual({
+        runs: ['strava:14000000001 full'],
+        decisions: { 'strava:14000000001': {} },
+      });
+      // Also at the next start, and when Strava lists the run again.
+      await openApp();
+      await sync([listed('14000000001', 0)]);
+      expect(runs()).toEqual(['strava:14000000001 full']);
+    });
+
     it('gives its choices to a better copy under another name when nothing was decided here', async () => {
       await fromFile([recorded('watch.gpx', 0, T0 + 5000)], 'file');
       await actions.updateActivity('file:watch.gpx', { excluded: true });

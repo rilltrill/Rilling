@@ -2340,6 +2340,12 @@ export async function restoreBackup(file: File): Promise<void> {
       remove.push(decision.existingId);
       const at = known.findIndex((k) => k.id === decision.existingId);
       if (at >= 0) known.splice(at, 1);
+    } else {
+      // Not here just now, but something may have been decided here about a run of this name:
+      // a synced run, cleared since for being a week old, whose note is kept for its return.
+      // That is newer than the backup as well, and stands over what the backup's copy carries.
+      const noted = decisions[activity.id];
+      if (noted && !noted.removed) activity = withChoices(activity, noted);
     }
     arrivedMeanwhile(
       activity.id,
