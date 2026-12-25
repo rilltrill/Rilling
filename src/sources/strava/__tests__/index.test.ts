@@ -35,6 +35,8 @@ interface StoredRun {
 const app = vi.hoisted(() => ({
   state: {
     activities: [] as { id: string; source: string; cachedAt?: number }[],
+    /** What the loop finder made of each run, as far as the plugin looks: were its ends joined? */
+    loops: new Map<string, { unjoined?: 'far' | 'long' | 'passed'; joins?: unknown[] }>(),
     strava: null as Record<string, unknown> | null,
     /** How much ground the map shows; tests set it to tell "before the clear-out" from after. */
     territory: { areaM2: 0 },
@@ -47,6 +49,8 @@ const app = vi.hoisted(() => ({
   forgotDeleted: 0,
   /** Runs the engine takes for ones the app already has (deleted here, say): not added. */
   refused: [] as string[],
+  /** Runs that claim no ground: "Don't count this run", or a kind of activity switched off. */
+  uncounted: [] as string[],
   /** The engine gives up on the batch (it tells the user itself) and reports nothing. */
   engineFails: false,
   removed: [] as string[][],
@@ -97,6 +101,7 @@ vi.mock('../../../data/actions', () => ({
   endJob: () => undefined,
   updateJob: () => undefined,
   isBusy: () => app.busy,
+  isCounted: (run: { id: string }) => !app.uncounted.includes(run.id),
   summaryText: () => 'summary',
   // The stale-cache clear-out as the app does it: runs cached more than seven days ago go.
   purgeExpiredStrava: async () => {
@@ -410,6 +415,7 @@ beforeEach(() => {
   app.abandoned = 0;
   app.settled = Promise.resolve();
   app.state.activities = [];
+  app.state.loops = new Map();
   app.state.strava = null;
   app.state.territory = { areaM2: 0 };
   app.toasts.length = 0;
@@ -417,6 +423,7 @@ beforeEach(() => {
   app.heldBefore.length = 0;
   app.forgotDeleted = 0;
   app.refused.length = 0;
+  app.uncounted.length = 0;
   app.engineFails = false;
   app.removed.length = 0;
   app.native = false;
@@ -1208,6 +1215,141 @@ describe('a sync', () => {
     await idle();
     expect(strava.listCalls().length).toBeGreaterThan(0);
     expect(app.ingested.flat().map((r) => r.sourceId)).toEqual(['9000000100']);
+  });
+
+  describe('runs that came without their start or finish', () => {
+    // Strava can hide both ends of a route and still say where the run began and ended. The
+    // line is taken as it comes, so a loop that closes in the hidden part stays open; the card
+    // says how many runs that was, and what to do.
+    const FAR_FROM_THE_LINE = [48.2, 11.7];
+    const hiddenEnds = (id: number): StravaActivity => ({
+      ...stravaRun(id),
+      start_latlng: FAR_FROM_THE_LINE,
+      end_latlng: FAR_FROM_THE_LINE,
+    });
+    const NOTE_FOR_TWO =
+      'At the last sync, 2 runs came from Strava without their start or finish and were left open. If you did go all the way round, press “Close the loop” on the run’s card where it is offered. Or import your Strava export, described below: its files hold the whole route.';
+
+    beforeEach(() => {
+      app.state.activities = [];
+    });
+
+    it('are counted when their ends were left apart, and the card says what to do', async () => {
+      strava.connected();
+      strava.activities = [hiddenEnds(1), hiddenEnds(2), stravaRun(3)];
+      for (const id of ['strava:1', 'strava:2', 'strava:3']) {
+        app.state.loops.set(id, { unjoined: 'far' });
+      }
+      const plugin = await loadApp();
+      expect(plugin.hiddenEndsNote()).toBeNull();
+      await plugin.syncStrava();
+      // Run 3 was left open as well, but nothing of it is missing: it is as open as it was run.
+      expect(loadSession()?.hiddenEnds).toBe(2);
+      expect(plugin.hiddenEndsNote()).toBe(NOTE_FOR_TWO);
+    });
+
+    it('says "1 run" for one', async () => {
+      strava.connected();
+      strava.activities = [hiddenEnds(1), stravaRun(2)];
+      app.state.loops.set('strava:1', { unjoined: 'long' });
+      const plugin = await loadApp();
+      await plugin.syncStrava();
+      expect(plugin.hiddenEndsNote()).toBe(
+        'At the last sync, 1 run came from Strava without its start or finish and was left open. If you did go all the way round, press “Close the loop” on the run’s card where it is offered. Or import your Strava export, described below: its files hold the whole route.',
+      );
+    });
+
+    it('do not count once their ends are joined, when a copy from a file is here instead, or when they claim nothing anyway', async () => {
+      strava.connected();
+      strava.activities = [1, 2, 3, 4, 5, 6, 7].map(hiddenEnds);
+      // 1: the two ends of the line are near each other and the loop finder joined them, or the
+      //    user closed the run by hand. Either way nothing says they were left apart.
+      app.state.loops.set('strava:1', {});
+      // 2: each end was joined to ground the run covers at another time.
+      app.state.loops.set('strava:2', { unjoined: 'passed', joins: [{}, {}] });
+      // 3: left open. It counts.
+      app.state.loops.set('strava:3', { unjoined: 'passed' });
+      // 4: here from the Strava export, which holds the whole route. The engine keeps that copy.
+      app.state.activities.push({ id: 'strava:4', source: 'strava' });
+      app.refused.push('strava:4');
+      app.state.loops.set('strava:4', { unjoined: 'far' });
+      // 5: its file was imported under the file's own name, and the engine takes the listed run
+      //    for the same one.
+      app.refused.push('strava:5');
+      // 6: the loop finder has not said anything about it. Nothing is claimed about it either.
+      // 7: left open, but the user pressed "Don't count this run" (or it is a ride, and rides
+      //    are switched off): its loops claim nothing either way.
+      app.state.loops.set('strava:7', { unjoined: 'far' });
+      app.uncounted.push('strava:7');
+      const plugin = await loadApp();
+      await plugin.syncStrava();
+      expect(loadSession()?.hiddenEnds).toBe(1);
+      expect(plugin.hiddenEndsNote()).toContain('1 run came from Strava');
+    });
+
+    it('are counted afresh by every sync, and the note goes when none is left', async () => {
+      strava.connected();
+      strava.activities = [hiddenEnds(1), hiddenEnds(2)];
+      app.state.loops.set('strava:1', { unjoined: 'far' });
+      app.state.loops.set('strava:2', { unjoined: 'far' });
+      const plugin = await loadApp();
+      await plugin.syncStrava();
+      expect(plugin.hiddenEndsNote()).toBe(NOTE_FOR_TWO);
+
+      // The user pressed "Close the loop" on both cards.
+      app.state.loops.set('strava:1', {});
+      app.state.loops.set('strava:2', {});
+      // The count is that of the last sync, as the note says, until the next one.
+      expect(plugin.hiddenEndsNote()).toBe(NOTE_FOR_TWO);
+      await plugin.syncStrava();
+      expect(loadSession()?.hiddenEnds).toBeUndefined();
+      expect(plugin.hiddenEndsNote()).toBeNull();
+    });
+
+    it('keep their count through a sync that fails, and through a reload', async () => {
+      strava.connected();
+      strava.activities = [hiddenEnds(1), hiddenEnds(2)];
+      app.state.loops.set('strava:1', { unjoined: 'far' });
+      app.state.loops.set('strava:2', { unjoined: 'far' });
+      const plugin = await loadApp();
+      await plugin.syncStrava();
+      strava.listReply = () => new Response('', { status: 503 });
+      await plugin.syncStrava();
+      expect(plugin.hiddenEndsNote()).toBe(NOTE_FOR_TWO);
+      expect((await loadApp()).hiddenEndsNote()).toBe(NOTE_FOR_TWO);
+    });
+
+    it('are not spoken of once Strava is disconnected, or the sign-in has gone', async () => {
+      strava.connected();
+      strava.activities = [hiddenEnds(1), hiddenEnds(2)];
+      app.state.loops.set('strava:1', { unjoined: 'far' });
+      app.state.loops.set('strava:2', { unjoined: 'far' });
+      const plugin = await loadApp();
+      await plugin.syncStrava();
+      expect(plugin.hiddenEndsNote()).toBe(NOTE_FOR_TWO);
+
+      // Strava ended the sign-in: the runs stay for up to a week, but the card is about signing
+      // in again.
+      const signedIn = loadSession()!;
+      patchSession({ accessToken: undefined, refreshToken: undefined, expiresAt: undefined });
+      expect(plugin.hiddenEndsNote()).toBeNull();
+      saveSession(signedIn);
+      expect(plugin.hiddenEndsNote()).toBe(NOTE_FOR_TWO);
+
+      await plugin.disconnectStrava();
+      expect(loadSession()?.hiddenEnds).toBeUndefined();
+      expect(plugin.hiddenEndsNote()).toBeNull();
+    });
+
+    it('copes with a count that does not read right', async () => {
+      strava.connected({ hiddenEnds: 'many' as never });
+      const plugin = await loadApp();
+      expect(plugin.hiddenEndsNote()).toBeNull();
+      for (const odd of [0, -3, 2.5, NaN, Infinity]) {
+        patchSession({ hiddenEnds: odd });
+        expect(plugin.hiddenEndsNote(), String(odd)).toBeNull();
+      }
+    });
   });
 
   describe('when the app comes back to the front without being loaded afresh', () => {

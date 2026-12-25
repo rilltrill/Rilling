@@ -5,6 +5,7 @@ import {
   disconnectStrava,
   dismissStrandedCode,
   forgetStrava,
+  hiddenEndsNote,
   saveCredentials,
   setCustomApiBase,
   storedCredentials,
@@ -204,6 +205,17 @@ function Advanced() {
   );
 }
 
+/**
+ * Strava can leave the start and finish out of the route it hands over. Rilling takes the route as
+ * it comes, so a loop that closes in the missing part stays open: say how many runs that was at
+ * the last sync, and what can be done. Nothing to say once no synced run is left on the device.
+ */
+function HiddenEnds() {
+  const synced = useApp((s) => s.activities.some((a) => a.cachedAt !== undefined));
+  const note = synced ? hiddenEndsNote() : null;
+  return note ? <p className="note">{note}</p> : null;
+}
+
 export function StravaSection() {
   const strava = useApp((s) => s.strava);
   const busy = useApp((s) => s.job !== null);
@@ -244,6 +256,7 @@ export function StravaSection() {
               Disconnect
             </button>
           </div>
+          <HiddenEnds />
           <p className="fineprint">
             New runs are fetched when you open Rilling or come back to it (at most every 15
             minutes), and when you press Sync now. Strava&rsquo;s rules let data fetched this way be

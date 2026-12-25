@@ -59,7 +59,11 @@ interface FakeStrava {
 }
 
 /** Stand in for strava.com: the consent page, the token endpoint and the activity list. */
-async function fakeStrava(page: Page, baseURL: string): Promise<FakeStrava> {
+async function fakeStrava(
+  page: Page,
+  baseURL: string,
+  activities: unknown[] = ACTIVITIES,
+): Promise<FakeStrava> {
   const seen: FakeStrava = { tokenRequests: [], listRequests: [] };
   await page.route('https://www.strava.com/oauth/authorize**', async (route: Route) => {
     const asked = new URL(route.request().url()).searchParams;
@@ -99,7 +103,7 @@ async function fakeStrava(page: Page, baseURL: string): Promise<FakeStrava> {
     await route.fulfill({
       contentType: 'application/json',
       headers: CORS,
-      body: JSON.stringify(pageNumber === '1' ? ACTIVITIES : []),
+      body: JSON.stringify(pageNumber === '1' ? activities : []),
     });
   });
   // Signing out tells Strava; nobody is listening in a test.
@@ -144,6 +148,56 @@ test('connecting Strava fetches runs, and disconnecting removes them', async ({
   await openSection(page, 'Add runs');
   await page.getByRole('button', { name: 'Disconnect' }).click();
   await expect(subline(page)).toHaveText('Add runs to claim your first ground');
+});
+
+test('a run whose start and finish Strava hid claims nothing until it is closed by hand', async ({
+  page,
+  baseURL,
+}) => {
+  // Strava leaves the first and last 300 m out of the line, and still says where the run began
+  // and ended: the two ends of what it shows are 420 m apart, round a corner from each other.
+  const hidden = {
+    ...ACTIVITIES[0]!,
+    map: { ...ACTIVITIES[0]!.map, summary_polyline: encodePolyline(SQUARE.slice(30, -30)) },
+  };
+  const strava = await fakeStrava(page, baseURL!, [hidden]);
+  await openApp(page);
+  await openSection(page, 'Add runs');
+  await page.getByRole('button', { name: 'Set up Strava' }).click();
+  await page.getByLabel('Client ID').fill(CLIENT_ID);
+  await page.getByLabel('Client Secret').fill(CLIENT_SECRET);
+  await page.getByRole('button', { name: 'Connect with Strava' }).click();
+  await expect(page.getByText('Connected as Robin Example.')).toBeVisible();
+  await expect.poll(() => strava.listRequests.length).toBe(2);
+  await settled(page);
+
+  // No line is drawn to the hidden start and finish: whether the corner was run round is not
+  // known, so no ground is claimed. The Strava card says so, and what can be done.
+  await expect(subline(page)).toHaveText('No loops yet in 1 run');
+  const note = page.getByText(/came from Strava without/);
+  await expect(note).toHaveText(
+    'At the last sync, 1 run came from Strava without its start or finish and was left open. If you did go all the way round, press “Close the loop” on the run’s card where it is offered. Or import your Strava export, described below: its files hold the whole route.',
+  );
+
+  // The runner did go all the way round.
+  await openSection(page, 'Runs');
+  await page.getByRole('button', { name: /Lunch loop/ }).click();
+  await page.locator('section.runcard').getByRole('button', { name: 'Close the loop' }).click();
+  await expect(subline(page)).toHaveText('1 loop from 1 run');
+  // The block without the corner that the joining line cuts: 25 ha less a triangle of 4.5 ha
+  // (the headline shows whole hectares).
+  const closed = await territoryHa(page);
+  expect(closed).toBeGreaterThanOrEqual(20);
+  expect(closed).toBeLessThanOrEqual(21);
+
+  // The next sync brings the run again. It stays closed, and there is nothing left to say.
+  await openSection(page, 'Add runs');
+  await page.getByRole('button', { name: 'Sync now' }).click();
+  await expect.poll(() => strava.listRequests.length).toBe(4);
+  await settled(page);
+  await expect(page.getByText('Connected as Robin Example.')).toBeVisible();
+  await expect(note).toHaveCount(0);
+  await expect(subline(page)).toHaveText('1 loop from 1 run');
 });
 
 test('a run deleted here stays deleted when the next sync finds it on Strava', async ({

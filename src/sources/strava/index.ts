@@ -6,6 +6,7 @@ import {
   forgetDeletedRuns,
   ingestParsed,
   isBusy,
+  isCounted,
   purgeExpiredStrava,
   removeActivities,
   summaryText,
@@ -451,6 +452,8 @@ export async function syncStrava(options: { quiet?: boolean } = {}): Promise<voi
     const now = Date.now();
     const items = [];
     const listedIds = new Set<string>();
+    /** Runs whose line does not reach the start or the finish Strava reports. */
+    const hiddenEnds = new Set<string>();
     let withoutRoute = 0;
     for (const entry of listed) {
       const converted = convertStravaActivity(entry);
@@ -460,6 +463,7 @@ export async function syncStrava(options: { quiet?: boolean } = {}): Promise<voi
       }
       items.push(converted.parsed);
       listedIds.add(`strava:${converted.id}`);
+      if (converted.hiddenEnd) hiddenEnds.add(`strava:${converted.id}`);
     }
 
     // Runs cleared for being a week old come back with this sync. That is not new ground.
@@ -498,7 +502,12 @@ export async function syncStrava(options: { quiet?: boolean } = {}): Promise<voi
       )
       .map((a) => a.id);
     await removeActivities(vanished, false);
-    patchSession({ lastSyncAt: now, autoHold: undefined, cleared: undefined });
+    patchSession({
+      lastSyncAt: now,
+      autoHold: undefined,
+      cleared: undefined,
+      hiddenEnds: leftOpen(hiddenEnds) || undefined,
+    });
     announced = null;
 
     // Of the runs that were "added", those that had merely been cleared are reported as what
@@ -555,6 +564,41 @@ export async function syncStrava(options: { quiet?: boolean } = {}): Promise<voi
   }
 }
 
+/**
+ * How many of the runs held from this sync came without their start or finish and were left
+ * open: the two ends of the line are apart and nothing joins them. The line is taken as Strava
+ * gives it (see convert.ts), so a loop that closes in the missing part stays open until the user
+ * closes the run by hand or imports the file. Not counted: a run that is here as a copy from a
+ * file (that holds the whole route); one whose ends were joined, by hand or by the loop finder's
+ * own rules; and one that claims no ground whatever its loops (the user took it out of the
+ * count, or its kind of activity is switched off).
+ */
+function leftOpen(hiddenEnds: ReadonlySet<string>): number {
+  if (!hiddenEnds.size) return 0;
+  const { activities, loops, settings } = getState();
+  return activities.filter((a) => {
+    if (a.cachedAt === undefined || !hiddenEnds.has(a.id) || !isCounted(a, settings)) return false;
+    const found = loops.get(a.id);
+    return found?.unjoined !== undefined && !found.joins?.length;
+  }).length;
+}
+
+/**
+ * What the Strava section says about runs that came without their start or finish, or null when
+ * there is nothing to say. The count is that of the last sync (see `leftOpen`), and the sentence
+ * says so: a run closed by hand since is still in it until the next sync.
+ */
+export function hiddenEndsNote(): string | null {
+  const session = loadSession();
+  const count = isConnected(session) ? session?.hiddenEnds : undefined;
+  if (typeof count !== 'number' || !Number.isInteger(count) || count < 1) return null;
+  const came =
+    count === 1
+      ? '1 run came from Strava without its start or finish and was left open'
+      : `${count.toLocaleString()} runs came from Strava without their start or finish and were left open`;
+  return `At the last sync, ${came}. If you did go all the way round, press “Close the loop” on the run’s card where it is offered. Or import your Strava export, described below: its files hold the whole route.`;
+}
+
 // ---------------------------------------------------------------------------------------------
 // Disconnecting
 // ---------------------------------------------------------------------------------------------
@@ -591,6 +635,7 @@ async function signOut(forgetKeys: boolean): Promise<void> {
     askAgain: undefined,
     autoHold: undefined,
     cleared: undefined,
+    hiddenEnds: undefined,
   });
   announced = null;
   savePending(null);

@@ -38,6 +38,11 @@ export interface StravaSession {
    * is not new ground and is not announced as such.
    */
   cleared?: { ids: string[]; areaM2: number };
+  /**
+   * How many of the runs held from the last sync came without their start or finish (Strava can
+   * hide both ends of a route) and were left open. The Strava section says what to do about them.
+   */
+  hiddenEnds?: number;
 }
 
 const KEY = 'rilling.strava.v1';

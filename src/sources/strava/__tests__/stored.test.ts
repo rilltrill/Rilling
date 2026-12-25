@@ -12,6 +12,8 @@ import { convertStravaActivity, type StravaActivity } from '../convert';
  *  - Earlier versions drew a straight line from the true start to where Strava's line begins, and
  *    from where it ends to the true finish. Those lines could fence in ground nobody ran round.
  *    A run stored that way is put right by the next sync, which brings every listed run again.
+ *  - A loop that hidden ends leave open is counted for the note on the Strava card, with what
+ *    the loop finder really says about it, until it is closed by hand.
  *
  * The stand-ins are Strava itself and the worker thread: the engine script runs in this thread
  * and messages are handed across by a timer, copied the way a real worker would copy them.
@@ -252,5 +254,82 @@ describe('a synced run stored with straight lines to its hidden start and finish
     await openApp();
     expect(area()).toBe(0);
     expect(run('strava:9000000001')!.pointCount).toBe(refreshed.pointCount);
+  });
+});
+
+describe('the note about runs that came without their start or finish', () => {
+  // A loop round a block from home, 400 m hidden at each end: the two ends of the line Strava
+  // shows are 800 m apart.
+  const openLoop = listed(
+    9_000_000_002,
+    along([
+      [400, 0],
+      [800, 0],
+      [800, 1500],
+      [0, 1500],
+      [0, 400],
+    ]),
+    place(0, 0),
+    place(0, 0),
+    21,
+  );
+  // Out and back from the same door along one street, 400 m hidden at each end: the line begins
+  // and ends at the same spot, and nothing of a loop is missing.
+  const outAndBack = listed(
+    9_000_000_003,
+    along([
+      [-400, 3000],
+      [-2000, 3000],
+      [-400, 3000],
+    ]),
+    place(0, 3000),
+    place(0, 3000),
+    22,
+  );
+  // A loop elsewhere with nothing hidden.
+  const wholeLoop = listed(
+    9_000_000_004,
+    along([
+      [0, 6000],
+      [600, 6000],
+      [600, 6600],
+      [0, 6600],
+      [0, 6000],
+    ]),
+    undefined,
+    undefined,
+    23,
+  );
+
+  it('counts the loop that was left open, not the runs that lost nothing by it', async () => {
+    onStrava = [openLoop, outAndBack, wholeLoop];
+    await plugin.syncStrava();
+
+    // Only the loop with nothing hidden claims ground: the open one is not closed by guesswork.
+    expect(area()).toBeGreaterThan(350_000);
+    expect(area()).toBeLessThan(365_000);
+    expect(store.getState().loops.get('strava:9000000002')).toMatchObject({
+      areaM2: 0,
+      unjoined: 'far',
+    });
+    expect(plugin.hiddenEndsNote()).toMatch(
+      /^At the last sync, 1 run came from Strava without its start or finish and was left open\./,
+    );
+  });
+
+  it('stops counting a run once it is closed by hand, from the next sync on', async () => {
+    onStrava = [openLoop, outAndBack, wholeLoop];
+    await plugin.syncStrava();
+    const without = area();
+
+    await actions.updateActivity('strava:9000000002', { forceClose: true });
+    // "Close the loop" joins the two ends that are there: most of the block, none of it outside.
+    expect(area() - without).toBeGreaterThan(1_000_000);
+    expect(area() - without).toBeLessThan(1_200_000);
+
+    await plugin.syncStrava();
+    expect(run('strava:9000000002')!.forceClose).toBe(true);
+    expect(area() - without).toBeGreaterThan(1_000_000);
+    expect(plugin.hiddenEndsNote()).toBeNull();
   });
 });
