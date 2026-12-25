@@ -19,10 +19,11 @@ workouts straight from Apple Health.
 - **But a shortcut is not a loop.** The straight line is only drawn when it stands in for a small
   part of the way round (a quarter at most). If the route itself already leads from finish to
   start by a short way (you started up a side street, or came back past your front door), a line
-  between the two would cut across ground you never went round, so it is left out. What can be
-  joined instead is the last stretch straight on to a street you had already covered, when you
-  stopped a little short of it (up to half the distance above, 100 m) and that stretch is a small
-  part of the loop it closes. Never a line sideways to the next street.
+  between the two would cut across ground you never went round, so it is left out. A warm-up up
+  the street and back is no part of the way round either. What can be joined when that line is
+  not drawn, wherever you finished, is the last stretch straight on to a street you had already
+  covered, when you stopped a little short of it (up to half the distance above, 100 m) and that
+  stretch is a small part of the loop it closes. Never a line sideways to the next street.
 - **Recordings are tidied first.** Positions the GPS made up (a jump across town, a fix that hangs
   where you were ten minutes ago) are dropped, and a stretch of a run covered by car or train is
   cut out, so that neither can close a loop for you.

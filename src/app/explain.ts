@@ -26,9 +26,15 @@ export interface Verdict {
  * What "Start and finish" in Settings does, as the hint under that slider. It stands here, next
  * to the sentences that report the same rule on a run's card ("... were not joined: that is more
  * than a quarter of ..."), so that the two are read, changed and tested together.
+ *
+ * Two things it has to keep saying as the loop finder does them. What is run there and back (a
+ * warm-up up the street) is no part of the way the line stands in for, so it earns no longer a
+ * line. And the last stretch is joined to a street whenever the line between the ends is not
+ * drawn, also when the finish is further from the start than the distance set: a lap of a park
+ * at the far end of a street.
  */
 export const START_FINISH_HINT =
-  'Finish within this distance of where you started and the loop is closed for you with a straight line. The line may be at most a quarter as long as the way it stands in for: the whole route, or a shorter way back to the start where the route has one (you came back past your front door, say). When the line is refused, the last stretch straight on to ground you had already covered can be joined instead, up to half this distance.';
+  'Finish within this distance of where you started and the loop is closed for you with a straight line. The line may be at most a quarter as long as the way it stands in for: the whole route, not counting what you ran there and back, or a shorter way back where the route has one (you came back past your front door, say). When that line is not drawn, wherever you finished, the last stretch straight on to ground you had already covered can be joined instead, up to half this distance.';
 
 export function explainRun(
   activity: Activity,

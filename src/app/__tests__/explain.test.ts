@@ -2689,9 +2689,47 @@ describe('checked against the real loop finder', () => {
 
     it('names the quarter rule and the half for the shorter join', () => {
       expect(START_FINISH_HINT).toMatch(/at most a quarter as long as the way it stands in for/);
-      expect(START_FINISH_HINT).toMatch(/the whole route, or a shorter way back to the start/);
-      expect(START_FINISH_HINT).toMatch(/up to half this distance\.$/);
-      expect(START_FINISH_HINT).not.toMatch(/corner|\brun\b/);
+      expect(START_FINISH_HINT).toMatch(
+        /the whole route, not counting what you ran there and back, or a shorter way back where the route has one/,
+      );
+      expect(START_FINISH_HINT).toMatch(
+        /When that line is not drawn, wherever you finished, the last stretch straight on to ground you had already covered can be joined instead, up to half this distance\.$/,
+      );
+      expect(START_FINISH_HINT).not.toMatch(/corner|\brun\b|refused/);
+    });
+
+    it('is right that what is run there and back does not count', () => {
+      // Three sides of a 100 x 145 m block: 390 m of route, the ends 100 m apart. That is over a
+      // quarter, and the ends are not joined. With 20 or 40 m up the street and back first, the
+      // route is 430 or 470 m, and 100 m is under a quarter of that: not joined all the same,
+      // at the default 200 m or with the slider at its top.
+      const threeSides = (w: number, h: number, warmUpM: number) =>
+        imported('three', [
+          ...(warmUpM ? [pt(0, 0), pt(-warmUpM, 0)] : []),
+          pt(0, 0),
+          pt(0, h),
+          pt(w, h),
+          pt(w, 0),
+        ]);
+      for (const finishSnapM of [200, 300]) {
+        const settings: Settings = { ...METRIC, loopParams: { ...METRIC.loopParams, finishSnapM } };
+        for (const warmUpM of [0, 20, 40]) {
+          const open = replay([threeSides(100, 145, warmUpM)], settings);
+          expect(open.loops.polygons, `${warmUpM}`).toHaveLength(0);
+          expect(open.loops.bridge, `${warmUpM}`).toBeNull();
+          expect(open.verdict.detail, `${warmUpM}`).toMatch(
+            /^Start and finish, 100 m apart, were not joined: that is more than a quarter of (the whole route|the way between them along the route)\./,
+          );
+          expect(open.verdict.canForceClose).toBe(true);
+        }
+      }
+      // 190 x 290 m: 770 m of route, and 190 m is under a quarter of it. Joined, with the
+      // warm-up as without it.
+      for (const warmUpM of [0, 40]) {
+        const closed = replay([threeSides(190, 290, warmUpM)], METRIC);
+        expect(closed.loops.bridge, `${warmUpM}`).not.toBeNull();
+        expect(closed.verdict.detail).toMatch(/ The 190 m between finish and start was joined /);
+      }
     });
 
     it('is right about the quarter: of the whole route for a plain lap', () => {
@@ -2730,6 +2768,40 @@ describe('checked against the real loop finder', () => {
       expect(at(200).unjoined).toBe('passed');
       expect(at(200).joins).toBeUndefined();
       expect(at(300).joins?.map((j) => [j.end, Math.round(j.lengthM)])).toEqual([['finish', 110]]);
+    });
+
+    it('is right that the last stretch is joined wherever the run finished', () => {
+      // 400 m out along a street, round a 250 x 200 m park at the end of it, and stopped 30 m
+      // before the street is reached again: 430 m from the start, far beyond the distance set.
+      // No line between finish and start, at any setting; the 30 m are joined all the same,
+      // while they are no more than half the distance set.
+      const park = imported('park', [
+        pt(0, 0),
+        pt(400, 0),
+        pt(400, 200),
+        pt(650, 200),
+        pt(650, 0),
+        pt(430, 0),
+      ]);
+      const at = (finishSnapM: number) =>
+        replay([park], { ...METRIC, loopParams: { ...METRIC.loopParams, finishSnapM } });
+      for (const finishSnapM of [300, 200, 80]) {
+        const { loops, verdict } = at(finishSnapM);
+        expect(loops.endGapM).toBeGreaterThan(finishSnapM + 100);
+        expect(loops.bridge).toBeNull();
+        expect(loops.joins?.map((j) => [j.end, Math.round(j.lengthM)])).toEqual([['finish', 30]]);
+        expect(verdict.detail).toBe(
+          'One loop around 5.00 ha, all of it new ground. You stopped 30 m short of ground you had already covered; that gap was joined with a straight line (drawn on the map).',
+        );
+      }
+      // Half of 50 m is too short for those 30 m, and with the distance at nothing there is no
+      // joining at all: the lap is left open, to be closed by hand.
+      for (const finishSnapM of [50, 0]) {
+        const { loops, verdict } = at(finishSnapM);
+        expect(loops.joins).toBeUndefined();
+        expect(loops.polygons).toHaveLength(0);
+        expect(verdict.canForceClose).toBe(true);
+      }
     });
   });
 
