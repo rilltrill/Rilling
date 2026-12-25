@@ -108,17 +108,39 @@ function useReading(count: number) {
   };
 }
 
-function Tooltip({ x, width, children }: { x: number; width: number; children: ReactNode }) {
-  // Keep the bubble inside the chart: anchor it left or right of the pointer as room allows.
+/** The bubble is at most this wide (the stylesheet's limit) and about this tall, in pixels. */
+const TIP_MAX_WIDTH = 220;
+const TIP_HEIGHT = 72;
+
+function Tooltip({
+  x,
+  y,
+  width,
+  children,
+}: {
+  /** Where the point the bubble is about is drawn in the plot. */
+  x: number;
+  y: number;
+  width: number;
+  children: ReactNode;
+}) {
+  // Keep the bubble inside the chart. It goes beside the pointer, on the side with more room.
+  // Where even that side is narrower than the bubble (a phone: the chart is hardly wider than
+  // the bubble can get), the gap between the two gives way and the bubble stops at the chart's
+  // edge. The gap is a box of its own that shrinks, so nothing has to be measured.
   const right = x > width / 2;
+  const room = right ? x - 10 : width - x - 10;
+  // It sits at the top of the plot, unless it could end up on the very point it is about: with
+  // no room beside the pointer for a bubble at its widest, and the point high up, it goes below
+  // the point instead.
+  const top = room < TIP_MAX_WIDTH && y < TIP_HEIGHT + 8 ? y + 12 : 0;
+  const gap = <span className="chart-tip-gap" style={{ flexBasis: width - room }} />;
   return (
     // Hidden from screen readers: the same words are announced from a line of their own.
-    <div
-      className="chart-tip"
-      style={right ? { right: width - x + 10 } : { left: x + 10 }}
-      aria-hidden="true"
-    >
-      {children}
+    <div className={`chart-tip-row${right ? ' leftward' : ''}`} style={{ top }} aria-hidden="true">
+      {!right && gap}
+      <div className="chart-tip">{children}</div>
+      {right && gap}
     </div>
   );
 }
@@ -382,7 +404,7 @@ export function GrowthChart({
           </svg>
         )}
         {shown && width > 0 && (
-          <Tooltip x={x(shown.t)} width={width}>
+          <Tooltip x={x(shown.t)} y={y(shown.totalM2)} width={width}>
             <strong>{areaText(shown.totalM2, units)}</strong>
             <span>
               +{areaText(shown.gainedM2, units)} · {shown.name}
@@ -549,7 +571,7 @@ export function MonthlyChart({ months, units }: { months: MonthBar[]; units: Uni
           </svg>
         )}
         {shown && width > 0 && (
-          <Tooltip x={PAD_LEFT + active! * slot + slot / 2} width={width}>
+          <Tooltip x={PAD_LEFT + active! * slot + slot / 2} y={y(shown.gainedM2)} width={width}>
             <strong>{areaText(shown.gainedM2, units)}</strong>
             <span>{monthName(shown.t, true)}</span>
             <span>{runsText(shown.runs)}</span>
