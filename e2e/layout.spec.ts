@@ -223,6 +223,10 @@ for (const size of [
   { width: 320, height: 480, low: true },
   { width: 320, height: 441, low: true },
   { width: 360, height: 460, low: true },
+  // Lower still, but too narrow for a card beside the map (half of a split screen): the card
+  // stays across the screen, with the run above it.
+  { width: 412, height: 420, low: true },
+  { width: 360, height: 400, low: true },
 ]) {
   test(`on a ${size.width}x${size.height} phone a long thin run is shown above its card, whichever way it lies`, async ({
     page,
@@ -319,6 +323,7 @@ for (const size of [
 
 for (const size of [
   { width: 568, height: 320 },
+  { width: 640, height: 360 },
   { width: 667, height: 375 },
 ]) {
   test(`on a small phone held sideways (${size.width}x${size.height}) a run's card can be read, with the run beside it`, async ({

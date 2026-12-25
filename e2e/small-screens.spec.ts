@@ -112,7 +112,15 @@ test('the bubble of a point tapped in the middle of a chart is not cut off on a 
 
 // ------------------------------------------------------------------ the three tiles of a run
 
-for (const size of [...PHONES, { width: 360, height: 640 }, DESK]) {
+for (const size of [
+  ...PHONES,
+  { width: 360, height: 640 },
+  // Low and narrow, as in half of a split screen: the card lies across the screen there too. (It
+  // once stood beside the map, some 200 px wide, with its labels cut to "New g…" and "L…".)
+  { width: 412, height: 420 },
+  { width: 360, height: 400 },
+  DESK,
+]) {
   test(`at ${size.width}x${size.height} the figures on a run's tiles fit their tiles, in miles as in km`, async ({
     page,
   }) => {

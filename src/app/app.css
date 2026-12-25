@@ -588,8 +588,11 @@ code {
 
 /* A small phone held sideways is too low even so for a run's card and the dock one above the
    other: some 60 px were left for everything the card says. There the card stands beside the map
-   rather than across it, so that the run it is about still has map to be seen on. */
-@media (max-width: 699px) and (max-height: 440px) {
+   rather than across it, so that the run it is about still has map to be seen on.
+   Only where the screen is wide enough for both, which a phone on its side is. A low window that
+   is narrow as well (half of a split screen) keeps the card across it: beside the map it was some
+   200 px wide there, and the labels of its tiles were cut short. */
+@media (min-width: 480px) and (max-width: 699px) and (max-height: 440px) {
   .card-open .column-body {
     width: min(66%, 360px);
     max-height: none;
