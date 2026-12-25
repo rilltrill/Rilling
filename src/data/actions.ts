@@ -1755,8 +1755,10 @@ const sumOf = <T>(items: readonly T[], value: (item: T) => number): number =>
  * Runs are credited oldest first, each with the ground no older run had. A named run's credit
  * can therefore hold ground that a younger run covers as well, one that was here all along or
  * is back now, and that ground is not new. It shows in the younger run: it encloses more than
- * it is credited with. When no run after the oldest named one does, apart from those this job
- * brought new (`fresh`), the credit of the named runs is their own.
+ * it is credited with. When no run after a named one does that lies within reach of it, apart
+ * from those this job brought new (`fresh`), the credit of the named runs is their own. (Two
+ * regular routes that overlap each other at the other end of town say nothing about a new run
+ * here.)
  *
  * Not said of a better copy (its gain is measured against the copy it took the place of), nor
  * while a cleared run is still missing: it may have held the same ground and come back later.
@@ -1768,14 +1770,95 @@ function claimsAlone(
   tally: IngestTally,
 ): boolean {
   if (!named.length || named.some((id) => tally.tookPlaceOf.has(id))) return false;
+  if (!allHere(cleared)) return false;
   const s = getState();
-  const here = new Set(s.activities.map((a) => a.id));
-  for (const id of cleared) if (!here.has(id)) return false;
-  const order = s.territory.contributions;
-  const oldest = order.findIndex((c) => named.includes(c.activityId));
-  if (oldest < 0) return false;
-  const others = order.slice(oldest + 1).filter((c) => !fresh.includes(c.activityId));
-  return sumOf(others, (c) => Math.max(0, c.loopAreaM2 - c.gainedM2)) <= 1;
+  const runs = new Map(s.activities.map((a) => [a.id, a]));
+  // Ground is sealed across gaps of up to `gapM` between loops, so that is how far one run's
+  // ground can have to do with another's beyond where they went.
+  const reachM = 2 * s.settings.loopParams.gapM + 10;
+  const older: Activity[] = [];
+  let shared = 0;
+  for (const c of s.territory.contributions) {
+    const run = runs.get(c.activityId);
+    if (named.includes(c.activityId)) {
+      if (!run) return false;
+      older.push(run);
+    } else if (older.length && !fresh.includes(c.activityId)) {
+      const uncredited = Math.max(0, c.loopAreaM2 - c.gainedM2);
+      if (uncredited > 0 && (!run || older.some((n) => within(n.bbox, run.bbox, reachM)))) {
+        shared += uncredited;
+      }
+    }
+  }
+  return older.length > 0 && shared <= 1;
+}
+
+function allHere(ids: ReadonlySet<string>): boolean {
+  const here = new Set(getState().activities.map((a) => a.id));
+  for (const id of ids) if (!here.has(id)) return false;
+  return true;
+}
+
+/** Whether two runs' bounding boxes come within `reachM` metres of each other. */
+function within(a: Activity['bbox'], b: Activity['bbox'], reachM: number): boolean {
+  if (![...a, ...b].every(Number.isFinite) || a[0] > a[2] || b[0] > b[2]) return true;
+  const latitude = Math.min(89, Math.max(...[a[1], a[3], b[1], b[3]].map(Math.abs)));
+  const northM = Math.max(b[1] - a[3], a[1] - b[3]) * 111_320;
+  // The shorter way round the globe: runs on either side of the date line are neighbours.
+  const apart = Math.max(b[0] - a[2], a[0] - b[2]);
+  const round = 360 - (Math.max(a[2], b[2]) - Math.min(a[0], b[0]));
+  const eastM = Math.min(apart, round) * 111_320 * Math.cos((latitude * Math.PI) / 180);
+  return northM <= reachM && eastM <= reachM;
+}
+
+/**
+ * How much ground the map would show without these runs: the territory of the others, built
+ * once more by the engine. Null when that cannot be said (the build failed, or runs or rules
+ * changed in the meantime).
+ *
+ * The build takes a refresh's turn, so that the engine never works on two territories at once;
+ * the territory on screen and everything stored stay as they are.
+ */
+async function areaWithout(without: ReadonlySet<string>): Promise<number | null> {
+  while (refreshing) await refreshing;
+  const s = getState();
+  const inputs = territoryInputs(s);
+  if (dirty || signatureOf(inputs) !== territorySignature) return null;
+  const rest = inputs.filter((input) => !without.has(input.activityId));
+  if (rest.length === inputs.length) return s.territory.areaM2;
+  if (!rest.length) return 0;
+  let area: number | null = null;
+  const build = buildTerritory(rest, s.settings.loopParams.gapM).then(
+    (territory) => {
+      area = territory.areaM2;
+    },
+    (err: unknown) => console.error('The territory without the new runs could not be built', err),
+  );
+  const turn: Promise<void> = build.then(async () => {
+    if (refreshing === turn) refreshing = null;
+    // Whatever asked for a refresh meanwhile gets it now.
+    if (dirty) await refreshTerritory();
+  });
+  refreshing = turn;
+  await build;
+  return dirty || signatureOf(territoryInputs()) !== territorySignature ? null : area;
+}
+
+/**
+ * Of the runs a job brought, those that were not merely cleared and fetched again (`fresh`), and
+ * those of them that are credited with more ground now than they, or the copy they took the
+ * place of, were before the job (`named`, by `adds`).
+ */
+function creditedNew(
+  tally: IngestTally,
+  held: IngestOptions['heldBefore'],
+): { adds(id: string): number; fresh: string[]; named: string[] } {
+  const { contributions } = getState();
+  const adds = (id: string) =>
+    (contributions.get(id)?.gainedM2 ?? 0) -
+    (tally.before.get(tally.tookPlaceOf.get(id) ?? id)?.gainedM2 ?? 0);
+  const fresh = [...tally.brought].filter((id) => !held?.ids.has(id));
+  return { adds, fresh, named: fresh.filter((id) => adds(id) > 0.5) };
 }
 
 /**
@@ -1786,6 +1869,11 @@ export function reportIngest(
   title: string,
   tally: IngestTally,
   held?: IngestOptions['heldBefore'],
+  /**
+   * With `held`: the ground the map would show without the runs this job brought new, where the
+   * banner needs it (see `withoutNewRuns`); null when it was needed and could not be found out.
+   */
+  withoutNew?: number | null,
 ): void {
   const { summary, brought } = tally;
   setState({ importReport: { title, at: Date.now(), summary: { ...summary } } });
@@ -1797,20 +1885,26 @@ export function reportIngest(
   if (summary.added + summary.replaced > 0) {
     // Only some of the runs that came in went round anything new: the banner names those. A
     // run is one of them when it adds more to the map now than it, or the copy it took the
-    // place of, did before the job.
-    const { contributions } = getState();
-    const adds = (id: string) =>
-      (contributions.get(id)?.gainedM2 ?? 0) -
-      (tally.before.get(tally.tookPlaceOf.get(id) ?? id)?.gainedM2 ?? 0);
-    const fresh = [...brought].filter((id) => !held?.ids.has(id));
-    const named = fresh.filter((id) => adds(id) > 0.5);
+    // place of, did before the job (see `creditedNew`).
+    const { adds, fresh, named } = creditedNew(tally, held);
     // With cleared runs coming back, how much the map grew cannot tell their ground from what
     // was added while they were away (a file imported in between, announced then), and it says
     // nothing at all when a run was deleted in that time. The named runs' own share is the
-    // most this job can have added, and where it is theirs alone it is exactly that.
+    // most this job can have added. Where it is theirs alone it is exactly that; where a run
+    // that was here already shares it, the engine was asked what the map would show without
+    // the new runs (see `runIngest`), and the difference is what they added. Where that could
+    // not be found out, nothing is announced: a figure that may be wrong is worse than none.
     const alone = held !== undefined && claimsAlone(named, fresh, held.ids, tally);
-    const ids = alone || grew > 0.5 ? named : [];
-    const gained = !held ? grew : alone ? sumOf(ids, adds) : Math.min(grew, sumOf(ids, adds));
+    const ids = alone || withoutNew !== undefined || grew > 0.5 ? named : [];
+    const gained = !held
+      ? grew
+      : alone
+        ? sumOf(ids, adds)
+        : withoutNew === null
+          ? 0
+          : withoutNew !== undefined
+            ? territory.areaM2 - withoutNew
+            : Math.min(grew, sumOf(ids, adds));
     if (gained > 0.5 && (ids.length || !held)) {
       // "from 2 of 5 new runs" is said of new runs only: with a better copy among the named
       // ones, the banner leaves the count of new runs out.
@@ -1828,6 +1922,26 @@ export function reportIngest(
     if (getState().persistent === null)
       void requestPersistence().then((persistent) => setState({ persistent }));
   }
+}
+
+/**
+ * For the banner after a sync that brought cleared runs back: the ground the map would show
+ * without the runs the sync brought new. Asked of the engine only where the banner needs it:
+ * new runs are credited with ground, and a run that was here already shares it (see
+ * `claimsAlone`).
+ *
+ * Not asked with a better copy among them: without it the map would lack the copy it took the
+ * place of as well, which says nothing about what the better one added. Nor while a cleared
+ * run is still missing: its ground was on the map before, and would be taken for new.
+ */
+async function withoutNewRuns(
+  tally: IngestTally,
+  held: NonNullable<IngestOptions['heldBefore']>,
+): Promise<number | null | undefined> {
+  const { fresh, named } = creditedNew(tally, held);
+  if (!named.length || fresh.some((id) => tally.tookPlaceOf.has(id))) return undefined;
+  if (!allHere(held.ids) || claimsAlone(named, fresh, held.ids, tally)) return undefined;
+  return areaWithout(new Set(fresh));
 }
 
 /** Run one ingest job in the worker. Returns null when it failed (the user has been told). */
@@ -1887,7 +2001,13 @@ async function runIngest(
 
   addToTally(tally, summary);
   // A job in several parts reports once, at its end.
-  if (!options.tally) reportIngest(options.title, tally, options.heldBefore);
+  if (!options.tally) {
+    const held = options.heldBefore;
+    const withoutNew = held && (await withoutNewRuns(tally, held));
+    // Thrown away while that was found out ("Delete all runs"): nothing to report, as above.
+    if (epoch !== ingestEpoch) return null;
+    reportIngest(options.title, tally, held, withoutNew);
+  }
   return summary;
 }
 

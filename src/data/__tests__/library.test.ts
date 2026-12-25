@@ -892,6 +892,123 @@ describe('synced runs that were cleared for a while and are fetched again', () =
     // 800 × 800 less 600 × 600, against 600 × 600.
     expect(gain!.areaM2 / one).toBeCloseTo(28 / 36, 1);
   });
+
+  /** What the map loses when these runs are taken away again: what they really added. */
+  async function reallyAdded(runs: string[]): Promise<number> {
+    const withThem = area();
+    await actions.removeActivities(runs, false);
+    await actions.territorySettled();
+    return withThem - area();
+  }
+
+  it('announce a new run that lies apart, however the routes that come back overlap each other', async () => {
+    // Two regular routes that overlap, and a file whose run is deleted while they are away:
+    // the map is smaller after the sync than it was before the clear-out.
+    await fromFile([recorded('own.gpx', 6000, T0 + 30 * DAY)], 'file');
+    const regular = [listed('14000000001', 0), listed('14000000002', 300, T0 + DAY)];
+    await sync(regular);
+    const heldBefore = {
+      ids: new Set(['strava:14000000001', 'strava:14000000002']),
+      areaM2: store.getState().territory.areaM2,
+    };
+    await actions.removeActivities([...heldBefore.ids], false);
+    await actions.removeActivities(['file:own.gpx']);
+    store.setState({ gain: null });
+
+    // The new run is older than both, three kilometres away, and smaller than the deleted one.
+    const apart = { ...listed('13000000001', 0, T0 - 10 * DAY), segments: [square(-3000, 300)] };
+    await sync([...regular, apart], { heldBefore });
+    expect(area()).toBeLessThan(heldBefore.areaM2);
+    const gain = store.getState().gain;
+    expect(gain).toMatchObject({ runs: 1, ids: ['strava:13000000001'] });
+    expect(Math.round(gain!.areaM2)).toBe(await reallyAdded(['strava:13000000001']));
+  });
+
+  it('do not announce a new run that goes round ground a file imported meanwhile already held', async () => {
+    const heldBefore = await clearedAfterAWeek();
+    await fromFile([recorded('mid.gpx', -3000, T0 + 30 * DAY)], 'file');
+    store.setState({ gain: null });
+    const shown = area();
+
+    // Older than the file's run, and the very same square: it is credited with that ground now.
+    await sync(
+      [
+        listed('14000000001', 0),
+        listed('14000000002', 2000, T0 + DAY),
+        listed('13000000001', -3000, T0 - 10 * DAY),
+      ],
+      { heldBefore },
+    );
+    expect(store.getState().contributions.get('strava:13000000001')?.gainedM2).toBeGreaterThan(
+      100_000,
+    );
+    expect(store.getState().gain).toBeNull();
+    // Finding that out left the map as it is, on screen and at the next start.
+    const page = area();
+    expect(Math.abs(page - (shown + heldBefore.areaM2))).toBeLessThan(2);
+    await openApp();
+    expect(area()).toBe(page);
+    expect(await reallyAdded(['strava:13000000001'])).toBe(0);
+  });
+
+  it('count only what goes beyond a cleared run also when a file was imported meanwhile', async () => {
+    const heldBefore = await clearedAfterAWeek();
+    await fromFile([recorded('mid.gpx', 6000, T0 + 30 * DAY)], 'file');
+    store.setState({ gain: null });
+    await sync(
+      [
+        listed('14000000001', 0),
+        listed('14000000002', 2000, T0 + DAY),
+        { ...listed('13000000001', 0, T0 - 10 * DAY), segments: [square(0, 800)] },
+      ],
+      { heldBefore },
+    );
+    const gain = store.getState().gain;
+    expect(gain).toMatchObject({ runs: 1, ids: ['strava:13000000001'] });
+    // 800 × 800 less 600 × 600, against 600 × 600: the file's ground is no part of it.
+    expect(gain!.areaM2 / (heldBefore.areaM2 / 2)).toBeCloseTo(28 / 36, 1);
+    // A run added afterwards is merged into the map as it really is.
+    await fromFile([recorded('later.gpx', 9000, T0 + 40 * DAY)], 'file');
+    const page = area();
+    expect(Math.round(gain!.areaM2)).toBe(await reallyAdded(['strava:13000000001']));
+    expect(area()).toBeLessThan(page);
+  });
+
+  it('say nothing, and leave the map right, when a run is set aside while that is found out', async () => {
+    const heldBefore = await clearedAfterAWeek();
+    await fromFile([recorded('mid.gpx', 6000, T0 + 30 * DAY)], 'file');
+    store.setState({ gain: null });
+    // The moment the new run is on the map, and the engine is asked what the map would be
+    // without it, the user sets the file's run aside.
+    let aside: Promise<void> | null = null;
+    const stop = store.subscribe(() => {
+      if (aside || !store.getState().contributions.has('strava:13000000001')) return;
+      aside = Promise.resolve().then(() =>
+        actions.updateActivity('file:mid.gpx', { excluded: true }),
+      );
+    });
+    await sync(
+      [
+        listed('14000000001', 0),
+        listed('14000000002', 2000, T0 + DAY),
+        { ...listed('13000000001', 0, T0 - 10 * DAY), segments: [square(0, 800)] },
+      ],
+      { heldBefore },
+    );
+    stop();
+    await aside;
+    await actions.territorySettled();
+    expect(aside).not.toBeNull();
+    expect(store.getState().gain).toBeNull();
+    // The map is that of the three synced runs: the larger square, and the second route.
+    const page = area();
+    expect(page / (heldBefore.areaM2 / 2)).toBeCloseTo(64 / 36 + 1, 1);
+    // Built from nothing at the next start, it is the same.
+    await openApp();
+    await actions.updateSettings({ loopParams: { ...store.getState().settings.loopParams } });
+    await actions.territorySettled();
+    expect(area()).toBe(page);
+  });
 });
 
 describe('a start at which storage could not be opened', () => {
