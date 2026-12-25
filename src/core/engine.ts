@@ -96,6 +96,7 @@ export function ingestActivity(
     cleaner: CLEANER_VERSION,
     ...(cleaned.drivenM >= 1 ? { drivenM: Math.round(cleaned.drivenM) } : {}),
     ...(parsed.externalUrl ? { externalUrl: parsed.externalUrl } : {}),
+    ...(parsed.hiddenEnds ? { hiddenEnds: parsed.hiddenEnds } : {}),
   };
 }
 

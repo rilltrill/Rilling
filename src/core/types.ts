@@ -54,9 +54,18 @@ export interface ParsedActivity {
   externalUrl?: string;
   /** 'summary' = simplified preview geometry (Strava summary polyline); 'full' = recorded samples. */
   detail?: TrackDetail;
+  /** Set when the route does not reach the start or the finish of the run (see `HiddenEnds`). */
+  hiddenEnds?: HiddenEnds;
 }
 
 export type TrackDetail = 'summary' | 'full';
+
+/**
+ * Which ends of a route the source left out: the first stretch of the run, the last, or both.
+ * (Strava hides them near an address the runner marked, or over a distance the runner set.) The
+ * line then begins or stops somewhere along the run, not where the runner did.
+ */
+export type HiddenEnds = 'start' | 'finish' | 'both';
 
 /** A stored activity. `track` is the CLEANED route, one encoded polyline (precision 6) per segment. */
 export interface Activity {
@@ -110,6 +119,12 @@ export interface Activity {
   excluded?: boolean;
   /** True: always join finish to start, however far apart ("I did close that loop"). */
   forceClose?: boolean;
+  /**
+   * Set when `track` does not reach the start or the finish of the run (see `HiddenEnds`). The
+   * loop finder joins no end of such a run to a street it seems to stop short of: see
+   * `closeEnds` in `geo/loops.ts`.
+   */
+  hiddenEnds?: HiddenEnds;
 }
 
 /** The few fields needed to recognise duplicates without shipping whole tracks around. */

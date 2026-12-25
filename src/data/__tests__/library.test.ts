@@ -2,6 +2,7 @@ import 'fake-indexeddb/auto';
 import { IDBFactory } from 'fake-indexeddb';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { gainRunsText } from '../../app/runsList';
+import { loopCacheKey } from '../../core/keys';
 import type { Activity, ParsedActivity } from '../../core/types';
 
 // On a busy machine a test here can take many times longer than usual, so the limit on how long
@@ -519,6 +520,33 @@ describe('a run the user deleted', () => {
       }
     });
 
+    it('remembers which ends of a route are missing', async () => {
+      // A run Strava listed without its start and finish. (Backups leave synced runs out; the
+      // file here holds one all the same, as one written by hand or by a later version might.)
+      await sync([{ ...listed('14000000001', 0), hiddenEnds: 'both' }]);
+      const { cachedAt: _, ...run } = store.getState().activities[0]!;
+      expect(run.hiddenEnds).toBe('both');
+      await actions.deleteEverything();
+      await actions.restoreBackup(backup({ activities: [JSON.parse(JSON.stringify(run))] }));
+      await actions.territorySettled();
+      const [restored] = store.getState().activities;
+      expect(restored!.hiddenEnds).toBe('both');
+      // Its loops are those of a run with its ends missing, as they were before.
+      const { loops, settings } = store.getState();
+      expect(loops.get(restored!.id)!.key).toBe(loopCacheKey(run, settings.loopParams));
+      for (const hiddenEnds of ['start', 'finish'] as const) {
+        await actions.deleteEverything();
+        await actions.restoreBackup(backup({ activities: [{ ...run, hiddenEnds }] }));
+        expect(store.getState().activities[0]!.hiddenEnds).toBe(hiddenEnds);
+      }
+      // Nonsense in the field is dropped, not stored.
+      for (const hiddenEnds of ['all', 'Start', true, 1, null, ['start'], { start: true }]) {
+        await actions.deleteEverything();
+        await actions.restoreBackup(backup({ activities: [{ ...run, hiddenEnds }] }));
+        expect(store.getState().activities[0]).not.toHaveProperty('hiddenEnds');
+      }
+    });
+
     it('carries the deletion to the device it is restored on', async () => {
       await actions.restoreBackup(
         backup({
@@ -737,6 +765,48 @@ describe('synced runs that were cleared for a while and are fetched again', () =
     expect(gain).toMatchObject({ runs: 1, imported: 1, ids: ['strava:14000000003'] });
     // The new run's square: not the file's on top of it.
     expect(gain!.areaM2 / announced).toBeCloseTo(1, 2);
+  });
+});
+
+describe('a synced run that came without its start or finish', () => {
+  // Strava can leave the first and the last stretch of a run out of its line. The loop finder
+  // reads such a run differently, so which ends are missing has to stay with the run wherever
+  // it goes, and loops worked out without that knowledge are not its loops.
+  const run = () => store.getState().activities[0]!;
+  const loopsKey = () => store.getState().loops.get(run().id)!.key;
+  const keyOf = (activity: Activity) =>
+    loopCacheKey(activity, store.getState().settings.loopParams);
+
+  it('is stored as one, through the engine, the database and a reload', async () => {
+    await sync([{ ...listed('14000000001', 0), hiddenEnds: 'start' }]);
+    expect(run().hiddenEnds).toBe('start');
+    expect(loopsKey()).toBe(keyOf(run()));
+    await openApp();
+    expect(run().hiddenEnds).toBe('start');
+    // The loops that were stored for it still count as its loops.
+    expect(loopsKey()).toBe(keyOf(run()));
+    const { hiddenEnds: _, ...whole } = run();
+    expect(loopsKey()).not.toBe(keyOf(whole));
+  });
+
+  it('has its loops worked out again when a sync says something else about its ends', async () => {
+    await sync([{ ...listed('14000000001', 0), hiddenEnds: 'start' }]);
+    const before = loopsKey();
+    // The same again: nothing to do.
+    const same = await sync([{ ...listed('14000000001', 0), hiddenEnds: 'start' }]);
+    expect(same).toMatchObject({ added: 0, replaced: 0 });
+    expect(loopsKey()).toBe(before);
+    // The same line, and now Strava says its finish is missing as well.
+    const both = await sync([{ ...listed('14000000001', 0), hiddenEnds: 'both' }]);
+    expect(both).toMatchObject({ added: 0, replaced: 1 });
+    expect(run().hiddenEnds).toBe('both');
+    expect(loopsKey()).not.toBe(before);
+    expect(loopsKey()).toBe(keyOf(run()));
+    // And now nothing: the run is one that came whole.
+    const whole = await sync([listed('14000000001', 0)]);
+    expect(whole).toMatchObject({ added: 0, replaced: 1 });
+    expect(run()).not.toHaveProperty('hiddenEnds');
+    expect(loopsKey()).toBe(keyOf(run()));
   });
 });
 

@@ -1836,6 +1836,10 @@ function sanitizeActivity(raw: unknown): Activity | null {
   // How much of the recording was cut out as driven: a twin of the run is told by it.
   if (typeof r.drivenM === 'number' && Number.isFinite(r.drivenM) && r.drivenM > 0)
     activity.drivenM = r.drivenM;
+  // Which ends of the route are missing: the loop finder reads such a run differently, and the
+  // run must come back as the same one it was.
+  if (r.hiddenEnds === 'start' || r.hiddenEnds === 'finish' || r.hiddenEnds === 'both')
+    activity.hiddenEnds = r.hiddenEnds;
   return activity;
 }
 

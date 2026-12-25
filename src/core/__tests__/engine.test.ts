@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   CLEANER_VERSION,
+  ENGINE_VERSION,
   computeLoops,
   decodeTrack,
   hashString,
@@ -335,6 +336,15 @@ describe('ingestActivity', () => {
     expect(computeLoops(whole, DEFAULT_LOOP_PARAMS).areaM2).toBeGreaterThan(5_000_000);
   });
 
+  it('keeps which ends of the route the source left out', () => {
+    // Strava can leave the first and the last stretch of a run out of its line. The stored run
+    // says so, for the loop finder; a run that came whole says nothing.
+    expect(ingestActivity(parsed(), 'strava', NOW)).not.toHaveProperty('hiddenEnds');
+    for (const hiddenEnds of ['start', 'finish', 'both'] as const) {
+      expect(ingestActivity(parsed({ hiddenEnds }), 'strava', NOW)!.hiddenEnds).toBe(hiddenEnds);
+    }
+  });
+
   it('returns null without a usable route', () => {
     expect(ingestActivity({ segments: [] }, 'file', NOW)).toBeNull();
     expect(ingestActivity({ segments: [{ lat: [1], lng: [1] }] }, 'file', NOW)).toBeNull();
@@ -369,6 +379,28 @@ describe('computeLoops', () => {
     expect(loopCacheKey(a, { ...DEFAULT_LOOP_PARAMS, minAreaM2: 1 })).not.toBe(k);
     // same route at a different time: same geometry, same key
     expect(loopCacheKey(b, DEFAULT_LOOP_PARAMS)).toBe(k);
+  });
+
+  it('changes its cache key with the ends of the route that are missing', () => {
+    // The loop finder reads a route without its start or finish differently, so loops stored
+    // for the same line with all of it there are not the loops of this run.
+    const a = ingestActivity(parsed(), 'strava', NOW)!;
+    const keys = [undefined, 'start', 'finish', 'both'].flatMap((hiddenEnds) =>
+      [false, true].map((forceClose) =>
+        loopCacheKey({ ...a, forceClose, hiddenEnds } as Activity, DEFAULT_LOOP_PARAMS),
+      ),
+    );
+    expect(new Set(keys).size).toBe(8);
+    // The same run gives the same key whenever it is asked for, a stored copy of it included.
+    const missing = ingestActivity(parsed({ hiddenEnds: 'both' }), 'strava', NOW)!;
+    const copy = JSON.parse(JSON.stringify(missing)) as Activity;
+    expect(loopCacheKey(copy, DEFAULT_LOOP_PARAMS)).toBe(
+      loopCacheKey(missing, DEFAULT_LOOP_PARAMS),
+    );
+    // A run with nothing missing keeps the key it always had.
+    expect(loopCacheKey(a, DEFAULT_LOOP_PARAMS)).toBe(
+      `${ENGINE_VERSION}:25:200:1000:-:${hashString(a.track.join('|'))}`,
+    );
   });
 
   it('keeps what closing by hand is worth with the result', () => {

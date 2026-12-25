@@ -526,6 +526,8 @@ describe('a start or finish that Strava left out of the line', () => {
     // [latitude, longitude] in, latitude and longitude out: swapped, Munich lands off Somalia.
     for (let i = 0; i < trimmed.length; i++) expectSamePoint(track[i], trimmed[i]!);
     expect(parsedOf(out).hiddenEnd).toBe(true);
+    // Which ends are missing goes with the run, for the loop finder.
+    expect(parsedOf(out).parsed.hiddenEnds).toBe('both');
   });
 
   it('notices a single missing end, and one whose other end Strava does not give', () => {
@@ -533,10 +535,12 @@ describe('a start or finish that Strava left out of the line', () => {
     const startOnly = listedAs(loop.slice(4), HOME, HOME);
     expect(trackOf(startOnly)).toHaveLength(loop.length - 4);
     expect(parsedOf(startOnly).hiddenEnd).toBe(true);
+    expect(parsedOf(startOnly).parsed.hiddenEnds).toBe('start');
 
     const endOnly = listedAs(loop.slice(0, -4), HOME, HOME);
     expect(trackOf(endOnly)).toHaveLength(loop.length - 4);
     expect(parsedOf(endOnly).hiddenEnd).toBe(true);
+    expect(parsedOf(endOnly).parsed.hiddenEnds).toBe('finish');
 
     for (const missing of ['start_latlng', 'end_latlng'] as const) {
       const out = convertStravaActivity(
@@ -549,6 +553,8 @@ describe('a start or finish that Strava left out of the line', () => {
       );
       expect(trackOf(out)).toHaveLength(loop.length - 8);
       expect(parsedOf(out).hiddenEnd).toBe(true);
+      // Only the end Strava does give can be seen to be missing.
+      expect(parsedOf(out).parsed.hiddenEnds).toBe(missing === 'start_latlng' ? 'finish' : 'start');
     }
   });
 
@@ -556,6 +562,7 @@ describe('a start or finish that Strava left out of the line', () => {
     const whole = convertStravaActivity(run());
     expect(trackOf(whole)).toHaveLength(STRAIGHT.length);
     expect(parsedOf(whole).hiddenEnd).toBe(false);
+    expect(parsedOf(whole).parsed).not.toHaveProperty('hiddenEnds');
 
     // A metre off is the rounding of the format, not a missing stretch.
     const nudged = convertStravaActivity(
@@ -566,6 +573,7 @@ describe('a start or finish that Strava left out of the line', () => {
     );
     expect(trackOf(nudged)).toHaveLength(STRAIGHT.length);
     expect(parsedOf(nudged).hiddenEnd).toBe(false);
+    expect(parsedOf(nudged).parsed).not.toHaveProperty('hiddenEnds');
   });
 
   it('takes an end 20 m or more from the line as missing, and a nearer one as there', () => {
@@ -580,8 +588,14 @@ describe('a start or finish that Strava left out of the line', () => {
         run({ start_latlng: offset(STRAIGHT[0]!, 0, -metres) }),
       );
       expect(parsedOf(atStart).hiddenEnd, `start ${metres} m off`).toBe(missing);
+      expect(parsedOf(atStart).parsed.hiddenEnds, `start ${metres} m off`).toBe(
+        missing ? 'start' : undefined,
+      );
       const atEnd = convertStravaActivity(run({ end_latlng: offset(last, metres, 0) }));
       expect(parsedOf(atEnd).hiddenEnd, `finish ${metres} m off`).toBe(missing);
+      expect(parsedOf(atEnd).parsed.hiddenEnds, `finish ${metres} m off`).toBe(
+        missing ? 'finish' : undefined,
+      );
     }
   });
 
