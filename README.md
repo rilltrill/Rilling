@@ -27,14 +27,18 @@ workouts straight from Apple Health.
   where you were ten minutes ago) are dropped, and a stretch of a run covered by car or train is
   cut out, so that neither can close a loop for you.
 - **Out-and-backs claim nothing.** Running up a street and back down it encloses a sliver, not
-  ground. Anything narrower than a street is ignored, as are loops smaller than 1,000 m² (a lap of
-  a traffic island).
+  ground. Ground has to be a little wider than the 25 m above to count (about 26 m), so a lap of a
+  block narrower than that claims nothing either. Loops smaller than 1,000 m² (a lap of a traffic
+  island) are left out as well.
 - **Territory is everything you have ever enclosed, merged.** Overlaps count once. Loops that
   touch, or lie within 25 m of each other, fuse into one patch with the street between them
   included, so a neighbourhood you cover block by block becomes one solid area.
 - **Every run tells you what it did.** Tap a run on the map or in the list to see the ground it
-  enclosed, how much of that was new, and, when it claimed nothing, why. You can close a
-  nearly-loop by hand, set a run aside, or correct its activity type.
+  enclosed, how much of that was new, and, when it claimed nothing, why. Where finish and start
+  were left apart and a straight line between them would add ground, you can close the run by
+  hand. Beyond the 200 m that is offered only for a loop with a piece missing (the line would take
+  in at least half the square on it), not for a run from A to B. You can also set a run aside or
+  correct its activity type.
 
 All of these numbers can be changed under **Settings → What counts as a loop**; the whole territory
 is recalculated when you do. By default runs and trail runs claim territory; walks, hikes and rides
