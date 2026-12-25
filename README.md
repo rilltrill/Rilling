@@ -100,8 +100,11 @@ to it. Two things to know first:
   brings it back; so does disconnecting and connecting again, for a run that was a synced copy
   when you deleted it. (One deleted as a file or as a workout from Apple Health stays away.)
 - **A start or finish that Strava hides is left open.** With a privacy zone around your home,
-  Strava's preview stops short of it, and Rilling does not guess the missing part: such a run
-  claims nothing until you press **Close the loop** on its card, or import the export, whose
+  Strava's preview stops short of it, and Rilling does not guess the missing part. The two ends
+  of the preview are joined to each other when they are near enough (the rule for a finish near
+  the start, above). Neither is joined to a street it seems to stop short of: it stops where
+  Strava cut it, not where you did. Otherwise a loop that closes in the hidden part claims
+  nothing until you press **Close the loop** on the run's card, or import the export, whose
   files hold the whole route.
 - **The title you gave a run on Strava goes with the synced copy.** When the same run also comes
   from a file or from Apple Health, that permanent copy takes its place under a plain name

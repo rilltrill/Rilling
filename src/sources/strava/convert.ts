@@ -1,7 +1,7 @@
 import { haversineM } from '../../core/geo/measure';
 import { decodePolyline } from '../../core/geo/polyline';
 import { sportFromLabel } from '../../core/parse/sport';
-import type { LngLat, ParsedActivity } from '../../core/types';
+import type { HiddenEnds, LngLat, ParsedActivity } from '../../core/types';
 
 /** The fields of Strava's "SummaryActivity" that this app reads. Everything is optional: trust nothing. */
 export interface StravaActivity {
@@ -34,7 +34,10 @@ export type Converted =
   | {
       parsed: ParsedActivity;
       id: string;
-      /** The line does not reach the start or the finish Strava reports (see HIDDEN_END_M). */
+      /**
+       * The line does not reach the start or the finish Strava reports (see HIDDEN_END_M). Which
+       * of the two goes with the run itself, as `parsed.hiddenEnds`.
+       */
       hiddenEnd: boolean;
     }
   | { skip: SkipReason };
@@ -50,7 +53,10 @@ export type Converted =
  *
  * What is noticed is that an end is missing: the start or the finish Strava reports lies this
  * far or further from the end of the line. (A metre or two is the rounding of the format.) The
- * sync counts such runs, so that the Strava section can say what to do about them.
+ * run is stored with that knowledge, because an end of the line that is not an end of the run
+ * says nothing about where the runner stopped: the loop finder joins no such run to a street it
+ * seems to stop short of. And the sync counts such runs, so that the Strava section can say what
+ * to do about them.
  */
 const HIDDEN_END_M = 20;
 
@@ -84,9 +90,16 @@ export function convertStravaActivity(a: StravaActivity): Converted {
 
   const start = point(a.start_latlng);
   const end = point(a.end_latlng);
-  const hiddenEnd =
-    (start !== null && haversineM(start, line[0]!) >= HIDDEN_END_M) ||
-    (end !== null && haversineM(end, line[line.length - 1]!) >= HIDDEN_END_M);
+  const hiddenStart = start !== null && haversineM(start, line[0]!) >= HIDDEN_END_M;
+  const hiddenFinish = end !== null && haversineM(end, line[line.length - 1]!) >= HIDDEN_END_M;
+  const hiddenEnds: HiddenEnds | undefined =
+    hiddenStart && hiddenFinish
+      ? 'both'
+      : hiddenStart
+        ? 'start'
+        : hiddenFinish
+          ? 'finish'
+          : undefined;
 
   const parsed: ParsedActivity = {
     sourceId: id,
@@ -94,6 +107,7 @@ export function convertStravaActivity(a: StravaActivity): Converted {
     externalUrl: `https://www.strava.com/activities/${id}`,
     detail: 'summary',
   };
+  if (hiddenEnds) parsed.hiddenEnds = hiddenEnds;
   // Cut on whole characters: half an emoji shows as a question mark and cannot be encoded.
   if (typeof a.name === 'string' && a.name.trim())
     parsed.name = Array.from(a.name.trim()).slice(0, 200).join('');
@@ -106,5 +120,5 @@ export function convertStravaActivity(a: StravaActivity): Converted {
   if (Number.isFinite(a.distance) && a.distance! > 0) parsed.distanceM = a.distance!;
   const duration = a.moving_time ?? a.elapsed_time;
   if (Number.isFinite(duration) && duration! > 0) parsed.durationS = duration!;
-  return { parsed, id, hiddenEnd };
+  return { parsed, id, hiddenEnd: hiddenEnds !== undefined };
 }

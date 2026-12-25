@@ -1334,7 +1334,9 @@ describe('a sync', () => {
       // 1: the two ends of the line are near each other and the loop finder joined them, or the
       //    user closed the run by hand. Either way nothing says they were left apart.
       app.state.loops.set('strava:1', {});
-      // 2: each end was joined to ground the run covers at another time.
+      // 2: each end was joined to ground the run covers at another time. (The loop finder draws
+      //    no such line for a run that came without its start or finish. Loops that hold one
+      //    all the same say that the run did close.)
       app.state.loops.set('strava:2', { unjoined: 'passed', joins: [{}, {}] });
       // 3: left open. It counts.
       app.state.loops.set('strava:3', { unjoined: 'passed' });

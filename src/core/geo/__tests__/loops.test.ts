@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { LngLat, LoopParams } from '../../types';
 import { DEFAULT_LOOP_PARAMS } from '../../types';
 import { growth, proportional } from '../../__tests__/cost';
-import { findLoops } from '../loops';
+import { findLoops, type LoopOptions } from '../loops';
 import { haversineM, makeLocalProjection, signedRingAreaM2 } from '../measure';
 import {
   FIJI_ANTIMERIDIAN,
@@ -15,6 +15,7 @@ import {
   place,
   rect,
   rng,
+  trimmed,
   type XY,
 } from './helpers';
 
@@ -1005,6 +1006,310 @@ describe('findLoops: start/finish forgiveness', () => {
       { ...P, finishSnapM: 100 },
     );
     expect(area).toBe(0);
+  });
+});
+
+describe('findLoops: a route that came without its start or its finish', () => {
+  // Strava leaves the first and the last stretch of a run out of the line it hands over: near an
+  // address the runner marked, or over a distance the runner set. The line then begins and stops
+  // somewhere along the run. Such an end has not stopped short of anything, and what lies
+  // straight on from it says nothing about where the run went. `hiddenEnds` says which ends of
+  // the line are like that.
+  const rules = DEFAULT_LOOP_PARAMS;
+  type Hidden = NonNullable<LoopOptions['hiddenEnds']>;
+  const seen = (line: XY[], hiddenEnds?: Hidden, forceClose = false, step = 5) =>
+    findLoops([place(densify(line, step), NYC)], rules, {
+      forceClose,
+      ...(hiddenEnds ? { hiddenEnds } : {}),
+    });
+  const area = (found: ReturnType<typeof findLoops>) => found.areasM2.reduce((a, b) => a + b, 0);
+  /** Along `road` and the same way back, the watch stopped `stop` metres before the start. */
+  const outAndBack = (road: XY[], stop = 0): XY[] =>
+    trimmed([...road, ...road.slice(0, -1).reverse()], 0, stop);
+  const lengthOf = (route: XY[]) =>
+    route
+      .slice(1)
+      .reduce((sum, [x, y], i) => sum + Math.hypot(x - route[i]![0], y - route[i]![1]), 0);
+
+  /**
+   * A road from a door 300 m west of a corner: east to the corner, north, east, south again and
+   * back west along a parallel street, ending `tip` metres short of the corner it started
+   * round. Run out and back, it goes round nothing.
+   */
+  const hook = (tip: number): XY[] => [
+    [-300, 400],
+    [0, 400],
+    [0, 800],
+    [400, 800],
+    [400, 400 - tip],
+    [0, 400 - tip],
+  ];
+
+  it('is not joined to a street that only looks passed because the corner before it is hidden', () => {
+    expect(area(seen(outAndBack(hook(35))))).toBe(0);
+    for (const [fromStart, fromEnd] of [
+      [305, 475],
+      [305, 495],
+      [303, 480],
+    ] as const) {
+      // The line begins 3 to 5 m past the corner, heading north. Straight back from there, 40 m
+      // on, lies the far end of the road: not a street the run set out next to, but where it
+      // turned round, 1.6 km of road later.
+      const line = trimmed(outAndBack(hook(35)), fromStart, fromEnd);
+      for (const [route, end] of [
+        [line, 'start'],
+        [line.slice().reverse(), 'finish'],
+      ] as const) {
+        // Taken for a whole run, the route would be joined there and fence in 17 hectares.
+        const whole = seen(route);
+        expect(whole.joins?.map((j) => j.end)).toEqual([end]);
+        expect(area(whole)).toBeGreaterThan(170_000);
+        for (const hidden of ['both', 'start', 'finish'] as const) {
+          const found = seen(route, hidden);
+          expect(found.polygons).toEqual([]);
+          expect(found.joins).toBeUndefined();
+          expect(found.bridge).toBeNull();
+          expect(found.unjoined).toBe('passed');
+          // Closing it by hand is worth nothing, and the result says so.
+          expect(found.byHandM2).toBe(0);
+          expect(area(seen(route, hidden, true))).toBe(0);
+        }
+      }
+    }
+  });
+
+  it('is not joined at its other end either, when only one end is missing', () => {
+    // 500 m along a street, north round a long block and back west along a street 40 m south of
+    // the first; then the same way back, and the watch stopped 505 m before home: 5 m short of
+    // the first corner. With the first 695 m hidden, the line begins 195 m up the street that
+    // the run comes back down at the end.
+    const road: XY[] = [
+      [0, 0],
+      [500, 0],
+      [500, 800],
+      [900, 800],
+      [900, -40],
+      [500, -40],
+    ];
+    const whole = outAndBack(road, 505);
+    expect(area(seen(whole))).toBe(0);
+    const line = trimmed(whole, 695);
+    // The finish is the run's own, and 45 m straight on from it lies the far end of the road.
+    // But the run stopped on the street it had gone up at the beginning, and an end that stands
+    // on ground covered at another time is never joined to anything. That beginning is not in
+    // the line: with the start missing, the line cannot show what the finish stands on.
+    const asIfWhole = seen(line);
+    expect(asIfWhole.joins?.map((j) => j.end)).toEqual(['finish']);
+    expect(area(asIfWhole)).toBeGreaterThan(330_000);
+    const found = seen(line, 'start');
+    expect(found.polygons).toEqual([]);
+    expect(found.joins).toBeUndefined();
+    expect(found.unjoined).toBe('passed');
+    const mirrored = seen(line.slice().reverse(), 'finish');
+    expect(mirrored.polygons).toEqual([]);
+    expect(mirrored.joins).toBeUndefined();
+  });
+
+  it('claims nothing for a horseshoe run out and back, whatever is hidden of it', () => {
+    // North, east, south and west again to 80 m from the way out: run there and back. (These
+    // claimed nothing before the loop finder knew of hidden ends, too: a join goes straight on
+    // from its end, and nothing lies straight on here.)
+    const shoe: XY[] = [
+      [0, 0],
+      [0, 800],
+      [400, 800],
+      [400, 400],
+      [80, 400],
+    ];
+    expect(area(seen(outAndBack(shoe)))).toBe(0);
+    for (const [fromStart, fromEnd, stop] of [
+      [400, 250, 0],
+      [400, 400, 150],
+      [350, 200, 0],
+      [450, 300, 0],
+      [400, 400, 0],
+    ] as const) {
+      const line = trimmed(outAndBack(shoe, stop), fromStart, fromEnd);
+      for (const route of [line, line.slice().reverse()]) {
+        const found = seen(route, 'both');
+        expect(found.polygons, `${fromStart}/${fromEnd} m hidden`).toEqual([]);
+        expect(found.joins).toBeUndefined();
+        expect(found.bridge).toBeNull();
+      }
+    }
+  });
+
+  it('claims nothing for generated hooks whose hidden corner makes the far end look passed', () => {
+    const r = rng(20261225);
+    let asIfWhole = 0;
+    for (let i = 0; i < 40; i++) {
+      const way = 150 + r() * 300;
+      const wide = 250 + r() * 400;
+      const high = 250 + r() * 400;
+      const tip = 26 + r() * 10;
+      const road: XY[] = [
+        [-way, 0],
+        [0, 0],
+        [0, high],
+        [wide, high],
+        [wide, -tip],
+        [0, -tip],
+      ];
+      // The line begins a few metres past the corner and stops further up the same street.
+      const past = 3 + r() * 4;
+      const apart = 4 * (tip + past) + 6 + r() * (190 - 4 * (tip + past));
+      const line = trimmed(outAndBack(road), way + past, way + past + apart);
+      if (area(seen(line)) > 0) asIfWhole++;
+      for (const hidden of ['both', 'start', 'finish'] as const) {
+        const found = seen(line, hidden);
+        expect(found.polygons, `hook ${i}`).toEqual([]);
+        expect(found.joins).toBeUndefined();
+      }
+    }
+    // What the same lines would claim if they were taken for whole runs.
+    expect(asIfWhole).toBeGreaterThanOrEqual(30);
+  });
+
+  it('claims nothing for generated out-and-backs, whatever is hidden of them', () => {
+    const r = rng(20261225);
+    const hide = [0, 50, 100, 200, 400, 800, 1600];
+    let tried = 0;
+    for (let i = 0; i < 260; i++) {
+      // A road of two to five legs that turns at random, run there and back.
+      const legs = 2 + Math.floor(r() * 4);
+      const road: XY[] = [[0, 0]];
+      let heading = r() * Math.PI * 2;
+      for (let k = 0; k < legs; k++) {
+        const length = 150 + r() * 1500;
+        const [x, y] = road[road.length - 1]!;
+        road.push([x + Math.cos(heading) * length, y + Math.sin(heading) * length]);
+        heading += (r() - 0.5) * Math.PI * 1.2;
+      }
+      const whole = outAndBack(road, r() < 0.5 ? 0 : r() * 300);
+      const fromStart = hide[Math.floor(r() * hide.length)]!;
+      // The same distance off both ends is Strava's ordinary setting.
+      const fromEnd = r() < 0.5 ? fromStart : hide[Math.floor(r() * hide.length)]!;
+      if (!fromStart && !fromEnd) continue;
+      if (fromStart + fromEnd + 200 > lengthOf(whole)) continue;
+      // A road that crosses itself does go round something: not what is asked here.
+      if (area(seen(whole, undefined, false, 20)) > 0) continue;
+      tried++;
+      const hidden = fromStart && fromEnd ? 'both' : fromStart ? 'start' : 'finish';
+      const found = seen(trimmed(whole, fromStart, fromEnd), hidden, false, 20);
+      expect(found.polygons, `road ${i}, ${fromStart}/${fromEnd} m hidden`).toEqual([]);
+      expect(found.joins).toBeUndefined();
+    }
+    expect(tried).toBeGreaterThan(150);
+  });
+
+  it('still has its two ends joined to each other when they are near enough', () => {
+    // A lap of a 600 x 400 m block from the middle of a side. With up to 90 m hidden at each
+    // end the ends of the line are within the 200 m at which finish and start are joined: what
+    // is missing lies between them. The result is that of the same line taken for a whole run.
+    const lap: XY[] = [
+      [300, 0],
+      [600, 0],
+      [600, 400],
+      [0, 400],
+      [0, 0],
+      [300, 0],
+    ];
+    for (const metres of [30, 50, 90]) {
+      const line = trimmed(lap, metres, metres);
+      const found = seen(line, 'both');
+      expect(found.bridge).not.toBeNull();
+      expect(found.unjoined).toBeUndefined();
+      expect(area(found) / 240_000).toBeCloseTo(1, 2);
+      expect(found).toEqual(seen(line));
+    }
+    // Further apart than that they stay apart, as any two ends do, and "Close the loop" joins
+    // them: the result says beforehand what that is worth.
+    for (const metres of [110, 250]) {
+      const line = trimmed(lap, metres, metres);
+      const found = seen(line, 'both');
+      expect(found.polygons).toEqual([]);
+      expect(found.unjoined).toBe('far');
+      expect(found.byHandM2! / 240_000).toBeCloseTo(1, 2);
+      expect(found).toEqual(seen(line));
+      const byHand = seen(line, 'both', true);
+      expect(byHand.bridge).not.toBeNull();
+      expect(area(byHand) / 240_000).toBeCloseTo(1, 2);
+      expect(byHand.byHandM2! / 240_000).toBeCloseTo(1, 2);
+    }
+  });
+
+  it('is closed by hand where a whole run would have been joined to its home street', () => {
+    // Out and back along the home street, on past home, then round the home block, stopping
+    // 45 m short of the home street. A whole run is joined to the street by a 40 m line. With an
+    // end missing the same line is left open: where the run stopped, or where it had been
+    // before, is not known. Closing it by hand claims the block less the corner that the line
+    // between the two ends cuts off, and the result says so beforehand.
+    const run: XY[] = [
+      [0, 0],
+      [1000, 0],
+      [1000, 5],
+      [-100, 5],
+      [-100, 95],
+      [150, 95],
+      [150, 45],
+    ];
+    const whole = seen(run);
+    expect(whole.joins?.length).toBe(1);
+    expect(area(whole)).toBeGreaterThan(23_000);
+    for (const hidden of ['finish', 'start', 'both'] as const) {
+      const found = seen(run, hidden);
+      expect(found.polygons).toEqual([]);
+      expect(found.joins).toBeUndefined();
+      expect(found.unjoined).toBe('passed');
+      expect(found.byHandM2).toBeGreaterThan(20_000);
+      const byHand = seen(run, hidden, true);
+      expect(byHand.bridge).not.toBeNull();
+      expect(byHand.joins).toBeUndefined();
+      expect(area(byHand) / found.byHandM2!).toBeCloseTo(1, 2);
+      expect(area(byHand)).toBeLessThan(area(whole));
+      expect(byHand.byHandM2! / found.byHandM2!).toBeCloseTo(1, 3);
+    }
+  });
+
+  it('closes generated loops by itself up to 100 m hidden at each end, and by hand beyond', () => {
+    // Rings of five to nine corners, 250 m to 1.2 km across, with the same distance hidden at
+    // each end. How many claim their ground as they come, and how many once closed by hand.
+    const r = rng(7);
+    const table: Record<number, { loops: number; alone: number; byHand: number }> = {};
+    for (let i = 0; i < 90; i++) {
+      const corners = 5 + Math.floor(r() * 5);
+      const radius = 250 + r() * 950;
+      const turn = r() * Math.PI * 2;
+      const ring: XY[] = [];
+      for (let k = 0; k < corners; k++) {
+        const angle = turn + (k / corners) * Math.PI * 2;
+        const out = radius * (0.7 + r() * 0.6);
+        ring.push([Math.cos(angle) * out, Math.sin(angle) * out]);
+      }
+      const route: XY[] = [...ring, ring[0]!];
+      const metres = [50, 100, 200, 400][Math.floor(r() * 4)]!;
+      if (2 * metres + 300 > lengthOf(route)) continue;
+      const truth = area(seen(route, undefined, false, 20));
+      expect(truth).toBeGreaterThan(0);
+      const line = trimmed(route, metres, metres);
+      const found = seen(line, 'both', false, 20);
+      const byHand = area(seen(line, 'both', true, 20));
+      // Never more than the run went round (but for the width of a street), by either way.
+      expect(area(found)).toBeLessThanOrEqual(truth * 1.02);
+      expect(byHand).toBeLessThanOrEqual(truth * 1.02);
+      // And never less than a run with both ends there would get for the same line.
+      expect(found).toEqual(seen(line, undefined, false, 20));
+      const row = (table[metres] ??= { loops: 0, alone: 0, byHand: 0 });
+      row.loops++;
+      if (area(found) > 0) row.alone++;
+      if (byHand > 0) row.byHand++;
+    }
+    expect(table).toEqual({
+      50: { loops: 32, alone: 32, byHand: 32 },
+      100: { loops: 21, alone: 21, byHand: 21 },
+      200: { loops: 17, alone: 0, byHand: 17 },
+      400: { loops: 20, alone: 0, byHand: 20 },
+    });
   });
 });
 

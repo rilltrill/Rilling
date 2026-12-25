@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   CLEANER_VERSION,
+  ENGINE_VERSION,
   computeLoops,
   decodeTrack,
   hashString,
@@ -10,7 +11,7 @@ import {
   mergeDecision,
   toLite,
 } from '../engine';
-import { NYC, densify, place, rect, stopAndGo, type XY } from '../geo/__tests__/helpers';
+import { NYC, densify, place, rect, stopAndGo, trimmed, type XY } from '../geo/__tests__/helpers';
 import type { Activity, LngLat, ParsedActivity, RawSegment } from '../types';
 import { DEFAULT_LOOP_PARAMS } from '../types';
 
@@ -335,6 +336,15 @@ describe('ingestActivity', () => {
     expect(computeLoops(whole, DEFAULT_LOOP_PARAMS).areaM2).toBeGreaterThan(5_000_000);
   });
 
+  it('keeps which ends of the route the source left out', () => {
+    // Strava can leave the first and the last stretch of a run out of its line. The stored run
+    // says so, for the loop finder; a run that came whole says nothing.
+    expect(ingestActivity(parsed(), 'strava', NOW)).not.toHaveProperty('hiddenEnds');
+    for (const hiddenEnds of ['start', 'finish', 'both'] as const) {
+      expect(ingestActivity(parsed({ hiddenEnds }), 'strava', NOW)!.hiddenEnds).toBe(hiddenEnds);
+    }
+  });
+
   it('returns null without a usable route', () => {
     expect(ingestActivity({ segments: [] }, 'file', NOW)).toBeNull();
     expect(ingestActivity({ segments: [{ lat: [1], lng: [1] }] }, 'file', NOW)).toBeNull();
@@ -369,6 +379,86 @@ describe('computeLoops', () => {
     expect(loopCacheKey(a, { ...DEFAULT_LOOP_PARAMS, minAreaM2: 1 })).not.toBe(k);
     // same route at a different time: same geometry, same key
     expect(loopCacheKey(b, DEFAULT_LOOP_PARAMS)).toBe(k);
+  });
+
+  it('changes its cache key with the ends of the route that are missing', () => {
+    // The loop finder reads a route without its start or finish differently, so loops stored
+    // for the same line with all of it there are not the loops of this run.
+    const a = ingestActivity(parsed(), 'strava', NOW)!;
+    const keys = [undefined, 'start', 'finish', 'both'].flatMap((hiddenEnds) =>
+      [false, true].map((forceClose) =>
+        loopCacheKey({ ...a, forceClose, hiddenEnds } as Activity, DEFAULT_LOOP_PARAMS),
+      ),
+    );
+    expect(new Set(keys).size).toBe(8);
+    // The same run gives the same key whenever it is asked for, a stored copy of it included.
+    const missing = ingestActivity(parsed({ hiddenEnds: 'both' }), 'strava', NOW)!;
+    const copy = JSON.parse(JSON.stringify(missing)) as Activity;
+    expect(loopCacheKey(copy, DEFAULT_LOOP_PARAMS)).toBe(
+      loopCacheKey(missing, DEFAULT_LOOP_PARAMS),
+    );
+    // A run with nothing missing keeps the key it always had.
+    expect(loopCacheKey(a, DEFAULT_LOOP_PARAMS)).toBe(
+      `${ENGINE_VERSION}:25:200:1000:-:${hashString(a.track.join('|'))}`,
+    );
+  });
+
+  it('tells the loop finder which ends of the route are missing', () => {
+    // Out and back along a road that ends 35 m short of the corner it began round, as Strava
+    // hands it over with that corner hidden: the line begins 5 m past the corner, and the far
+    // end of the road lies straight behind it (see the loop finder's own tests).
+    const road: XY[] = [
+      [-300, 400],
+      [0, 400],
+      [0, 800],
+      [400, 800],
+      [400, 365],
+      [0, 365],
+    ];
+    const line = trimmed([...road, ...road.slice(0, -1).reverse()], 305, 475);
+    const segments = [raw(densify(line, 3))];
+    // Taken for a whole run, the line is joined to the end of the road and fences in 17 ha.
+    const whole = computeLoops(
+      ingestActivity({ segments, sport: 'run' }, 'strava', NOW)!,
+      DEFAULT_LOOP_PARAMS,
+    );
+    expect(whole.joins?.length).toBe(1);
+    expect(whole.areaM2).toBeGreaterThan(170_000);
+    for (const hiddenEnds of ['start', 'finish', 'both'] as const) {
+      const a = ingestActivity({ segments, sport: 'run', hiddenEnds }, 'strava', NOW)!;
+      const found = computeLoops(a, DEFAULT_LOOP_PARAMS);
+      expect(found).toMatchObject({ areaM2: 0, polygons: [], unjoined: 'passed', byHandM2: 0 });
+      expect(found.joins).toBeUndefined();
+      // The same once the run was stored and read again.
+      const copy = JSON.parse(JSON.stringify(a)) as Activity;
+      expect(computeLoops(copy, DEFAULT_LOOP_PARAMS)).toEqual(found);
+    }
+
+    // "Close the loop" still joins the two ends of such a run, and the result still says what
+    // that is worth. Out and back along the home street and round the home block, stopping
+    // 45 m short of the street: a whole run is joined to it, one without its finish is not.
+    const block: XY[] = [
+      [0, 0],
+      [1000, 0],
+      [1000, 5],
+      [-100, 5],
+      [-100, 95],
+      [150, 95],
+      [150, 45],
+    ];
+    const lap = { segments: [raw(densify(block, 3))], sport: 'run' as const };
+    const joined = computeLoops(ingestActivity(lap, 'strava', NOW)!, DEFAULT_LOOP_PARAMS);
+    expect(joined.joins?.length).toBe(1);
+    expect(joined.areaM2).toBeGreaterThan(23_000);
+    const open = ingestActivity({ ...lap, hiddenEnds: 'finish' }, 'strava', NOW)!;
+    const asItIs = computeLoops(open, DEFAULT_LOOP_PARAMS);
+    expect(asItIs).toMatchObject({ areaM2: 0, polygons: [], unjoined: 'passed' });
+    expect(asItIs.joins).toBeUndefined();
+    expect(asItIs.byHandM2).toBeGreaterThan(20_000);
+    const byHand = computeLoops({ ...open, forceClose: true }, DEFAULT_LOOP_PARAMS);
+    expect(byHand.bridge).not.toBeNull();
+    expect(byHand.areaM2 / asItIs.byHandM2!).toBeCloseTo(1, 2);
+    expect(byHand.byHandM2! / asItIs.byHandM2!).toBeCloseTo(1, 2);
   });
 
   it('keeps what closing by hand is worth with the result', () => {

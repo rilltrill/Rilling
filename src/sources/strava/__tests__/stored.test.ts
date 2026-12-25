@@ -340,6 +340,70 @@ describe('the note about runs that came without their start or finish', () => {
     );
   });
 
+  it('counts a run that is no longer joined to a street it only seems to stop short of', async () => {
+    // Out and back from a door 300 m west of a corner, along a road that ends 35 m south of
+    // that corner. Strava hides the corner: the line begins 5 m past it, with the far end of
+    // the road 40 m straight behind, and stops 175 m further up the same street. Taken for a
+    // whole run it was joined to the end of the road and claimed 17 hectares nobody ran round.
+    const hook = listed(
+      9_000_000_005,
+      along([
+        [405, 9000],
+        [800, 9000],
+        [800, 9400],
+        [365, 9400],
+        [365, 9000],
+        [365, 9400],
+        [800, 9400],
+        [800, 9000],
+        [575, 9000],
+      ]),
+      place(400, 8700),
+      place(400, 8700),
+      24,
+    );
+    // A loop round a block with 50 m hidden at each end: the ends of the line are 70 m apart,
+    // near enough to be joined to each other.
+    const nearlyClosed = listed(
+      9_000_000_006,
+      along([
+        [50, 12000],
+        [800, 12000],
+        [800, 13500],
+        [0, 13500],
+        [0, 12050],
+      ]),
+      place(0, 12000),
+      place(0, 12000),
+      25,
+    );
+    onStrava = [hook, nearlyClosed];
+    await plugin.syncStrava();
+
+    expect(run('strava:9000000005')!.hiddenEnds).toBe('both');
+    const open = store.getState().loops.get('strava:9000000005')!;
+    expect(open).toMatchObject({ areaM2: 0, polygons: [], unjoined: 'passed' });
+    expect(open.joins).toBeUndefined();
+    expect(run('strava:9000000006')!.hiddenEnds).toBe('both');
+    const closed = store.getState().loops.get('strava:9000000006')!;
+    expect(closed.bridge).not.toBeNull();
+    expect(closed.unjoined).toBeUndefined();
+    expect(closed.areaM2).toBeGreaterThan(1_150_000);
+    // All the ground on the map is the block's.
+    expect(area() / closed.areaM2).toBeCloseTo(1, 3);
+    // The out-and-back was left open and is counted; the loop that closed is not.
+    expect(plugin.hiddenEndsNote()).toMatch(
+      /^At the last sync, 1 run came from Strava without its start or finish and was left open\./,
+    );
+
+    // Stored that way: a reload brings back the same runs and the same ground.
+    const before = area();
+    await openApp();
+    expect(run('strava:9000000005')!.hiddenEnds).toBe('both');
+    expect(area()).toBe(before);
+    expect(store.getState().loops.get('strava:9000000005')).toMatchObject({ areaM2: 0 });
+  });
+
   it('stops counting a run once it is closed by hand, from the next sync on', async () => {
     onStrava = [openLoop, outAndBack, wholeLoop];
     await plugin.syncStrava();
