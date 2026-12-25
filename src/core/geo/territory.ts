@@ -505,16 +505,27 @@ export class TerritoryBuilder {
 
     const loopsCm = toCm(loops);
     let local = loopsCm;
-    const near = this.collect(
-      {
-        left: Math.floor(b.left - reach / kx) + cx,
-        top: Math.floor(b.top - reach / ky) + cy,
-        right: Math.ceil(b.right + reach / kx) + cx,
-        bottom: Math.ceil(b.bottom + reach / ky) + cy,
-      },
-      cx,
-      cy,
-    );
+    const around: Rect64 = {
+      left: Math.floor(b.left - reach / kx) + cx,
+      top: Math.floor(b.top - reach / ky) + cy,
+      right: Math.ceil(b.right + reach / kx) + cx,
+      bottom: Math.ceil(b.bottom + reach / ky) + cy,
+    };
+    const near = this.collect(around, cx, cy);
+    // Ground beyond the 180° meridian is stored under its other spelling (see `merge`), a whole
+    // turn away from where these loops would look for it. Fetch it from there, into this frame.
+    for (const turn of [
+      around.right > HALF_TURN ? TURN : 0,
+      around.left < -HALF_TURN ? -TURN : 0,
+    ]) {
+      if (!turn) continue;
+      const beyond = this.collect(
+        { ...around, left: around.left - turn, right: around.right - turn },
+        cx - turn,
+        cy,
+      );
+      for (const path of beyond) near.push(path);
+    }
     if (near.length) {
       // The new loops plus the territory within reach of them. (The same pass stitches tile seams.)
       const joined: Paths64 = [];

@@ -311,6 +311,46 @@ describe('territory at the 180° meridian', () => {
     expect(oneSide.bbox![2]).toBeLessThan(-179.99);
   });
 
+  it('closes a street on the line as it would anywhere else, whichever side was run first', () => {
+    // The same loops a quarter of the way round the world, where no line runs between them.
+    const elsewhere = (mp: MultiPolygon): MultiPolygon =>
+      mp.map((polygon) =>
+        polygon.map((ring) =>
+          ring.map(([lng, lat]): LngLat => [(lng < 0 ? lng + 360 : lng) - 90, lat]),
+        ),
+      );
+    const sealed = (list: MultiPolygon[]) =>
+      buildTerritory(
+        list.map((polygons, i) => input(`run${i}`, i, polygons)),
+        undefined,
+        25,
+      );
+    // Two blocks with 12 m of street between them, the street on the line.
+    const west = at(300, 300, -306, 0);
+    const east = at(300, 300, 6, 0);
+    // A block that lies across the line, and one east of it on the far pavement of its east side.
+    const across = at(500, 300, -300, 0);
+    const beyond = at(300, 300, 208, 0);
+    for (const list of [
+      [west, east],
+      [east, west],
+      [beyond, across],
+      [across, beyond],
+    ]) {
+      const here = sealed(list);
+      const there = sealed(list.map(elsewhere));
+      expect(there.regionCount).toBe(1);
+      // The street: 12 m x 300 m in the first pair, 8 m x 300 m in the second.
+      expect(here.areaM2).toBeGreaterThan(
+        buildTerritory(list.map((p, i) => input(`run${i}`, i, p))).areaM2 + 2000,
+      );
+      expect(Math.abs(here.areaM2 - there.areaM2)).toBeLessThan(5);
+      expect(
+        Math.abs(here.contributions[1]!.gainedM2 - there.contributions[1]!.gainedM2),
+      ).toBeLessThan(5);
+    }
+  });
+
   it('is the same after it has been stored and resumed', () => {
     const across = at(500, 300, -300, 0);
     const east = at(300, 300, 50, 100);
