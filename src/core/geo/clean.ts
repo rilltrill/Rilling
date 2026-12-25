@@ -21,6 +21,27 @@ export interface CleanedTrack {
   avgSpeedMps: number | null;
   /** The fastest speed that was kept up for about a minute, as the crow flies, or null. */
   peakSpeedMps: number | null;
+  /**
+   * The speed it went at while it was going: for half of the time it was on the move it went
+   * faster than this, for half slower, taken ten seconds at a time. Standing at a crossing and
+   * slowing down for it pull the average down, a rider's more than a runner's, and leave this
+   * where it is. Null without usable timestamps, and for a recording that stood about for
+   * longer than it moved.
+   */
+  cruiseSpeedMps: number | null;
+  /**
+   * True when it kept a speed up for longer than any runner does (see BEYOND_RUNNING): that
+   * much of it was not done on foot, whatever the source calls it.
+   */
+  beyondRunning: boolean;
+  /**
+   * The longest it was on the move in one go without ever going faster than a runner might
+   * (RUNNER_MPS), in seconds: the run in a recording that also holds a drive. A ride is that
+   * slow where it stops and sets off again, for seconds at a time. Where the positions are too
+   * far apart in time to tell, a stretch counts if it could have been run. Null without usable
+   * timestamps.
+   */
+  onFootS: number | null;
 }
 
 export interface CleanOptions {
@@ -98,8 +119,35 @@ const SUSTAINED_S = 45;
 
 /** Slower than this is standing about (GPS shimmer included), not moving. */
 const CRAWL_MPS = 0.5;
+/** The speed a recording went at is read off stretches of this many seconds (see `speedProfile`). */
+const PROFILE_WINDOW_S = 10;
+/** ...leaving out those in which it got nowhere, as the crow flies: slower than this, m/s. */
+const GOING_MPS = 1;
+/**
+ * Up to this speed a stretch may have been run by anybody who runs: 2:47 per kilometre. Faster
+ * than that, it is not counted as time on foot for certain (it may still have been).
+ */
+const RUNNER_MPS = 6;
+/**
+ * What no runner does: a speed in m/s, and the seconds spent at it or faster in one recording.
+ * In a race the world's best hold 6 m/s (2:47 per kilometre) for about an hour, 6.25 for half an
+ * hour, 6.5 for 18 minutes, 6.75 for 9, 7 for 5 and 8 m/s for a minute and a half. In a session
+ * of repeats with rests they add up to more: some 40 minutes at 6, 30 at 6.25, 20 at 6.5, 12 at
+ * 6.75, 9 at 7 and 5 at 8 m/s. Each line leaves room above that. Anybody else is nowhere near.
+ */
+const BEYOND_RUNNING: readonly (readonly [mps: number, seconds: number])[] = [
+  [6, 90 * 60],
+  [6.25, 50 * 60],
+  [6.5, 30 * 60],
+  [6.75, 20 * 60],
+  [7, 12 * 60],
+  [7.5, 10 * 60],
+  [8, 8 * 60],
+  [9, 5 * 60],
+  [10, 3 * 60],
+];
 
-function onFoot(sport: Sport | undefined): boolean {
+export function onFoot(sport: Sport | undefined): boolean {
   return sport === 'run' || sport === 'trail-run' || sport === 'walk' || sport === 'hike';
 }
 
@@ -389,6 +437,7 @@ export function cleanTrack(
   for (const s of segments) pointCount += s.length;
   const durationS = sawTime && movingS > 0 ? movingS : null;
   const avgSpeedMps = paceS >= 60 && paceM > 0 ? paceM / paceS : null;
+  const profile = speedProfile(pieces);
 
   return {
     segments,
@@ -399,6 +448,100 @@ export function cleanTrack(
     bbox: bboxOfPoints(segments),
     avgSpeedMps,
     peakSpeedMps: peak > 0 ? peak : null,
+    cruiseSpeedMps: profile.cruiseMps,
+    beyondRunning: profile.beyondRunning,
+    onFootS: profile.onFootS,
+  };
+}
+
+/**
+ * How fast a recording went, read off every PROFILE_WINDOW_S of it along the route (so a bend
+ * or a lap of a track counts very nearly in full): the speed it was above for half of the time it
+ * was going, whether any speed was kept up for longer than a runner could, and the longest it
+ * went in one go at no more than a runner's speed.
+ */
+function speedProfile(pieces: readonly Sample[][]): {
+  cruiseMps: number | null;
+  beyondRunning: boolean;
+  onFootS: number | null;
+} {
+  const BIN = 0.05;
+  const secondsAt = new Float64Array(Math.ceil(25 / BIN) + 1);
+  const secondsFrom = BEYOND_RUNNING.map(() => 0);
+  let watched = 0;
+  let going = 0;
+  let onFootS = 0;
+  let timed = false;
+  for (const piece of pieces) {
+    const n = piece.length;
+    if (n < 2 || !Number.isFinite(piece[0]!.t) || !Number.isFinite(piece[n - 1]!.t)) continue;
+    timed = true;
+    let j = 0;
+    let half = 0;
+    /** Time on the move since this piece began or last went faster than a runner. */
+    let calm = 0;
+    for (let i = 0; i < n - 1; i++) {
+      if (j < i) j = i;
+      while (j < n - 1 && piece[j]!.t - piece[i]!.t < PROFILE_WINDOW_S) j++;
+      const dt = piece[j]!.t - piece[i]!.t;
+      if (dt > 2 * PROFILE_WINDOW_S) {
+        // A hole: a pause, or a log with more than twenty seconds between its positions. How
+        // fast it went in there cannot be read. That it may have been on foot can: it got
+        // somewhere, and no faster than a runner as the crow flies.
+        if (j === i + 1) {
+          const crow = haversineM(piece[i]!.p, piece[j]!.p) / dt;
+          if (crow >= RUNNER_MPS) calm = 0;
+          else if (crow >= GOING_MPS) {
+            calm += dt;
+            if (calm > onFootS) onFootS = calm;
+          }
+        }
+        continue;
+      }
+      if (dt < PROFILE_WINDOW_S) continue;
+      // Measured in two strides, by way of the sample halfway: from sample to sample every
+      // shimmer of the position would add to the way, and make a noisy recording a fast one.
+      if (half < i) half = i;
+      while (half < j && piece[half]!.t - piece[i]!.t < dt / 2) half++;
+      const way = haversineM(piece[i]!.p, piece[half]!.p) + haversineM(piece[half]!.p, piece[j]!.p);
+      const speed = way / dt;
+      if (speed >= RUNNER_MPS) calm = 0;
+      // The stretch stands for the time until the next one begins.
+      const lasts = piece[i + 1]!.t - piece[i]!.t;
+      if (!(lasts > 0)) continue;
+      watched += lasts;
+      // Standing still, the position shimmers and adds up to a walk along the route: whether
+      // anyone got anywhere is told as the crow flies.
+      if (haversineM(piece[i]!.p, piece[j]!.p) < GOING_MPS * dt) continue;
+      secondsAt[Math.min(secondsAt.length - 1, Math.floor(speed / BIN))]! += lasts;
+      going += lasts;
+      BEYOND_RUNNING.forEach(([mps], k) => {
+        if (speed >= mps) secondsFrom[k]! += lasts;
+      });
+      if (speed < RUNNER_MPS) {
+        calm += lasts;
+        if (calm > onFootS) onFootS = calm;
+      }
+    }
+  }
+  let cruiseMps: number | null = null;
+  // Somebody who stands for longer than they move is not on the way somewhere: repeats on a
+  // track, with rests. The speed of the repeats says little about what the recording was.
+  if (going >= 60 && going >= watched / 2) {
+    let below = 0;
+    for (let b = 0; b < secondsAt.length; b++) {
+      const here = secondsAt[b]!;
+      if (below + here >= going / 2) {
+        cruiseMps = (b + (here > 0 ? (going / 2 - below) / here : 0)) * BIN;
+        break;
+      }
+      below += here;
+    }
+  }
+  return {
+    cruiseMps,
+    beyondRunning: BEYOND_RUNNING.some(([, limit], k) => secondsFrom[k]! >= limit),
+    onFootS: timed ? onFootS : null,
   };
 }
 
@@ -828,17 +971,25 @@ function simplifyForStorage(points: LngLat[]): LngLat[] {
  * minute decides where it is known: no runner holds 8.5 m/s for a minute, most rides do somewhere.
  * Without that, only a pace nobody runs for twenty minutes (about 3:00 per kilometre) is taken for a
  * ride, as is anything faster than 6.5 m/s however short.
+ *
+ * A fast runner is steady; a ride through town stands at every other crossing and takes a while
+ * to get going again, which makes its average a runner's. So where the speed between the stops
+ * is known (`cruiseSpeedMps`), it is what these lines are held against: a recording that goes
+ * 22 km/h whenever it goes is a ride, whatever its stops make of the average. A runner who does
+ * 5.4 m/s goes 5.4 m/s, and is still a runner.
  */
 export function guessSport(
   avgSpeedMps: number | null,
   durationS: number | null = null,
   peakSpeedMps: number | null = null,
+  cruiseSpeedMps: number | null = null,
 ): Sport {
   if (avgSpeedMps === null) return 'run';
   if (avgSpeedMps < 1.7) return 'walk';
-  if (avgSpeedMps >= 6.5) return 'ride';
+  const going = Math.max(avgSpeedMps, cruiseSpeedMps ?? 0);
+  if (going >= 6.5) return 'ride';
   // (Below 15 km/h a fast minute is more likely a lift in a car during a run than a ride.)
-  if (avgSpeedMps >= 4.2 && peakSpeedMps !== null && peakSpeedMps >= 8.5) return 'ride';
-  if (avgSpeedMps >= 5.5 && durationS !== null && durationS >= 20 * 60) return 'ride';
+  if (going >= 4.2 && peakSpeedMps !== null && peakSpeedMps >= 8.5) return 'ride';
+  if (going >= 5.5 && durationS !== null && durationS >= 20 * 60) return 'ride';
   return 'run';
 }

@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { LngLat, RawSegment } from '../../types';
 import { cleanTrack, guessSport } from '../clean';
 import { haversineM, makeLocalProjection } from '../measure';
-import { NYC, densify, jitter, place, rect, type XY } from './helpers';
+import { NYC, densify, jitter, place, rect, stopAndGo, type XY } from './helpers';
 
 /** Build a raw segment from a metric shape, sampled once per `dt` seconds. */
 function raw(pts: XY[], origin: LngLat = NYC, t0 = 1_700_000_000, dt = 1): RawSegment {
@@ -1003,6 +1003,143 @@ describe('cleanTrack', () => {
   });
 });
 
+describe('how fast a recording went', () => {
+  /** 10 km round a block. */
+  const block = rect(3000, 2000);
+  /** A 400 m track: two straights and two bends, one point a metre. */
+  const lap = (): XY[] => {
+    const R = 36.5;
+    const L = 84.39;
+    const pts: XY[] = [];
+    for (let i = 0; i < 84; i++) pts.push([(L * i) / 84, 0]);
+    for (let i = 0; i < 115; i++) {
+      const a = -Math.PI / 2 + (Math.PI * i) / 115;
+      pts.push([L + R * Math.cos(a), R + R * Math.sin(a)]);
+    }
+    for (let i = 0; i < 84; i++) pts.push([L - (L * i) / 84, 2 * R]);
+    for (let i = 0; i < 115; i++) {
+      const a = Math.PI / 2 + (Math.PI * i) / 115;
+      pts.push([R * Math.cos(a), R + R * Math.sin(a)]);
+    }
+    return pts;
+  };
+  /** `laps` of the track at `mps`, one position a second. */
+  const onTrack = (laps: number, mps: number): XY[] => {
+    const round = lap();
+    const out: XY[] = [];
+    for (let m = 0; m < laps * round.length; m += mps)
+      out.push(round[Math.floor(m) % round.length]!);
+    return out;
+  };
+  const guess = (out: ReturnType<typeof cleanTrack>) =>
+    guessSport(out.avgSpeedMps, out.durationS, out.peakSpeedMps, out.cruiseSpeedMps);
+
+  it('reports the speed between the stops of a ride through town, which the average hides', () => {
+    // 22 km/h whenever it goes, standing for half a minute every 600 m.
+    const out = cleanTrack([raw(stopAndGo(block, 6.1, 600, 30))], 'full');
+    expect(out.cruiseSpeedMps).toBeGreaterThan(5.95);
+    expect(out.cruiseSpeedMps).toBeLessThan(6.15);
+    // The average takes in the getting going again and the shimmer of the position at the stops.
+    expect(out.avgSpeedMps).toBeLessThan(5.3);
+    expect(guessSport(out.avgSpeedMps, out.durationS, out.peakSpeedMps)).toBe('run');
+    expect(guess(out)).toBe('ride');
+    // At 16 km/h between the stops nothing tells it from a runner who waits at crossings.
+    expect(guess(cleanTrack([raw(stopAndGo(block, 4.4, 600, 30))], 'full'))).toBe('run');
+  });
+
+  it('reports a steady runner as going at their average', () => {
+    // 10 km in 30:52 on the road, and on a track, where every bend counts in full.
+    const road = cleanTrack([raw(densify(block, 5.4))], 'full');
+    expect(road.cruiseSpeedMps).toBeCloseTo(5.4, 1);
+    expect(road.cruiseSpeedMps).toBeLessThan(5.5);
+    expect(guess(road)).toBe('run');
+    const track = cleanTrack([raw(onTrack(25, 5.4))], 'full');
+    expect(track.cruiseSpeedMps).toBeGreaterThan(5.2);
+    expect(track.cruiseSpeedMps).toBeLessThan(5.5);
+    expect(guess(track)).toBe('run');
+    // A half marathon in 70 minutes, with the receiver wandering by a few metres.
+    const half = cleanTrack([raw(jitter(densify(rect(6000, 4550), 5.02), 4))], 'full');
+    expect(half.cruiseSpeedMps).toBeLessThan(5.2);
+    expect(guess(half)).toBe('run');
+  });
+
+  it('has no such speed for a recording that stood for longer than it moved', () => {
+    // Eight times 200 m in 25 s, with a minute and a half on the spot after each.
+    const reps = stopAndGo(
+      Array.from({ length: 9 }, (_, i): XY => [i % 2 ? 200 : 0, 0]),
+      8,
+      200,
+      90,
+      4,
+    );
+    const out = cleanTrack([raw(reps)], 'full');
+    expect(out.cruiseSpeedMps).toBeNull();
+    expect(guess(out)).toBe('run');
+  });
+
+  it('knows a speed that was kept up for longer than anyone runs it', () => {
+    // 35 minutes at 6.7 m/s, 2:29 per kilometre.
+    expect(cleanTrack([raw(densify(rect(4000, 3000), 6.7))], 'full', 'run').beyondRunning).toBe(
+      true,
+    );
+    // The same speed between stops, for an hour.
+    const town = cleanTrack([raw(stopAndGo(rect(6000, 5000), 6.7, 900, 20))], 'full', 'run');
+    expect(town.beyondRunning).toBe(true);
+    // What the fastest runners do: 10 km at 6.35 m/s, a half marathon at 6.1, a marathon at 5.8,
+    // and twelve times 400 m in 57 s with a rest of a minute and a half.
+    for (const [w, h, mps] of [
+      [3000, 2000, 6.35],
+      [6000, 4550, 6.1],
+      [12000, 9100, 5.8],
+    ] as const) {
+      const run = cleanTrack([raw(jitter(densify(rect(w, h), mps), 4))], 'full', 'run');
+      expect(run.beyondRunning, `${mps} m/s`).toBe(false);
+    }
+    const reps = stopAndGo(densify(rect(1500, 900), 400).slice(0, 13), 7, 400, 90, 4);
+    expect(cleanTrack([raw(reps)], 'full', 'run').beyondRunning).toBe(false);
+  });
+
+  it('finds the run in a recording that goes on into a drive', () => {
+    // Twenty minutes at 3 m/s, then home by car through town with the watch still on: 47 km/h
+    // between lights 500 m apart, never for long enough to be cut out as driven.
+    const run = densify(
+      [
+        [0, 0],
+        [3600, 0],
+      ],
+      3,
+    );
+    const drive = stopAndGo(
+      [
+        [3600, 0],
+        [3600, 9000],
+      ],
+      13,
+      500,
+      20,
+      3,
+    );
+    const out = cleanTrack([raw([...run, ...drive])], 'full', 'run');
+    expect(out.onFootS).toBeGreaterThan(19 * 60);
+    expect(out.beyondRunning).toBe(true);
+    // A ride is only that slow for as long as it takes to stop and to set off again.
+    const ride = cleanTrack([raw(stopAndGo(block, 7, 800, 20))], 'full', 'run');
+    expect(ride.onFootS).toBeLessThan(60);
+    // With a position every half minute no speed can be read off ten seconds. A stretch that
+    // could have been run counts as one; the drive after it, at 15 m/s, does not.
+    const every30 = [...run, ...drive].filter((_, i) => i % 30 === 0);
+    const sparse = cleanTrack([raw(every30, NYC, T0, 30)], 'full', 'ride');
+    expect(sparse.onFootS).toBeGreaterThan(19 * 60);
+    expect(sparse.onFootS).toBeLessThan(22 * 60);
+    expect(sparse.cruiseSpeedMps).toBeNull();
+    // A line without times has no speeds at all.
+    const line = cleanTrack([untimed(densify(block, 20))], 'full', 'run');
+    expect(line.onFootS).toBeNull();
+    expect(line.cruiseSpeedMps).toBeNull();
+    expect(line.beyondRunning).toBe(false);
+  });
+});
+
 describe('guessSport', () => {
   it('guesses from average speed', () => {
     expect(guessSport(1.3)).toBe('walk');
@@ -1039,5 +1176,20 @@ describe('guessSport', () => {
     // A jog with one fast minute is a jog with a lift in it, not a ride.
     expect(guessSport(kmh(11), 50 * 60, kmh(45))).toBe('run');
     expect(guessSport(1.4, 3600, 12)).toBe('walk');
+  });
+
+  it('holds a recording against the speed between its stops, where that is known', () => {
+    const kmh = (v: number) => v / 3.6;
+    // 22 km/h whenever it goes, 17 km/h on average with the stops: a ride through town.
+    expect(guessSport(kmh(17), 50 * 60, kmh(22), kmh(22))).toBe('ride');
+    expect(guessSport(kmh(17), 50 * 60, kmh(22))).toBe('run');
+    // Under twenty minutes that could be a runner; at 25 km/h between the stops it could not.
+    expect(guessSport(kmh(17), 15 * 60, kmh(22), kmh(22))).toBe('run');
+    expect(guessSport(kmh(19), 12 * 60, kmh(25), kmh(25))).toBe('ride');
+    // A steady runner goes at their average: 10 km in 30:52, a half marathon in 65 minutes.
+    expect(guessSport(5.4, 30.9 * 60, 5.4, 5.4)).toBe('run');
+    expect(guessSport(5.41, 65 * 60, 5.4, 5.41)).toBe('run');
+    // A stroll is a stroll, whatever was done for a moment in between.
+    expect(guessSport(1.4, 3600, 3, 1.5)).toBe('walk');
   });
 });

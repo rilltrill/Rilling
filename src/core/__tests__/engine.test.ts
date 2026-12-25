@@ -10,7 +10,7 @@ import {
   mergeDecision,
   toLite,
 } from '../engine';
-import { NYC, densify, place, rect, type XY } from '../geo/__tests__/helpers';
+import { NYC, densify, place, rect, stopAndGo, type XY } from '../geo/__tests__/helpers';
 import type { Activity, LngLat, ParsedActivity, RawSegment } from '../types';
 import { DEFAULT_LOOP_PARAMS } from '../types';
 
@@ -159,6 +159,32 @@ describe('ingestActivity', () => {
     expect(lifted.distanceM).toBeLessThan(2100);
     // A file with no usable points is still nothing, whatever it says it was.
     expect(ingestActivity({ segments: [], sport: 'run' }, 'file', NOW)).toBeNull();
+  });
+
+  it('takes a ride through town for a ride, and a fast steady runner for a runner', () => {
+    // No sport in the file. 14 km at 22 km/h between the stops, half a minute at a light every
+    // 600 m: with the stops the average is a quick runner's.
+    const town = ingestActivity(
+      { segments: [raw(stopAndGo(rect(4000, 3000), 6.1, 600, 30))] },
+      'file',
+      NOW,
+    )!;
+    expect(town.sport).toBe('ride');
+    expect(town.sportGuessed).toBe(true);
+    expect(town.track.length).toBe(1);
+    // 10 km in 30:52 and a half marathon in 70 minutes go no faster than their average.
+    const ten = ingestActivity({ segments: [raw(densify(rect(3000, 2000), 5.4))] }, 'file', NOW)!;
+    expect(ten.sport).toBe('run');
+    expect(computeLoops(ten, DEFAULT_LOOP_PARAMS).areaM2 / 6_000_000).toBeCloseTo(1, 1);
+    const half = ingestActivity({ segments: [raw(densify(rect(6000, 4550), 5.02))] }, 'file', NOW)!;
+    expect(half.sport).toBe('run');
+    // A runner who waits at the lights is a runner: 4 m/s between the stops.
+    const waits = ingestActivity(
+      { segments: [raw(stopAndGo(rect(3000, 2000), 4, 600, 30))] },
+      'file',
+      NOW,
+    )!;
+    expect(waits.sport).toBe('run');
   });
 
   it('uses the distance the source reports to tell a lift from a straight road', () => {

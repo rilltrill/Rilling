@@ -103,7 +103,12 @@ function guessFrom(parsed: ParsedActivity, cleaned: CleanedTrack): Sport {
     durationS && durationS >= 60 && parsed.distanceM && parsed.distanceM > 0
       ? parsed.distanceM / durationS
       : null;
-  return guessSport(cleaned.avgSpeedMps ?? stated, durationS ?? null, cleaned.peakSpeedMps);
+  return guessSport(
+    cleaned.avgSpeedMps ?? stated,
+    durationS ?? null,
+    cleaned.peakSpeedMps,
+    cleaned.cruiseSpeedMps,
+  );
 }
 
 const SPORT_NOUN: Record<Sport, string> = {
