@@ -251,7 +251,8 @@ export async function exchangeCode(
     patchSession({ askAgain: true });
     throw fail('scope');
   }
-  const extra: Partial<StravaSession> = {};
+  // Connected again: the mark of the last disconnect has done its work.
+  const extra: Partial<StravaSession> = { signedOutAt: undefined };
   if (grantedScope && !token.scope) extra.scope = grantedScope;
   const stored = storeTokens(token, extra);
   if (!stored?.refreshToken) throw fail('server', 'no refresh token in the reply');

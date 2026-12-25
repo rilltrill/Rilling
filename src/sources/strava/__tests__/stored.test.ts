@@ -16,6 +16,8 @@ import { convertStravaActivity, type StravaActivity } from '../convert';
  *    the loop finder really says about it, until it is closed by hand.
  *  - Synced runs cleared for being a week old are noted as cleared before they leave storage,
  *    so that an app closed during the clear-out does not announce them as new ground later.
+ *  - "Disconnect" pressed in another tab of the app while this one is storing a sync: nothing
+ *    fetched from Strava may be left, on this page or in storage.
  *
  * The stand-ins are Strava itself and the worker thread: the engine script runs in this thread
  * and messages are handed across by a timer, copied the way a real worker would copy them.
@@ -146,6 +148,22 @@ function listed(
     map: { summary_polyline: encodePolyline(line, 5) },
   };
 }
+
+/** A loop of 600 m a side, its corner `east` metres east of home, with nothing hidden. */
+const loop = (id: number, east: number, day: number) =>
+  listed(
+    id,
+    along([
+      [0, east],
+      [600, east],
+      [600, east + 600],
+      [0, east + 600],
+      [0, east],
+    ]),
+    undefined,
+    undefined,
+    day,
+  );
 
 const pending = new Set<ReturnType<typeof setTimeout>>();
 
@@ -341,21 +359,6 @@ describe('the note about runs that came without their start or finish', () => {
 
 describe('synced runs that are cleared for being a week old', () => {
   const DAY = 86_400_000;
-  /** A loop of 600 m a side, its corner `east` metres east of home, with nothing hidden. */
-  const loop = (id: number, east: number, day: number) =>
-    listed(
-      id,
-      along([
-        [0, east],
-        [600, east],
-        [600, east + 600],
-        [0, east + 600],
-        [0, east],
-      ]),
-      undefined,
-      undefined,
-      day,
-    );
   /** The session's note of what was cleared, its runs in a fixed order. */
   const note = () => {
     const session = JSON.parse(localStorage.getItem('rilling.strava.v1')!) as {
@@ -442,5 +445,136 @@ describe('synced runs that are cleared for being a week old', () => {
     expect(Math.round(gain!.areaM2)).toBe(area() - before);
     expect(store.getState().toasts.map((t) => t.text)).toEqual(['Strava: 1 run added']);
     expect(note()).toBeUndefined();
+  });
+});
+
+describe('Strava disconnected in another tab of the app', () => {
+  const KEY = 'rilling.strava.v1';
+  /** The session as "Disconnect" leaves it. */
+  let afterDisconnect: string;
+  /** What this page asked the browser to tell it about changes to storage made by other tabs. */
+  let onStorage: ((e: { key: string | null }) => void)[];
+  const settle = () => new Promise<void>((resolve) => setTimeout(resolve, 50));
+  const synced = () => store.getState().activities.filter((a) => a.cachedAt !== undefined);
+
+  /** Open the app as a page load does, Strava plugin and all. */
+  async function openPage(): Promise<void> {
+    onStorage = [];
+    vi.stubGlobal('window', {
+      addEventListener: (type: string, listener: (e: { key: string | null }) => void) => {
+        if (type === 'storage') onStorage.push(listener);
+      },
+    });
+    vi.stubGlobal('document', { addEventListener: () => undefined, visibilityState: 'visible' });
+    vi.stubGlobal('location', {
+      search: '',
+      hash: '',
+      pathname: '/',
+      origin: 'https://runner.example',
+    });
+    await openApp();
+    await plugin.initStrava();
+    await actions.territorySettled();
+  }
+
+  /** The other tab presses Disconnect: the session changes, and the browser tells this tab. */
+  function disconnectElsewhere(): void {
+    localStorage.setItem(KEY, afterDisconnect);
+    for (const listener of onStorage) listener({ key: KEY });
+  }
+
+  beforeEach(async () => {
+    const list = globalThis.fetch;
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL) =>
+      new URL(String(input)).pathname.startsWith('/oauth/')
+        ? new Response('{}', { status: 200 })
+        : list(input),
+    );
+    // A real disconnect, to see what it leaves in the session; then signed in as before.
+    const connected = localStorage.getItem(KEY)!;
+    await plugin.disconnectStrava();
+    afterDisconnect = localStorage.getItem(KEY)!;
+    expect(JSON.parse(afterDisconnect)).not.toHaveProperty('refreshToken');
+    localStorage.setItem(KEY, connected);
+  });
+
+  it('stops the sync that is storing runs here: none of them is left, on the page or in storage', async () => {
+    // Enough runs for the engine to hand them over in more than one batch.
+    onStrava = Array.from({ length: 25 }, (_, i) => loop(9_000_000_100 + i, i * 700, 1 + i));
+    // The news comes while the first batch is being written.
+    let told = false;
+    vi.doMock('../../../data/db', async (original) => {
+      const real = await original<typeof import('../../../data/db')>();
+      const writeActivities: typeof real.writeActivities = (put, remove, loops) => {
+        const written = real.writeActivities(put, remove, loops);
+        if (!told && put.some((a) => a.cachedAt !== undefined)) {
+          told = true;
+          disconnectElsewhere();
+        }
+        return written;
+      };
+      return { ...real, writeActivities };
+    });
+    await openPage();
+    await settle();
+
+    expect(told).toBe(true);
+    expect(synced()).toEqual([]);
+    expect(area()).toBe(0);
+    expect(store.getState().job).toBeNull();
+    expect(store.getState().strava).toMatchObject({
+      connected: false,
+      syncing: false,
+      error: null,
+    });
+    // The other tab has said "Disconnected from Strava." This one adds nothing, least of all
+    // "25 runs added", and the session shows no sign of a sync.
+    expect(store.getState().toasts).toEqual([]);
+    expect(store.getState().gain).toBeNull();
+    expect(localStorage.getItem(KEY)).toBe(afterDisconnect);
+
+    // Nothing is left in storage either, for a later visit to find.
+    vi.doUnmock('../../../data/db');
+    await openApp();
+    expect(store.getState().activities).toEqual([]);
+  });
+
+  it('removes what an earlier sync left here, and leaves the files alone', async () => {
+    onStrava = [loop(9_000_000_011, 0, 20), loop(9_000_000_012, 2000, 21)];
+    await openPage();
+    expect(synced()).toHaveLength(2);
+    const file: ParsedActivity = {
+      ...(convertStravaActivity(loop(9_000_000_013, 4000, 22)) as { parsed: ParsedActivity })
+        .parsed,
+      sourceId: 'evening.gpx',
+    };
+    await actions.ingestParsed([file], 'file', { title: 'Import', label: 'Finding loops' });
+    const withFile = area();
+    store.setState({ gain: null, toasts: [] });
+
+    disconnectElsewhere();
+    await settle();
+    await actions.territorySettled();
+    expect(store.getState().activities.map((a) => a.id)).toEqual(['file:evening.gpx']);
+    expect(area()).toBeGreaterThan(300_000);
+    expect(area()).toBeLessThan(withFile);
+    expect(store.getState().toasts).toEqual([]);
+
+    await openApp();
+    expect(store.getState().activities.map((a) => a.id)).toEqual(['file:evening.gpx']);
+  });
+
+  it('is made good at the next visit when synced runs were left in storage all the same', async () => {
+    // The tab that was storing them was closed before the news reached it.
+    onStrava = [loop(9_000_000_011, 0, 20), loop(9_000_000_012, 2000, 21)];
+    await plugin.syncStrava();
+    expect(synced()).toHaveLength(2);
+    localStorage.setItem(KEY, afterDisconnect);
+
+    await openPage();
+    expect(store.getState().activities).toEqual([]);
+    expect(area()).toBe(0);
+    await openApp();
+    expect(store.getState().activities).toEqual([]);
   });
 });

@@ -29,6 +29,7 @@ import {
 import { convertStravaActivity } from './convert';
 import {
   isConnected,
+  isSignedOut,
   loadPending,
   loadSession,
   patchSession,
@@ -131,9 +132,13 @@ export async function initStrava(): Promise<void> {
       console.error('Cannot receive the way back from Strava', err);
     }
   }
-  // Another tab may connect, sync or disconnect: keep this one's status honest.
+  // Another tab may connect, sync or disconnect: keep this one's status honest, and after a
+  // disconnect there keep nothing here that it removed.
   window.addEventListener('storage', (e) => {
-    if (e.key === null || e.key.startsWith('rilling.strava')) publish();
+    if (e.key === null || e.key.startsWith('rilling.strava')) {
+      publish();
+      void followSignOut();
+    }
   });
   // An installed phone app is hardly ever loaded afresh, only brought back to the front.
   document.addEventListener('visibilitychange', () => {
@@ -191,6 +196,7 @@ async function autoSync(backOnline = false): Promise<void> {
   if (autoSyncing) return;
   autoSyncing = true;
   try {
+    await followSignOut();
     const session = loadSession();
     if (
       isConnected(session) &&
@@ -470,6 +476,7 @@ export async function syncStrava(options: { quiet?: boolean } = {}): Promise<voi
   }
   const abort = new AbortController();
   beginJob('Asking Strava for your activities', () => abort.abort());
+  syncRunning = true;
   publish({ syncing: true, ...NO_ERROR });
   try {
     const listed = await listActivities(
@@ -529,6 +536,14 @@ export async function syncStrava(options: { quiet?: boolean } = {}): Promise<voi
       )
       .map((a) => a.id);
     await removeActivities(vanished, false);
+    // Disconnected in another tab while the runs were being stored, and the news of it has not
+    // come (or came between two steps above): what was fetched goes again, and there is nothing
+    // to report. From here to the end nothing waits, so this is the last look needed.
+    if (isSignedOut(loadSession())) {
+      await removeActivities(cachedStravaIds(), false);
+      publish({ syncing: false });
+      return;
+    }
     patchSession({
       lastSyncAt: now,
       autoHold: undefined,
@@ -564,7 +579,10 @@ export async function syncStrava(options: { quiet?: boolean } = {}): Promise<voi
       toast('Strava: already up to date.', 'success');
     }
   } catch (err) {
-    if (err instanceof StravaError && err.kind === 'cancelled') {
+    // Stopped by "Cancel", or Strava was disconnected meanwhile, here or in another tab (see
+    // `followSignOut`). Whatever the request that was under way made of that, it is not "the
+    // sign-in is no longer valid" but what the user asked for: there is nothing to report.
+    if ((err instanceof StravaError && err.kind === 'cancelled') || isSignedOut(loadSession())) {
       publish({ syncing: false });
       return;
     }
@@ -587,6 +605,7 @@ export async function syncStrava(options: { quiet?: boolean } = {}): Promise<voi
       toast(text(err), 'error', 14_000);
     }
   } finally {
+    syncRunning = false;
     endJob();
   }
 }
@@ -646,12 +665,34 @@ export async function forgetStrava(): Promise<void> {
   await signOut(true);
 }
 
+/** True while this page's own sync holds the progress bar (from the first request to the end). */
+let syncRunning = false;
+
+/**
+ * Strava was disconnected somewhere else: in another tab of the app while this one was open, or
+ * on this device at a time when this page (or the tab that was storing a sync, closed since)
+ * could not be reached. What this page holds from the API goes as it went there, and a sync it
+ * is in the middle of is thrown away so that it cannot put runs back. Nothing is said: the tab
+ * that was told to disconnect has said it.
+ *
+ * Which runs were deleted is not forgotten here, as it is in the tab that disconnects: that tab
+ * has dropped those notes from storage, and this one reads storage again after any change there
+ * (see `listenToOtherTabs` in the data layer). Dropping them here as well, at whatever later
+ * moment this page gets round to it, could lose a note made since the disconnect.
+ */
+async function followSignOut(): Promise<void> {
+  if (!isSignedOut(loadSession())) return;
+  if (syncRunning) abandonJob();
+  await removeActivities(cachedStravaIds(), false);
+}
+
 async function signOut(forgetKeys: boolean): Promise<void> {
   const session = loadSession();
   if (!session) return;
   // A sync that is still running must not put runs back after they were removed here.
   if (transient.syncing) abandonJob();
   patchSession({
+    signedOutAt: Date.now(),
     accessToken: undefined,
     refreshToken: undefined,
     expiresAt: undefined,
