@@ -589,6 +589,76 @@ describe('cleanTrack', () => {
       );
       expectTheLap(cleanTrack([sparse], 'full', 'run'), 'two samples');
     });
+
+    it('does not take a position that is out by the same distance all along for the runner', () => {
+      // Three sides of a block, 454 by 392 m, and the run ends where the fourth would begin.
+      // For the last 20 s the position is 276 m out, towards the start. It moves as the runner
+      // does, so it looks like somebody running on, and it would end the route 180 m from where
+      // it began: near enough to claim the block. But it carries on the way the track was heading
+      // before the jump, and a watch that had drawn on past a corner would not find the runner
+      // going that way.
+      const sides = densify(
+        [
+          [0, 0],
+          [0, 392],
+          [454, 392],
+          [454, 0],
+        ],
+        3,
+      );
+      const out = (pts: XY[], from: number, by: XY): XY[] =>
+        pts.map(([x, y], i): XY => (i >= from ? [x + by[0], y + by[1]] : [x, y]));
+      const wrong = sides.length - 20;
+      const threeSides = clean(out(sides, wrong, [-274, -34]));
+      expect(threeSides.segments.length).toBe(1);
+      expect(far(shape(threeSides).last, sides[wrong - 1]!)).toBeLessThan(6);
+      expect(shape(threeSides).west).toBeGreaterThan(-20);
+      // The same after a lap that runs on past its start for 270 m and ends out there: the last
+      // 8 s are 200 m out, back towards the lap.
+      const on = densify(
+        [
+          [0, 0],
+          [400, 0],
+          [400, 290],
+          [0, 290],
+          [-270, 290],
+        ],
+        3,
+      );
+      const late = on.length - 8;
+      const ranOn = clean(out(on, late, [128, -153]));
+      expect(ranOn.segments.length).toBe(1);
+      expect(far(shape(ranOn).last, on[late - 1]!)).toBeLessThan(6);
+      expect(shape(ranOn).west).toBeLessThan(-240);
+      // And when the runner turns a corner 10 s after the position went out, and runs on for
+      // half a minute: from first to last the wrong piece then heads another way than the track
+      // did, but it set off the same way.
+      const turns = densify(
+        [
+          [0, 0],
+          [0, 900],
+          [600, 900],
+          [600, 810],
+        ],
+        3,
+      );
+      const early = turns.length - 40;
+      const turned = clean(out(turns, early, [-330, -150]));
+      expect(turned.segments.length).toBe(1);
+      expect(far(shape(turned).last, turns[early - 1]!)).toBeLessThan(6);
+    });
+
+    it('takes a runner for found again only after a track that was drawing on', () => {
+      // The run ends 80 m short of the start and the runner strolls on for 20 s, 24 m up the
+      // street. Then the position jumps 130 m and makes for the start at the pace of the run for
+      // 15 s. A watch that draws on past a corner does so at the runner's pace, not at a stroll:
+      // there is nothing here that it was lost for, and the route ends where the stroll did.
+      const stroll = Array.from({ length: 20 }, (_, i): XY => [0, SHORT + 1.2 * (i + 1)]);
+      const run = Array.from({ length: 15 }, (_, i): XY => [-100 + 2.94 * i, 20 - 0.59 * i]);
+      const out = clean([...lap(), ...stroll, ...run]);
+      expect(out.segments.length).toBe(1);
+      expect(far(shape(out).last, [0, SHORT + 24])).toBeLessThan(6);
+    });
   });
 
   describe('a receiver that stops moving', () => {
