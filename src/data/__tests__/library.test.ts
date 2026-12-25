@@ -1760,6 +1760,71 @@ describe('a start at which storage could not be opened', () => {
       expect(area()).toBe(hike);
     });
 
+    const OWN_AGAIN =
+      'Runs were already stored on this device, so its own settings are in use again, not the backup’s.';
+    /** Everything the app has said so far, also what has faded since. */
+    function everythingSaid(): string[] {
+      const said: string[] = [];
+      const seen = new Set<number>();
+      store.subscribe(() => {
+        for (const t of store.getState().toasts) {
+          if (!seen.has(t.id)) said.push(t.text);
+          seen.add(t.id);
+        }
+      });
+      return said;
+    }
+
+    it('give way with a word of explanation, and only when they do give way', async () => {
+      const file = await backupFromElsewhere();
+      await fromFile([{ ...recorded('14000000003', 4000, T0 + 2 * DAY), sport: 'hike' }]);
+      await openAppBlind();
+      let said = everythingSaid();
+      await actions.restoreBackup(file);
+      await actions.territorySettled();
+      expect(area()).toBeGreaterThan(600_000);
+      await storageBack();
+      // The map has just changed under the user's eyes: miles to kilometres, two runs' ground gone.
+      expect(store.getState().settings).toMatchObject(mine);
+      expect(said.filter((text) => text === OWN_AGAIN)).toHaveLength(1);
+
+      // Nothing is said where the backup's settings stay: the app turns out to hold no runs.
+      await actions.deleteEverything();
+      await openAppBlind();
+      said = everythingSaid();
+      await actions.restoreBackup(file);
+      await storageBack();
+      expect(store.getState().settings).toMatchObject(theirs);
+      expect(said).not.toContain(OWN_AGAIN);
+
+      // Nor where runs are stored but the settings stored with them are the backup's own.
+      await openAppBlind();
+      said = everythingSaid();
+      await actions.restoreBackup(file);
+      await storageBack();
+      expect(ids()).toHaveLength(2);
+      expect(said).not.toContain(OWN_AGAIN);
+    });
+
+    it('take a banner about new ground down with them when they give way', async () => {
+      const file = await backupFromElsewhere();
+      await fromFile([{ ...recorded('14000000003', 4000, T0 + 2 * DAY), sport: 'hike' }]);
+      await openAppBlind();
+      await actions.restoreBackup(file);
+      // The user starts over, and imports a run: under the backup's settings it counts.
+      await actions.deleteEverything();
+      await fromFile([recorded('14000000004', 6000, T0 + 3 * DAY)]);
+      expect(store.getState().gain).toMatchObject({ runs: 1 });
+      expect(area()).toBeGreaterThan(300_000);
+
+      await storageBack();
+      // Under this device's own settings only hikes count: the run claims nothing.
+      expect(store.getState().settings).toMatchObject(mine);
+      expect(ids()).toEqual(['strava:14000000004']);
+      expect(area()).toBe(0);
+      expect(store.getState().gain).toBeNull();
+    });
+
     it('are kept when "Delete all runs" was used before the restore: the app was empty then', async () => {
       const file = await backupFromElsewhere();
       await fromFile([{ ...recorded('14000000003', 4000, T0 + 2 * DAY), sport: 'hike' }]);

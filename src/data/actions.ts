@@ -522,6 +522,9 @@ async function adoptStored(): Promise<boolean> {
     adoptWhenIdle();
     return false;
   }
+  /** The backup's settings gave way to the stored ones just now, and what counts changed. */
+  let countsAnew = false;
+  let ownSettingsBack = false;
   if (meanwhile.settingsOnTrial) {
     // A backup's settings come along only into an empty app. Now it is known whether the app
     // was one when the backup was restored: if so they are stored, and if not the stored ones
@@ -529,7 +532,9 @@ async function adoptStored(): Promise<boolean> {
     if (meanwhile.settingsOnTrial.emptied || !stored.activities.length) {
       saveSettings(getState().settings);
     } else {
-      adoptSettings();
+      const onTrial = JSON.stringify(getState().settings);
+      countsAnew = adoptSettings();
+      ownSettingsBack = JSON.stringify(getState().settings) !== onTrial;
     }
     meanwhile.settingsOnTrial = null;
   }
@@ -683,11 +688,22 @@ async function adoptStored(): Promise<boolean> {
     loops,
     selectedId: s.selectedId !== null && byId.has(s.selectedId) ? s.selectedId : null,
     // "New ground" was said of a page that did not know the stored runs. It stays up only when
-    // it is still true: nothing was stored, and no run of the page was left out just now (one
-    // deleted before) or counts differently (set aside before it was cleared, say).
+    // it is still true: nothing was stored, no run of the page was left out just now (one
+    // deleted before) or counts differently (set aside before it was cleared, say), and the
+    // settings it was worked out under are the ones still in use.
     gain:
-      (unsaved.cleared || !stored.activities.length) && s.activities.every(asItWas) ? s.gain : null,
+      (unsaved.cleared || !stored.activities.length) && !countsAnew && s.activities.every(asItWas)
+        ? s.gain
+        : null,
   });
+  if (ownSettingsBack) {
+    // The map and the lists change under the user's eyes: say why.
+    toast(
+      'Runs were already stored on this device, so its own settings are in use again, not the backup’s.',
+      'info',
+      10_000,
+    );
+  }
   loaded = true;
   // The page is now the stored library with this session merged in, and none of it is saved.
   unsaved.all = true;
