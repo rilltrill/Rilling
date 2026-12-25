@@ -1004,23 +1004,30 @@ function settleExpected(
   let firstRealPointS: number | undefined;
   let forward = 0;
   let backward = 0;
-  // The segments that keep their times first, then the times of those that cannot.
-  const lists = [
-    ...expected.segments.filter((segment) => segment.time),
-    ...expected.segments.filter((segment) => segment.loose),
+  // The segments that keep their times first, then the times of those that cannot. Within each
+  // of the two groups the lists follow one another along the track, so the step from the end
+  // of one list to the start of the next counts as well.
+  const groups = [
+    expected.segments.filter((segment) => segment.time),
+    expected.segments.filter((segment) => segment.loose),
   ];
-  for (const segment of lists) {
-    const time = (segment.time ?? segment.loose) as number[];
-    hadTimes = true;
-    firstRealPointS ??= time.find(real);
-    // One time that cannot be real costs the segment all of its times.
-    if (!time.every(real)) {
-      delete segment.time;
-      continue;
-    }
-    for (let i = 1; i < time.length; i++) {
-      if ((time[i] as number) > (time[i - 1] as number)) forward++;
-      else if ((time[i] as number) < (time[i - 1] as number)) backward++;
+  for (const group of groups) {
+    let endS: number | undefined;
+    for (const segment of group) {
+      const time = (segment.time ?? segment.loose) as number[];
+      hadTimes = true;
+      firstRealPointS ??= time.find(real);
+      // One time that cannot be real costs the segment all of its times.
+      if (!time.every(real)) {
+        delete segment.time;
+        continue;
+      }
+      const steps = endS === undefined ? time : [endS, ...time];
+      for (let i = 1; i < steps.length; i++) {
+        if ((steps[i] as number) > (steps[i - 1] as number)) forward++;
+        else if ((steps[i] as number) < (steps[i - 1] as number)) backward++;
+      }
+      endS = time[time.length - 1];
     }
   }
   // A recording moves forward in time, from one point to the next, more often than not.

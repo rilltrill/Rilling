@@ -69,6 +69,9 @@ export interface TrackTimes {
  * - If the times that remain do not move forward (every point stamped with the same moment, or a
  *   track written back to front), all segments lose their times. "Forward" is judged by majority,
  *   from one point to the next: real recordings contain the odd repeated or out-of-order second.
+ *   The step from the last point of one segment to the first of the next counts like any other:
+ *   a recording cut into segments of a single point each (some converters wrap every point in a
+ *   track of its own) moves forward nowhere else.
  *
  * `loose` holds the times of segments that could not keep them because some point had none (one
  * list per such segment, the times of its other points in order). There is nothing to remove from
@@ -86,6 +89,8 @@ export function keepRecordedTimes(
   let firstStatedS: number | undefined;
   let forward = 0;
   let backward = 0;
+  /** The last time of the believable list judged before, while the lists follow one another. */
+  let previousEndS: number | undefined;
 
   /** Takes the times of one segment into account; false when one of them is not believable. */
   const judge = (time: readonly number[]): boolean => {
@@ -107,9 +112,16 @@ export function keepRecordedTimes(
         else if (t < before) back++;
       }
     }
-    if (believable) {
+    if (believable && time.length > 0) {
       forward += ahead;
       backward += back;
+      // From the end of the list before into this one: one more step along the track.
+      const first = time[0] as number;
+      if (previousEndS !== undefined) {
+        if (first > previousEndS) forward++;
+        else if (first < previousEndS) backward++;
+      }
+      previousEndS = time[time.length - 1];
     }
     return believable;
   };
@@ -117,6 +129,8 @@ export function keepRecordedTimes(
   for (const segment of segments) {
     if (segment.time && !judge(segment.time)) delete segment.time;
   }
+  // Where the loose lists lay among the segments is not known: they only follow each other.
+  previousEndS = undefined;
   for (const time of loose) judge(time);
 
   const advancing = forward > 0 && forward > backward;

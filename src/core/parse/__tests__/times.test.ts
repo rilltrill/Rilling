@@ -144,6 +144,56 @@ describe('keepRecordedTimes', () => {
     });
   });
 
+  it('counts the step from one segment into the next: a recording of one-point segments', () => {
+    // Every point in a segment of its own, as some converters write a track. No two points of
+    // one segment exist to compare, and still the times move forward along the track.
+    const recording = [0, 5, 10, 15, 20].map((t) => segment([RUN_S + t]));
+    const verdict = keepRecordedTimes(recording, NOW);
+    expect(verdict).toEqual({
+      hadTimes: true,
+      advancing: true,
+      startMs: RUN_S * 1000,
+      firstStatedMs: RUN_S * 1000,
+    });
+    expect(recording.map((seg) => seg.time)).toEqual([0, 5, 10, 15, 20].map((t) => [RUN_S + t]));
+
+    // The same cut of a route that stands still, or that was written back to front, is no
+    // recording: nothing moves forward between its segments either.
+    const standing = [0, 0, 0, 0].map(() => segment([RUN_S]));
+    expect(keepRecordedTimes(standing, NOW).advancing).toBe(false);
+    expect(standing.every((seg) => !('time' in seg))).toBe(true);
+    const reversed = [20, 15, 10, 5, 0].map((t) => segment([RUN_S + t]));
+    expect(keepRecordedTimes(reversed, NOW).advancing).toBe(false);
+    expect(reversed.every((seg) => !('time' in seg))).toBe(true);
+  });
+
+  it('steps across a segment whose times are not believable, and across one without times', () => {
+    const before = segment([RUN_S]);
+    const damaged = segment([0]);
+    const untimed = segment(undefined, 2);
+    const after = segment([RUN_S + 60]);
+    expect(keepRecordedTimes([before, damaged, untimed, after], NOW).advancing).toBe(true);
+    expect(before.time).toEqual([RUN_S]);
+    expect(damaged).not.toHaveProperty('time');
+    expect(after.time).toEqual([RUN_S + 60]);
+  });
+
+  it('counts the steps between loose lists among themselves, not against the segments', () => {
+    // Two segments that each lost a point's time, one time left of each: later in the second.
+    const loose = keepRecordedTimes([segment(undefined, 2), segment(undefined, 2)], NOW, [
+      [RUN_S],
+      [RUN_S + 30],
+    ]);
+    expect(loose.advancing).toBe(true);
+    // Where a loose list lay among the segments is not known, so its first time says nothing
+    // for or against the last time of the segments that kept theirs.
+    const kept = segment([RUN_S + 60, RUN_S + 60]);
+    expect(keepRecordedTimes([kept], NOW, [[RUN_S + 120]]).advancing).toBe(false);
+    const moving = segment([RUN_S + 60, RUN_S + 61]);
+    expect(keepRecordedTimes([moving], NOW, [[RUN_S]]).advancing).toBe(true);
+    expect(moving.time).toEqual([RUN_S + 60, RUN_S + 61]);
+  });
+
   it('judges a segment that could not keep its times by the times it had', () => {
     // One point of four came without a time, so the segment has no `time`; the times of the
     // other three are handed over on their own.

@@ -742,6 +742,30 @@ describe('parseGpx: times that are not those of a recording', () => {
     expect(a).not.toHaveProperty('startApprox');
   });
 
+  it('keeps the times of a recording whose every point sits in a segment of its own', () => {
+    // No segment holds two points to compare, but from segment to segment the times move on.
+    const cut = (times: string[]) =>
+      `<gpx><trk><name>Lake loop</name>${times
+        .map(
+          (t, i) =>
+            `<trkseg><trkpt lat="${50 + i / 1000}" lon="8"><time>${t}</time></trkpt></trkseg>`,
+        )
+        .join('')}</trk></gpx>`;
+    const t = Date.UTC(2023, 4, 1, 14, 0, 0) / 1000;
+    const recording = only(
+      parseGpx(cut(['2023-05-01T14:00:00Z', '2023-05-01T14:00:10Z', '2023-05-01T14:00:20Z'])),
+    );
+    expect(recording.segments.map((segment) => segment.time)).toEqual([[t], [t + 10], [t + 20]]);
+    expect(recording.startTime).toBe(t * 1000);
+    expect(recording).not.toHaveProperty('startApprox');
+    // The same layout with a planner's stamp on every point is still no recording.
+    const stamp = '2024-03-09T17:45:12Z';
+    const stamped = only(parseGpx(cut([stamp, stamp, stamp])));
+    expect(stamped.segments.every((segment) => !('time' in segment))).toBe(true);
+    expect(stamped.startTime).toBe(Date.UTC(2024, 2, 9, 17, 45, 12));
+    expect(stamped.startApprox).toBe(true);
+  });
+
   it('prefers nothing over 1970, and the date of the file over nothing', () => {
     const zero = '1970-01-01T00:00:00Z';
     const dated = points(

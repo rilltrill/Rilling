@@ -472,6 +472,39 @@ describe('parseTcx: sport, name and start time', () => {
     expect(recording).not.toHaveProperty('startApprox');
   });
 
+  it('keeps the times of a recording whose every trackpoint sits in a <Track> of its own', () => {
+    // No track holds two points to compare, but from track to track the times move forward.
+    const track = (i: number, time: string) =>
+      `<Track><Trackpoint><Time>${time}</Time><Position><LatitudeDegrees>${10 + i / 1000}</LatitudeDegrees><LongitudeDegrees>20</LongitudeDegrees></Position></Trackpoint></Track>`;
+    const parsed = (times: string[]) =>
+      only(
+        parseTcx(
+          doc(
+            'Sport="Running"',
+            `<Id>2022-03-04T05:06:07Z</Id><Lap>${times.map((t, i) => track(i, t)).join('')}</Lap>`,
+          ),
+        ),
+      );
+    const t = Date.UTC(2022, 2, 4, 5, 6, 7) / 1000;
+    const recording = parsed([
+      '2022-03-04T05:06:07Z',
+      '2022-03-04T05:06:12Z',
+      '2022-03-04T05:06:17Z',
+    ]);
+    expect(recording.segments.map((segment) => segment.time)).toEqual([[t], [t + 5], [t + 10]]);
+    expect(recording.startTime).toBe(t * 1000);
+    expect(recording).not.toHaveProperty('startApprox');
+    // The same layout with a converter's stamp on every point is still no recording.
+    const stamped = parsed([
+      '2022-03-04T05:06:07Z',
+      '2022-03-04T05:06:07Z',
+      '2022-03-04T05:06:07Z',
+    ]);
+    expect(stamped.segments.every((segment) => !('time' in segment))).toBe(true);
+    expect(stamped.startTime).toBe(t * 1000);
+    expect(stamped.startApprox).toBe(true);
+  });
+
   it('believes <Id> when the points carry no times at all', () => {
     const untimed = POINTS.replace(/<Time>[^<]*<\/Time>/g, '');
     const a = only(
