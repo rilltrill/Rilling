@@ -14,6 +14,8 @@ import { convertStravaActivity, type StravaActivity } from '../convert';
  *    A run stored that way is put right by the next sync, which brings every listed run again.
  *  - A loop that hidden ends leave open is counted for the note on the Strava card, with what
  *    the loop finder really says about it, until it is closed by hand.
+ *  - Synced runs cleared for being a week old are noted as cleared before they leave storage,
+ *    so that an app closed during the clear-out does not announce them as new ground later.
  *
  * The stand-ins are Strava itself and the worker thread: the engine script runs in this thread
  * and messages are handed across by a timer, copied the way a real worker would copy them.
@@ -170,7 +172,8 @@ beforeEach(async () => {
       clientSecret: '0123456789abcdef0123456789abcdef01234567',
       accessToken: 'acc',
       refreshToken: 'ref',
-      expiresAt: Math.floor(Date.now() / 1000) + 21_600,
+      // Good for longer than any test lets time pass: no test here is about the tokens.
+      expiresAt: Math.floor(Date.now() / 1000) + 30 * 86_400,
       scope: 'read,activity:read_all',
     }),
   );
@@ -187,8 +190,10 @@ beforeEach(async () => {
 afterEach(() => {
   for (const timer of pending) clearTimeout(timer);
   pending.clear();
+  vi.doUnmock('../../../data/db');
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  vi.useRealTimers();
 });
 
 describe('a synced run stored with straight lines to its hidden start and finish', () => {
@@ -331,5 +336,111 @@ describe('the note about runs that came without their start or finish', () => {
     expect(run('strava:9000000002')!.forceClose).toBe(true);
     expect(area() - without).toBeGreaterThan(1_000_000);
     expect(plugin.hiddenEndsNote()).toBeNull();
+  });
+});
+
+describe('synced runs that are cleared for being a week old', () => {
+  const DAY = 86_400_000;
+  /** A loop of 600 m a side, its corner `east` metres east of home, with nothing hidden. */
+  const loop = (id: number, east: number, day: number) =>
+    listed(
+      id,
+      along([
+        [0, east],
+        [600, east],
+        [600, east + 600],
+        [0, east + 600],
+        [0, east],
+      ]),
+      undefined,
+      undefined,
+      day,
+    );
+  /** The session's note of what was cleared, its runs in a fixed order. */
+  const note = () => {
+    const session = JSON.parse(localStorage.getItem('rilling.strava.v1')!) as {
+      cleared?: { ids: string[]; areaM2: number };
+    };
+    return session.cleared && { ...session.cleared, ids: [...session.cleared.ids].sort() };
+  };
+
+  /** Open the app as a page load does, Strava plugin and all, with the device offline or not. */
+  async function openPage(online: boolean): Promise<void> {
+    vi.stubGlobal('navigator', { language: 'en-GB', onLine: online, userAgent: 'test' });
+    vi.stubGlobal('window', { addEventListener: () => undefined });
+    vi.stubGlobal('document', { addEventListener: () => undefined, visibilityState: 'visible' });
+    vi.stubGlobal('location', {
+      search: '',
+      hash: '',
+      pathname: '/',
+      origin: 'https://runner.example',
+    });
+    await openApp();
+    await plugin.initStrava();
+    await actions.territorySettled();
+  }
+
+  beforeEach(async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    onStrava = [loop(9_000_000_011, 0, 20), loop(9_000_000_012, 2000, 21)];
+    await plugin.syncStrava();
+    expect(area()).toBeGreaterThan(700_000);
+  });
+
+  it('are noted as cleared by the time they leave storage', async () => {
+    const before = store.getState().territory.areaM2;
+    // What the note said at each moment runs were removed from the database.
+    const notedAtRemoval: unknown[] = [];
+    vi.doMock('../../../data/db', async (original) => {
+      const real = await original<typeof import('../../../data/db')>();
+      const writeActivities: typeof real.writeActivities = (put, remove, loops) => {
+        if (remove?.length) notedAtRemoval.push(note() ?? null);
+        return real.writeActivities(put, remove, loops);
+      };
+      return { ...real, writeActivities };
+    });
+    // Nine days later, opened without a connection.
+    vi.setSystemTime(Date.now() + 9 * DAY);
+    await openPage(false);
+
+    expect(store.getState().activities).toEqual([]);
+    const cleared = { ids: ['strava:9000000011', 'strava:9000000012'], areaM2: before };
+    expect(notedAtRemoval).toEqual([cleared]);
+    expect(note()).toEqual(cleared);
+
+    // With a connection again the two are fetched again, and no new ground is announced.
+    store.setState({ gain: null, toasts: [] });
+    await plugin.syncStrava();
+    expect(Math.round(store.getState().territory.areaM2)).toBe(Math.round(before));
+    expect(store.getState().gain).toBeNull();
+    expect(store.getState().toasts.map((t) => t.text)).toEqual(['Strava: 2 runs fetched again.']);
+    expect(note()).toBeUndefined();
+  });
+
+  it('are refreshed like any others when the note was written and they were not removed after all', async () => {
+    // The app was closed between the two: the note is there, the runs are still stored.
+    const session = JSON.parse(localStorage.getItem('rilling.strava.v1')!) as object;
+    localStorage.setItem(
+      'rilling.strava.v1',
+      JSON.stringify({
+        ...session,
+        cleared: {
+          ids: ['strava:9000000011', 'strava:9000000012'],
+          areaM2: store.getState().territory.areaM2,
+        },
+      }),
+    );
+    const before = area();
+    // The next sync finds them here, and one new run on Strava.
+    onStrava = [...onStrava, loop(9_000_000_013, 4000, 22)];
+    store.setState({ gain: null, toasts: [] });
+    await plugin.syncStrava();
+
+    // The new run's ground is announced, and only that.
+    const gain = store.getState().gain;
+    expect(gain).toMatchObject({ runs: 1, ids: ['strava:9000000013'] });
+    expect(Math.round(gain!.areaM2)).toBe(area() - before);
+    expect(store.getState().toasts.map((t) => t.text)).toEqual(['Strava: 1 run added']);
+    expect(note()).toBeUndefined();
   });
 });

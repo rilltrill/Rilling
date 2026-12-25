@@ -1,5 +1,6 @@
 import { App } from '@capacitor/app';
 import {
+  STRAVA_CACHE_MS,
   abandonJob,
   beginJob,
   endJob,
@@ -209,19 +210,45 @@ async function autoSync(backOnline = false): Promise<void> {
 /**
  * Clear the synced runs that are older than Strava's rules allow, and remember which they were
  * and how much ground there was: the sync that brings them back has found nothing new.
+ *
+ * The note is written before anything is removed. The runs leave storage at once, but the
+ * clear-out then rebuilds the territory of what is left, which takes seconds with a large
+ * library; an app closed in that time (a phone does it without asking) would come back with the
+ * runs gone and nothing to say that they had ever been here. A note about runs that were not
+ * removed after all does no harm: the next sync finds them here and takes them for what they
+ * are, and its end drops the note.
  */
 async function clearExpired(): Promise<void> {
   const before = cachedStravaIds();
   const areaM2 = getState().territory?.areaM2 ?? 0;
+  // What `purgeExpiredStrava` is about to clear, by its own rule. (It clears nothing during a
+  // job.)
+  if (!isBusy()) {
+    const now = Date.now();
+    noteCleared(
+      getState()
+        .activities.filter((a) => a.cachedAt !== undefined && now - a.cachedAt > STRAVA_CACHE_MS)
+        .map((a) => a.id),
+      areaM2,
+    );
+  }
   if (!(await purgeExpiredStrava())) return;
+  // Whatever went that was not foreseen above (a run that came of age in between) is added.
   const left = new Set(cachedStravaIds());
+  noteCleared(
+    before.filter((id) => !left.has(id)),
+    areaM2,
+  );
+}
+
+/** Add runs to the note of what was cleared, with how much ground the map showed before. */
+function noteCleared(ids: readonly string[], areaM2: number): void {
+  if (!ids.length) return;
   const earlier = clearedBefore();
-  patchSession({
-    cleared: {
-      ids: [...new Set([...(earlier?.ids ?? []), ...before.filter((id) => !left.has(id))])],
-      areaM2: Math.max(earlier?.areaM2 ?? 0, areaM2),
-    },
-  });
+  const all = [...new Set([...(earlier?.ids ?? []), ...ids])];
+  const most = Math.max(earlier?.areaM2 ?? 0, areaM2);
+  if (earlier && all.length === earlier.ids.length && most === earlier.areaM2) return;
+  patchSession({ cleared: { ids: all, areaM2: most } });
 }
 
 /** Whether these are the values Strava adds to the address it sends a sign-in back to. */

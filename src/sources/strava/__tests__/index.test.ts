@@ -58,6 +58,11 @@ const app = vi.hoisted(() => ({
   purged: [] as string[][],
   /** What had happened by the time each clear-out ran: how many batches had been ingested. */
   purgedAfterIngests: [] as number[],
+  /**
+   * The app is closed while a clear-out is rebuilding the territory of what is left: the runs
+   * have gone from storage, and the clear-out never gets to its end.
+   */
+  closedDuringPurge: false,
   busy: false,
   /** How often a running job was abandoned (its remaining results thrown away). */
   abandoned: 0,
@@ -100,11 +105,14 @@ vi.mock('../../../data/actions', () => ({
   beginJob: () => undefined,
   endJob: () => undefined,
   updateJob: () => undefined,
+  STRAVA_CACHE_MS: 7 * 86_400_000,
   isBusy: () => app.busy,
   isCounted: (run: { id: string }) => !app.uncounted.includes(run.id),
   summaryText: () => 'summary',
-  // The stale-cache clear-out as the app does it: runs cached more than seven days ago go.
+  // The stale-cache clear-out as the app does it: runs cached more than seven days ago go,
+  // unless a job is running.
   purgeExpiredStrava: async () => {
+    if (app.busy) return 0;
     const old = app.state.activities
       .filter((a) => a.cachedAt !== undefined && Date.now() - a.cachedAt > 7 * 86_400_000)
       .map((a) => a.id);
@@ -112,6 +120,7 @@ vi.mock('../../../data/actions', () => ({
     if (!old.length) return 0;
     app.purged.push(old);
     app.state.activities = app.state.activities.filter((a) => !old.includes(a.id));
+    if (app.closedDuringPurge) await new Promise<never>(() => undefined);
     return old.length;
   },
   // What the engine does with a batch, as far as the controller can tell: every run it is given
@@ -411,6 +420,7 @@ beforeEach(() => {
   page = { visibilityState: 'visible' };
   app.purged.length = 0;
   app.purgedAfterIngests.length = 0;
+  app.closedDuringPurge = false;
   app.busy = false;
   app.abandoned = 0;
   app.settled = Promise.resolve();
@@ -1589,6 +1599,74 @@ describe('a sync', () => {
           // The most the map showed before any of them went.
           areaM2: 420_000,
         });
+      });
+
+      it('has the note written before anything is removed: closing the app during the clear-out does not lose it', async () => {
+        // The runs leave storage at once; rebuilding the territory of what is left takes
+        // seconds with a large library. A phone closes the app in that time without asking.
+        strava.connected({ lastSyncAt: T0 - WEEK - 3_600_000 });
+        app.state.activities = [
+          stale(9_000_000_001),
+          stale(9_000_000_002),
+          { id: 'file:1', source: 'file' },
+        ];
+        app.state.territory = { areaM2: 420_000 };
+        strava.listReply = () => new Response('', { status: 503 });
+        app.closedDuringPurge = true;
+        void (await loadApp()).initStrava();
+        await settle();
+        expect(app.purged).toEqual([['strava:9000000001', 'strava:9000000002']]);
+        expect(loadSession()?.cleared).toEqual({
+          ids: ['strava:9000000001', 'strava:9000000002'],
+          areaM2: 420_000,
+        });
+
+        // Opened again, with a connection this time: the two runs are fetched again, and that
+        // is all that is said.
+        app.closedDuringPurge = false;
+        app.state.territory = { areaM2: 0 };
+        app.toasts.length = 0;
+        strava.listReply = null;
+        strava.activities = [stravaRun(9_000_000_001), stravaRun(9_000_000_002)];
+        vi.setSystemTime(T0 + 20 * 60_000);
+        await (await loadApp()).initStrava();
+        await idle();
+        expect(app.heldBefore).toEqual([
+          { ids: ['strava:9000000001', 'strava:9000000002'], areaM2: 420_000 },
+        ]);
+        expect(app.toasts).toEqual([{ text: 'Strava: 2 runs fetched again.', kind: 'success' }]);
+        expect(report()?.summary.added).toBe(0);
+        expect(loadSession()?.cleared).toBeUndefined();
+      });
+
+      it('does no harm with a note about runs that were not removed after all', async () => {
+        // Closed a moment earlier still: the note is written, the runs are still stored.
+        strava.connected({
+          lastSyncAt: T0 - WEEK - 3_600_000,
+          cleared: { ids: ['strava:9000000001', 'strava:9000000002'], areaM2: 420_000 },
+        });
+        app.state.activities = [stale(9_000_000_001), stale(9_000_000_002)];
+        app.state.territory = { areaM2: 420_000 };
+        strava.activities = [
+          stravaRun(9_000_000_003),
+          stravaRun(9_000_000_001),
+          stravaRun(9_000_000_002),
+        ];
+        await (await loadApp()).initStrava();
+        await idle();
+        // The two were here all along, so they are not "fetched again"; the third is new.
+        expect(report()?.summary.added).toBe(1);
+        expect(app.toasts).toEqual([{ text: 'Strava: summary', kind: 'success' }]);
+        expect(app.purged).toEqual([]);
+        expect(loadSession()?.cleared).toBeUndefined();
+      });
+
+      it('writes no note while another job keeps the clear-out from running', async () => {
+        strava.connected({ lastSyncAt: T0 - WEEK - 3_600_000 });
+        app.state.activities = [stale(9_000_000_001)];
+        app.busy = true;
+        await (await loadApp()).initStrava();
+        expect(loadSession()?.cleared).toBeUndefined();
       });
 
       it('copes with a note that does not read right', async () => {
