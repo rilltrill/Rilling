@@ -1595,6 +1595,36 @@ const sumOf = <T>(items: readonly T[], value: (item: T) => number): number =>
   items.reduce((sum, item) => sum + value(item), 0);
 
 /**
+ * After a sync that also brought cleared runs back: whether the ground the `named` runs are
+ * credited with is ground that nothing else on the map covers, so that it is what they added.
+ *
+ * Runs are credited oldest first, each with the ground no older run had. A named run's credit
+ * can therefore hold ground that a younger run covers as well, one that was here all along or
+ * is back now, and that ground is not new. It shows in the younger run: it encloses more than
+ * it is credited with. When no run after the oldest named one does, apart from those this job
+ * brought new (`fresh`), the credit of the named runs is their own.
+ *
+ * Not said of a better copy (its gain is measured against the copy it took the place of), nor
+ * while a cleared run is still missing: it may have held the same ground and come back later.
+ */
+function claimsAlone(
+  named: readonly string[],
+  fresh: readonly string[],
+  cleared: ReadonlySet<string>,
+  tally: IngestTally,
+): boolean {
+  if (!named.length || named.some((id) => tally.tookPlaceOf.has(id))) return false;
+  const s = getState();
+  const here = new Set(s.activities.map((a) => a.id));
+  for (const id of cleared) if (!here.has(id)) return false;
+  const order = s.territory.contributions;
+  const oldest = order.findIndex((c) => named.includes(c.activityId));
+  if (oldest < 0) return false;
+  const others = order.slice(oldest + 1).filter((c) => !fresh.includes(c.activityId));
+  return sumOf(others, (c) => Math.max(0, c.loopAreaM2 - c.gainedM2)) <= 1;
+}
+
+/**
  * Put up the report of what a job did and, when it added ground, the banner that says so. Called
  * by `runIngest` for a job in one part; a job in several parts calls it itself at the end.
  */
@@ -1618,11 +1648,15 @@ export function reportIngest(
     const adds = (id: string) =>
       (contributions.get(id)?.gainedM2 ?? 0) -
       (tally.before.get(tally.tookPlaceOf.get(id) ?? id)?.gainedM2 ?? 0);
-    const ids = grew > 0.5 ? [...brought].filter((id) => !held?.ids.has(id) && adds(id) > 0.5) : [];
+    const fresh = [...brought].filter((id) => !held?.ids.has(id));
+    const named = fresh.filter((id) => adds(id) > 0.5);
     // With cleared runs coming back, how much the map grew cannot tell their ground from what
-    // was added while they were away (a file imported in between, announced then). The named
-    // runs' own share is the most this job can have added.
-    const gained = held ? Math.min(grew, sumOf(ids, adds)) : grew;
+    // was added while they were away (a file imported in between, announced then), and it says
+    // nothing at all when a run was deleted in that time. The named runs' own share is the
+    // most this job can have added, and where it is theirs alone it is exactly that.
+    const alone = held !== undefined && claimsAlone(named, fresh, held.ids, tally);
+    const ids = alone || grew > 0.5 ? named : [];
+    const gained = !held ? grew : alone ? sumOf(ids, adds) : Math.min(grew, sumOf(ids, adds));
     if (gained > 0.5 && (ids.length || !held)) {
       // "from 2 of 5 new runs" is said of new runs only: with a better copy among the named
       // ones, the banner leaves the count of new runs out.

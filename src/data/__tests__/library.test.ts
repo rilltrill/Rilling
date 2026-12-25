@@ -805,6 +805,62 @@ describe('synced runs that were cleared for a while and are fetched again', () =
     // The new run's square: not the file's on top of it.
     expect(gain!.areaM2 / announced).toBeCloseTo(1, 2);
   });
+
+  it('leave the announcement to a new run also when a run was deleted while they were away', async () => {
+    // A run of the user's own is here as well, so the map showed three squares.
+    await fromFile([recorded('watch.gpx', 6000, T0 + 3 * DAY)], 'file');
+    await sync([listed('14000000001', 0), listed('14000000002', 2000, T0 + DAY)]);
+    const heldBefore = {
+      ids: new Set(['strava:14000000001', 'strava:14000000002']),
+      areaM2: store.getState().territory.areaM2,
+    };
+    await actions.removeActivities([...heldBefore.ids], false);
+    // The user deletes the file's run: the map is now smaller than before the clear-out, and
+    // stays smaller than it was then even with the new run, a 300 m square somewhere else.
+    await actions.removeActivities(['file:watch.gpx']);
+    store.setState({ gain: null });
+    await sync(
+      [
+        listed('14000000001', 0),
+        listed('14000000002', 2000, T0 + DAY),
+        { ...listed('14000000004', -3000, T0 + 9 * DAY), segments: [square(-3000, 300)] },
+      ],
+      { heldBefore },
+    );
+    expect(area()).toBeLessThan(heldBefore.areaM2 - 100_000);
+    const gain = store.getState().gain;
+    expect(gain).toMatchObject({ runs: 1, imported: 1, ids: ['strava:14000000004'] });
+    expect(gain!.areaM2 / (300 * 300)).toBeCloseTo(1, 1);
+  });
+
+  it('do not let a new run announce ground of a cleared run that is not back yet', async () => {
+    const heldBefore = await clearedAfterAWeek();
+    // The sync was stopped early: the first cleared run is still missing, and a new run went
+    // round the very ground it held.
+    await sync([listed('14000000002', 2000, T0 + DAY), listed('14000000004', 0, T0 + 9 * DAY)], {
+      heldBefore,
+    });
+    expect(area()).toBe(Math.round(heldBefore.areaM2));
+    expect(store.getState().gain).toBeNull();
+  });
+
+  it('count for a new run that is older than a cleared one only what goes beyond it', async () => {
+    const heldBefore = await clearedAfterAWeek();
+    const one = heldBefore.areaM2 / 2;
+    // The new run is the oldest of all: an 800 m square round the first cleared run's 600 m.
+    await sync(
+      [
+        listed('14000000001', 0),
+        listed('14000000002', 2000, T0 + DAY),
+        { ...listed('13000000001', 0, T0 - 10 * DAY), segments: [square(0, 800)] },
+      ],
+      { heldBefore },
+    );
+    const gain = store.getState().gain;
+    expect(gain).toMatchObject({ runs: 1, ids: ['strava:13000000001'] });
+    // 800 × 800 less 600 × 600, against 600 × 600.
+    expect(gain!.areaM2 / one).toBeCloseTo(28 / 36, 1);
+  });
 });
 
 describe('a start at which storage could not be opened', () => {
