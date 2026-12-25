@@ -231,7 +231,8 @@ function whenIdle(backOnline: boolean): void {
     if (isBusy() || autoSyncing) return;
     stop();
     lookWhenIdle = null;
-    void autoSync(backOnline);
+    // Not from inside the change of state that ended the job: whoever made it is still at work.
+    queueMicrotask(() => void autoSync(backOnline));
   };
   const stop = subscribe(look);
   lookWhenIdle = look;
