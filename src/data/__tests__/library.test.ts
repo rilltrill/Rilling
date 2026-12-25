@@ -2415,13 +2415,18 @@ describe('two tabs open at once', () => {
   describe('says that everything shown is saved', () => {
     const SAVED = 'Storage is working again. Everything you see here is saved.';
 
+    /** The runs the map counted at the moment the sentence was said. */
+    let onMap: string[] | null = null;
+
     /** What the tab showed at the moment it said that everything shown is saved (null: not said). */
     function pageWhenSaid(tab: Tab): () => string[] | null {
       let page: string[] | null = null;
+      onMap = null;
       tab.store.subscribe(() => {
         const state = tab.store.getState();
         if (page === null && state.toasts.some((t) => t.text === SAVED)) {
           page = state.activities.map(describeRun).sort();
+          onMap = state.territory.contributions.map((c) => c.activityId).sort();
         }
       });
       return () => page;
@@ -2463,6 +2468,27 @@ describe('two tabs open at once', () => {
         'strava:14000000002 closed full',
         'strava:14000000003 excluded full',
       ]);
+      // Of the map as well: the deleted run's ground had gone from it by then.
+      expect(onMap).toEqual(['strava:14000000002']);
+    });
+
+    it('after one more read, not two, when "Try again" is pressed while that read was put off', async () => {
+      const { first } = await oneBehind();
+      const said = pageWhenSaid(first);
+      await failedSave(first);
+      // The next choice is saved and what was owed after it, while the territory is worked
+      // out: the read that the sentence waits for is put off for a moment.
+      await first.actions.updateActivity('strava:14000000002', { forceClose: true });
+      expect(said()).toBeNull();
+      const before = reads;
+      // The user does not wait for it.
+      expect(await first.actions.retrySaving()).toBe(true);
+      await vi.waitFor(() => expect(said()).not.toBeNull(), { timeout: 10_000 });
+      expect(reads - before).toBe(1);
+      expect(said()).toEqual((await stored()).runs);
+      // And the read that was put off is not made as well.
+      await new Promise((resolve) => setTimeout(resolve, 900));
+      expect(reads - before).toBe(1);
     });
 
     it('not while the page cannot be read again, and reads again by itself until it can', async () => {
@@ -2478,6 +2504,7 @@ describe('two tabs open at once', () => {
       unreadable = false;
       await vi.waitFor(() => expect(said()).not.toBeNull(), { timeout: 10_000 });
       expect(said()).toEqual(['strava:14000000002 full', 'strava:14000000003 excluded full']);
+      expect(onMap).toEqual(['strava:14000000002']);
     });
 
     it('of the page as it is stored, also when nothing was owed and "Try again" is pressed', async () => {
@@ -2485,7 +2512,9 @@ describe('two tabs open at once', () => {
       const said = pageWhenSaid(first);
       expect(first.store.getState().activities).toHaveLength(3);
       expect(await first.actions.retrySaving()).toBe(true);
+      await vi.waitFor(() => expect(said()).not.toBeNull());
       expect(said()).toEqual(['strava:14000000002 full', 'strava:14000000003 full']);
+      expect(onMap).toEqual(['strava:14000000002', 'strava:14000000003']);
     });
   });
 

@@ -915,7 +915,6 @@ function scheduleReload(delayMs: number): void {
       scheduleReload(1500);
       return;
     }
-    reloadWanted = false;
     void reloadFromStorage();
   }, delayMs);
 }
@@ -928,6 +927,9 @@ let rereadMs = 1500;
  * (the read failed, or this tab was at work meanwhile) it is tried again by itself, later.
  */
 async function reloadFromStorage(): Promise<void> {
+  // This read answers every wish for one made up to now. One that comes while it runs (the
+  // other tab stores something more) is for a later read.
+  reloadWanted = false;
   // What the other tab stored was worked out under its settings: go by the same ones.
   adoptSettings();
   const before = changesHere;
@@ -953,12 +955,16 @@ async function reloadFromStorage(): Promise<void> {
     return;
   }
   showStored(stored);
-  if (sayWhenRead) {
+  // Not waited for: with many runs it can take long, and no caller depends on it. The sentence
+  // does: the map and the figures above it are part of what the user sees, and they show a run
+  // that is gone until the territory has been worked out without it. If another read is wanted
+  // by then, that one says it.
+  void refreshTerritory().then(() => {
+    if (!sayWhenRead || reloadWanted) return;
+    if (signatureOf(territoryInputs()) !== territorySignature) return;
     sayWhenRead = false;
     toast(STORAGE_WORKS, 'success');
-  }
-  // Not waited for: with many runs it can take long, and nothing here depends on it.
-  void refreshTerritory();
+  });
 }
 
 function existing(
