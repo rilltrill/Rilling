@@ -3,6 +3,7 @@ import { SegmentBuilder, parseGpx } from './gpx';
 import { decodeText, tooLargeReason } from './sniff';
 import { sportFromLabel } from './sport';
 import { isRecordingTimeMs, keepRecordedTimes } from './times';
+import { tell } from './types';
 import type { ImportSink, ZipArchive, ZipEntry } from './types';
 import { detachString, parseXmlDateTime, parseXmlNumber, walkXml } from './xml';
 import { ZipError } from './zip';
@@ -1194,9 +1195,9 @@ export async function importAppleHealthExport(
     if (scan.cancelled) return;
     workouts = scan.workouts.sort(byStart);
     if (scan.failed) xmlFailure = { name: xml.entry.name, error: scan.error };
-    // Said first: the list of what could not be used is cut after a hundred lines, and a limit
-    // that was reached explains more of what follows than any single file does.
-    for (const reason of limitNotes(scan.leftOut, limits)) sink.skip({ name: EXPORT_NAME, reason });
+    // Said as notes, not as files that were skipped: no file was. (A sink that keeps no notes
+    // gets them first among the skipped lines, where a long list cannot push them out.)
+    for (const text of limitNotes(scan.leftOut, limits)) tell(sink, { name: EXPORT_NAME, text });
   } else if (xml.unreadable) {
     xmlFailure = { name: xml.unreadable.entry.name, error: xml.unreadable.error };
   }

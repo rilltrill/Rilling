@@ -13,7 +13,7 @@ import type {
   WorkerRequest,
   WorkerResult,
 } from './protocol';
-import { MAX_SKIPS_KEPT } from './protocol';
+import { MAX_SKIPS_KEPT, withNotes } from './protocol';
 import { TerritorySession } from './territorySession';
 
 /**
@@ -62,6 +62,10 @@ async function handle(id: number, request: WorkerRequest): Promise<WorkerResult>
           const { summary } = ingestor;
           summary.skippedCount++;
           if (summary.skipped.length < MAX_SKIPS_KEPT) summary.skipped.push(skip);
+        },
+        note: (note) => {
+          const notes = withNotes(ingestor.summary.notes, [note]);
+          if (notes) ingestor.summary.notes = notes;
         },
         progress: (p) => post({ id, type: 'progress', ...p }),
         cancelled: () => cancelled.has(id),

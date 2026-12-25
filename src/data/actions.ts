@@ -18,7 +18,7 @@ import type {
   TerritoryInputRef,
   WorkerRequest,
 } from '../worker/protocol';
-import { MAX_SKIPS_KEPT, MISSING_INPUT, inputSignature } from '../worker/protocol';
+import { MAX_SKIPS_KEPT, MISSING_INPUT, inputSignature, withNotes } from '../worker/protocol';
 import {
   clearAll,
   kvGet,
@@ -938,6 +938,8 @@ function addToTally(tally: IngestTally, part: ImportSummary): void {
   if (part.deleted) sum.deleted = (sum.deleted ?? 0) + part.deleted;
   sum.skipped = [...sum.skipped, ...part.skipped].slice(0, MAX_SKIPS_KEPT);
   sum.skippedCount += part.skippedCount;
+  const notes = withNotes(sum.notes, part.notes);
+  if (notes) sum.notes = notes;
   sum.withoutRoute += part.withoutRoute;
   sum.cancelled ||= part.cancelled;
 }
@@ -1055,6 +1057,13 @@ export function summaryText(summary: ImportSummary): string {
   return parts.length ? parts.join(' · ') : 'Nothing new found';
 }
 
+/** `summaryText`, and a word about notes: they say what was left out, which a toast has no room for. */
+function toastText(summary: ImportSummary): string {
+  const notes = summary.notes?.length ?? 0;
+  if (!notes) return summaryText(summary);
+  return `${summaryText(summary)}. ${notes === 1 ? 'A note' : `${notes} notes`} on what was left out ${notes === 1 ? 'is' : 'are'} under Add runs.`;
+}
+
 export async function importFiles(files: readonly File[]): Promise<void> {
   if (!files.length) return;
   if (isBusy()) {
@@ -1079,8 +1088,11 @@ export async function importFiles(files: readonly File[]): Promise<void> {
   if (!summary) return;
   const nothing = summary.added + summary.replaced === 0;
   toast(
-    summaryText(summary),
-    nothing && (summary.skippedCount || summary.withoutRoute) ? 'error' : 'success',
+    toastText(summary),
+    nothing && (summary.skippedCount || summary.withoutRoute || summary.notes?.length)
+      ? 'error'
+      : 'success',
+    summary.notes?.length ? 9000 : undefined,
   );
   // On a phone the Add sheet covers most of the map. When these files added ground (not: when a
   // banner from an earlier import is still up), step aside and show it; the report of what was

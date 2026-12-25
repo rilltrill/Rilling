@@ -1713,6 +1713,21 @@ describe('importAppleHealthExport: limits that were reached', () => {
     );
   });
 
+  it('hands a limit over as a note, not as a skipped file, to a report that keeps notes', async () => {
+    // No file was skipped: the report must not count one.
+    const notes: { name: string; text: string }[] = [];
+    const rec = await importLimited(
+      fiveRuns(),
+      { workouts: 4 },
+      { note: (note) => void notes.push(note) },
+    );
+    expect(rec.skips).toEqual([]);
+    expect(notes).toHaveLength(1);
+    expect(notes[0]?.name).toBe(EXPORT);
+    expect(notes[0]?.text).toMatch(/^The limit of 4 workouts was reached: 1 more was passed over /);
+    expect(rec.activities).toHaveLength(5);
+  });
+
   /** A workout of exports made before 2019: every point of the route listed in the XML itself. */
   function inlineWorkout(i: number, points: number): string {
     const { start, end } = day(i);

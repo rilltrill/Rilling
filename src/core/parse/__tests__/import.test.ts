@@ -7,7 +7,14 @@ import { importFiles } from '../import';
 import { decodeText, describeUnsupported, gunzip, parseActivityBytes, sniffFormat } from '../sniff';
 import { importStravaExport, isStravaExport } from '../stravaExport';
 import { parseTcx } from '../tcx';
-import type { ImportFile, ImportProgress, ImportSink, ImportSkip, ZipArchive } from '../types';
+import type {
+  ImportFile,
+  ImportNote,
+  ImportProgress,
+  ImportSink,
+  ImportSkip,
+  ZipArchive,
+} from '../types';
 
 // On a busy machine a test here can take many times longer than usual, so the limit on how long
 // a test may run is a generous one. A test that hangs still fails, only later.
@@ -18,10 +25,16 @@ vi.setConfig({ testTimeout: 120_000 });
 // what, in which order things reach the sink, and what is said about the files that are skipped.
 
 vi.mock('../gpx', () => ({
-  // One activity per <trk>, named after it.
+  // One activity per <trk>, named after it. A track whose name begins with "recorded" says when
+  // it was recorded; one whose name begins with "guessed" has a date that is only a stand-in;
+  // any other has none.
   parseGpx: vi.fn((text: string): ParsedActivity[] =>
     [...text.matchAll(/<trk>\s*<name>([^<]*)<\/name>/g)].map((m) => ({
       name: m[1] as string,
+      ...(/^recorded/.test(m[1] as string) ? { startTime: 1_750_000_000_000 } : {}),
+      ...(/^guessed/.test(m[1] as string)
+        ? { startTime: 1_750_000_000_000, startApprox: true }
+        : {}),
       segments: [{ lat: [48.1, 48.2], lng: [11.5, 11.6] }],
     })),
   ),
@@ -512,12 +525,13 @@ describe('importFiles', () => {
       ]);
     });
 
-    describe('a folder of planned routes in a plain ZIP', () => {
+    describe('a folder called "routes" in a plain ZIP', () => {
       const PLANNED = (count: string): string =>
-        `${count} in the folder "routes" left out: in a Strava export that folder holds routes ` +
-        'that were planned, not runs. To import them anyway, choose those files on their own';
+        `${count} in the folder "routes" left out: without recorded times, and in a Strava export ` +
+        'that folder holds routes that were planned, not runs. To import them anyway, choose those ' +
+        'files on their own';
 
-      it('leaves the routes folder out when the archive holds anything else, and says so', async () => {
+      it('leaves what has no recorded times out when the archive holds anything else, and says so', async () => {
         // A Strava export whose activities.csv was taken out: no longer recognised as one.
         const rec = recorder();
         await importFiles(
@@ -541,12 +555,67 @@ describe('importFiles', () => {
           { name: 'export_1.zip', reason: PLANNED('2 files') },
           { name: 'export_1.zip/media/photo.jpg', reason: 'Not a GPX, TCX or FIT file' },
         ]);
-        // The planned routes were not so much as opened, and progress does not count them.
-        expect(vi.mocked(parseGpx).mock.calls.map((c) => c[1])).toEqual(['activities/1.gpx']);
-        expect(rec.progress.filter((p) => p.total === 2).map((p) => p.label)).toEqual([
-          'Reading activities/1.gpx',
-          'Reading media/photo.jpg',
+        // Progress counts every file that is read, that folder's first.
+        expect(
+          rec.progress.filter((p) => p.total === 4).map((p) => `${p.done} ${p.label}`),
+        ).toEqual([
+          '0 Reading routes/Planned_loop.gpx',
+          '1 Reading routes/Another.gpx.gz',
+          '2 Reading activities/1.gpx',
+          '3 Reading media/photo.jpg',
         ]);
+      });
+
+      it('takes a recording for a run, whatever its folder is called', async () => {
+        // Plenty of people keep their real runs in a folder of that name.
+        const rec = recorder();
+        await importFiles(
+          [
+            file(
+              'My GPS.zip',
+              zipSync({
+                'My GPS/readme.txt': strToU8('my runs'),
+                'My GPS/routes/2025-05-03.gpx': strToU8(gpx('recorded on the third')),
+                'My GPS/routes/2025-05-04.gpx.gz': gzipSync(strToU8(gpx('recorded on the fourth'))),
+                'My GPS/routes/idea.gpx': strToU8(gpx('drawn on a map')),
+                // A date that is only a stand-in (the file's own, say) is no recording.
+                'My GPS/routes/undated.gpx': strToU8(gpx('guessed date')),
+                // One recording is enough: the file is taken as it would be on its own.
+                'My GPS/ROUTES/both.gpx': strToU8(gpx('recorded lap', 'and its plan')),
+                'My GPS/routes/notes.txt': strToU8('not a track at all'),
+              }),
+            ),
+          ],
+          rec.sink,
+        );
+        expect(rec.names()).toEqual([
+          'recorded on the third',
+          'recorded on the fourth',
+          'recorded lap',
+          'and its plan',
+        ]);
+        expect(rec.skips).toEqual([
+          { name: 'My GPS.zip', reason: PLANNED('3 files') },
+          { name: 'My GPS.zip/My GPS/readme.txt', reason: 'Not a GPX, TCX or FIT file' },
+        ]);
+      });
+
+      it('says nothing when every file in that folder is a recording', async () => {
+        const rec = recorder();
+        await importFiles(
+          [
+            file(
+              'runs.zip',
+              zipSync({
+                'routes/a.gpx': strToU8(gpx('recorded a')),
+                'other/b.gpx': strToU8(gpx('b')),
+              }),
+            ),
+          ],
+          rec.sink,
+        );
+        expect(rec.names()).toEqual(['recorded a', 'b']);
+        expect(rec.skips).toEqual([]);
       });
 
       it('goes by the folder at any depth and in any letter case, and by nothing else', async () => {
@@ -618,10 +687,32 @@ describe('importFiles', () => {
         expect(rec.skips).toEqual([]);
       });
 
+      it('hands it over as a note, not as a file that was skipped, to a report that keeps notes', async () => {
+        const notes: ImportNote[] = [];
+        const rec = recorder({ note: (note) => void notes.push(note) });
+        await importFiles(
+          [
+            file(
+              'export_1.zip',
+              zipSync({
+                'activities/1.gpx': strToU8(gpx('ran this')),
+                'routes/plan.gpx': strToU8(gpx('plan')),
+                'media/photo.jpg': noise(2000),
+              }),
+            ),
+          ],
+          rec.sink,
+        );
+        expect(notes).toEqual([{ name: 'export_1.zip', text: PLANNED('1 file') }]);
+        expect(rec.skips).toEqual([
+          { name: 'export_1.zip/media/photo.jpg', reason: 'Not a GPX, TCX or FIT file' },
+        ]);
+      });
+
       it('says so before anything about the other files, however many of those there are', async () => {
-        // The report keeps the first hundred lines only. An export with its photos and its other
-        // tables has more files that cannot be used than that: said last, the note about the
-        // routes would never be seen.
+        // A report that keeps no notes apart keeps the first hundred lines only. An export with
+        // its photos and its other tables has more files that cannot be used than that: said
+        // last, the note about the routes would never be seen.
         const members: Record<string, Uint8Array> = {
           'activities/1.gpx': strToU8(gpx('ran this')),
           'routes/plan.gpx': strToU8(gpx('plan')),
@@ -632,6 +723,18 @@ describe('importFiles', () => {
         expect(rec.names()).toEqual(['ran this']);
         expect(rec.skips).toHaveLength(151);
         expect(rec.skips[0]).toEqual({ name: 'export_1.zip', reason: PLANNED('1 file') });
+      });
+
+      it('leaves a file in that folder out when it cannot be read at all', async () => {
+        const rec = recorder();
+        const archive = zipSync({
+          'run.gpx': strToU8(gpx('run')),
+          'routes/broken.gpx.gz': gzipSync(strToU8(gpx('recorded but damaged'))).slice(0, 40),
+          'routes/huge.bin': noise(1_200_000),
+        });
+        await importFiles([file('odd.zip', archive)], rec.sink);
+        expect(rec.names()).toEqual(['run']);
+        expect(rec.skips).toEqual([{ name: 'odd.zip', reason: PLANNED('2 files') }]);
       });
 
       it('has said so already when the import is stopped, and reads no further', async () => {
@@ -660,7 +763,37 @@ describe('importFiles', () => {
           rec.sink,
         );
         expect(rec.skips).toEqual([{ name: 'stopped.zip', reason: PLANNED('1 file') }]);
-        expect(vi.mocked(parseGpx).mock.calls.map((c) => c[1])).toEqual(['a.gpx']);
+        expect(vi.mocked(parseGpx).mock.calls.map((c) => c[1])).toEqual([
+          'routes/plan.gpx',
+          'a.gpx',
+        ]);
+      });
+
+      it('stops in the middle of that folder too, and then says nothing about it', async () => {
+        let cancelled = false;
+        const taken: (string | undefined)[] = [];
+        const rec = recorder({
+          activity(parsed) {
+            taken.push(parsed.name);
+            cancelled = true;
+          },
+          cancelled: () => cancelled,
+        });
+        await importFiles(
+          [
+            file(
+              'stopped.zip',
+              zipSync({
+                'a.gpx': strToU8(gpx('a')),
+                'routes/1.gpx': strToU8(gpx('recorded one')),
+                'routes/2.gpx': strToU8(gpx('plan')),
+              }),
+            ),
+          ],
+          rec.sink,
+        );
+        expect(taken).toEqual(['recorded one']);
+        expect(rec.skips).toEqual([]);
       });
     });
 

@@ -9,7 +9,7 @@ import type {
   Sport,
   Territory,
 } from '../core/types';
-import type { ImportFile, ImportSkip } from '../core/parse/types';
+import type { ImportFile, ImportNote, ImportSkip } from '../core/parse/types';
 import type { TerritoryInput } from '../core/geo/territory';
 
 /** What the worker needs to know about a stored activity to merge new arrivals correctly. */
@@ -100,6 +100,22 @@ export interface IngestedActivity {
 
 /** How many skipped files an import report lists by name. */
 export const MAX_SKIPS_KEPT = 100;
+/** How many notes an import report keeps. Each is about a whole file or archive, so few arise. */
+export const MAX_NOTES_KEPT = 20;
+
+/** Adds notes to those a report holds already: none twice, and no more than it keeps. */
+export function withNotes(
+  held: readonly ImportNote[] | undefined,
+  more: readonly ImportNote[] | undefined,
+): ImportNote[] | undefined {
+  if (!more?.length) return held ? [...held] : undefined;
+  const notes = held ? [...held] : [];
+  for (const note of more) {
+    if (notes.length >= MAX_NOTES_KEPT) break;
+    if (!notes.some((n) => n.name === note.name && n.text === note.text)) notes.push(note);
+  }
+  return notes;
+}
 
 export interface ImportSummary {
   added: number;
@@ -116,6 +132,11 @@ export interface ImportSummary {
   skipped: ImportSkip[];
   /** How many could not be used in all, including those `skipped` no longer lists. */
   skippedCount: number;
+  /**
+   * What the report has to say besides: a limit that cut the import short, a folder left out on
+   * purpose. Not files that were skipped, so not counted with them, and not cut off with them.
+   */
+  notes?: ImportNote[];
   /** Activities that had no usable GPS route (treadmill runs and the like). */
   withoutRoute: number;
   cancelled: boolean;

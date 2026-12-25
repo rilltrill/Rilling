@@ -1,3 +1,4 @@
+import type { ParsedActivity } from '../types';
 import { importAppleHealthExport, isAppleHealthExport } from './appleHealth';
 import {
   MAX_UNPACKED_BYTES,
@@ -9,6 +10,7 @@ import {
 } from './sniff';
 import type { ParsedFile } from './sniff';
 import { importStravaExport, isStravaExport } from './stravaExport';
+import { tell } from './types';
 import type { ImportFile, ImportSink, ZipArchive, ZipEntry } from './types';
 import { ZipError, openZip } from './zip';
 
@@ -67,6 +69,11 @@ function isSystemClutter(path: string): boolean {
  * builder. Nobody ran those, and a planned loop imported as a run would claim ground that was
  * never covered. The Strava importer never opens that folder; an export that is not recognised as
  * one (its activities.csv was taken out, say) must not get them in through the back door.
+ *
+ * A planned route carries no recorded times, and that is what it is known by here: plenty of
+ * people keep their real recordings in a folder of this name, and those are runs wherever they
+ * are filed. (A planner that writes a made-up schedule into its file cannot be told from a watch;
+ * Strava's does not.)
  */
 const PLANNED_ROUTES_FOLDER = 'routes';
 
@@ -80,13 +87,19 @@ function isInRoutesFolder(path: string): boolean {
   return false;
 }
 
-/** What the report says about the routes folder of a plain ZIP that was passed over. */
-function plannedRoutesReason(count: number): string {
+/** What the report says about the files in the routes folder of a plain ZIP that were left out. */
+function plannedRoutesNote(count: number): string {
   const files = count === 1 ? '1 file' : `${count.toLocaleString('en')} files`;
   return (
-    `${files} in the folder "routes" left out: in a Strava export that folder holds routes ` +
-    'that were planned, not runs. To import them anyway, choose those files on their own'
+    `${files} in the folder "routes" left out: without recorded times, and in a Strava export ` +
+    'that folder holds routes that were planned, not runs. To import them anyway, choose those ' +
+    'files on their own'
   );
+}
+
+/** True for something that was recorded as it happened: it says when, and not as a guess. */
+function isRecording(activity: ParsedActivity): boolean {
+  return activity.startTime !== undefined && activity.startApprox !== true;
 }
 
 /** Hands the outcome of parsing one file to the sink: its activities, or the reason it has none. */
@@ -114,36 +127,34 @@ async function peek(zip: ZipArchive, entry: ZipEntry, wanted: number): Promise<U
   return head.subarray(0, length);
 }
 
-async function importZipMember(
-  zip: ZipArchive,
-  entry: ZipEntry,
-  name: string,
-  sink: ImportSink,
-): Promise<void> {
+/** What one member of a plain ZIP holds: its activities, or the reason it has none. */
+async function parseZipMember(zip: ZipArchive, entry: ZipEntry): Promise<ParsedFile> {
   if (entry.uncompressedSize > PEEK_THRESHOLD_BYTES) {
     const head = await peek(zip, entry, SNIFF_BYTES);
     const format = sniffFormat(head);
     if (format === 'unknown' || format === 'zip') {
-      sink.skip({ name, reason: describeUnsupported(head) });
-      return;
+      return { activities: [], reason: describeUnsupported(head) };
     }
     if (entry.uncompressedSize > MAX_MEMBER_BYTES) {
-      sink.skip({ name, reason: tooLargeReason(entry.uncompressedSize, MAX_MEMBER_BYTES) });
-      return;
+      return {
+        activities: [],
+        reason: tooLargeReason(entry.uncompressedSize, MAX_MEMBER_BYTES),
+      };
     }
   }
-  await deliver(parseActivityBytes(await zip.read(entry), entry.name), name, sink);
+  return parseActivityBytes(await zip.read(entry), entry.name);
 }
 
 /**
  * A ZIP that is neither of the known exports: import whatever activity files are in it.
  *
- * Files in a folder called "routes" are passed over, and the report says how many (see
- * PLANNED_ROUTES_FOLDER), unless the archive holds nothing else: someone who zips a folder of
- * that name on its own means the files in it.
+ * Of the files in a folder called "routes" only recordings are imported; the rest is left out,
+ * and the report says how many (see PLANNED_ROUTES_FOLDER). Unless the archive holds nothing
+ * else: someone who zips a folder of that name on its own means the files in it.
  *
- * The report says so before anything about the other files: it keeps only so many lines, and an
- * export full of photos and tables (none of which can be used) would fill them all first.
+ * That folder is read first, and what was left out is said before anything about the other
+ * files: a report that keeps no notes apart keeps only so many lines, and an export full of
+ * photos and tables (none of which can be used) would fill them all first.
  */
 async function importPlainZip(zipName: string, zip: ZipArchive, sink: ImportSink): Promise<void> {
   const files = zip.entries.filter((entry) => !entry.isDirectory && !isSystemClutter(entry.name));
@@ -151,18 +162,37 @@ async function importPlainZip(zipName: string, zip: ZipArchive, sink: ImportSink
     sink.skip({ name: zipName, reason: 'This ZIP archive contains no files' });
     return;
   }
+  const inRoutes = files.filter((entry) => isInRoutesFolder(entry.name));
   const others = files.filter((entry) => !isInRoutesFolder(entry.name));
+  /** With nothing else in the archive, that folder's files are members like any other. */
+  const sifted = others.length > 0 ? inRoutes : [];
   const members = others.length > 0 ? others : files;
-  const planned = files.length - members.length;
-  if (planned > 0 && !isCancelled(sink)) {
-    sink.skip({ name: zipName, reason: plannedRoutesReason(planned) });
+  const total = sifted.length + members.length;
+  let done = 0;
+
+  let leftOut = 0;
+  for (const entry of sifted) {
+    if (isCancelled(sink)) return;
+    sink.progress({ label: `Reading ${entry.name}`, done: done++, total });
+    let found: ParsedFile | undefined;
+    try {
+      found = await parseZipMember(zip, entry);
+    } catch {
+      // Unreadable: left out with the rest. What is left out of this folder is not listed.
+    }
+    if (found?.activities.some(isRecording)) await deliver(found, `${zipName}/${entry.name}`, sink);
+    else leftOut++;
   }
-  for (const [index, entry] of members.entries()) {
+  if (leftOut > 0 && !isCancelled(sink)) {
+    tell(sink, { name: zipName, text: plannedRoutesNote(leftOut) });
+  }
+
+  for (const entry of members) {
     if (isCancelled(sink)) return;
     const name = `${zipName}/${entry.name}`;
-    sink.progress({ label: `Reading ${entry.name}`, done: index, total: members.length });
+    sink.progress({ label: `Reading ${entry.name}`, done: done++, total });
     try {
-      await importZipMember(zip, entry, name, sink);
+      await deliver(await parseZipMember(zip, entry), name, sink);
     } catch (err) {
       // One unreadable member (encrypted, exotic compression, damaged) must not cost the others.
       sink.skip({ name, reason: failureReason(err) });

@@ -21,6 +21,18 @@ export interface ImportSkip {
   reason: string;
 }
 
+/**
+ * Something the report has to say that is not one unusable file: a limit that cut the import
+ * short, a folder that was left out on purpose. Kept apart from the skipped files, so that it is
+ * neither counted as one nor pushed out of the report by a long list of them.
+ */
+export interface ImportNote {
+  /** The file or archive the note is about. */
+  name: string;
+  /** Shown to the user as-is. */
+  text: string;
+}
+
 export interface ImportProgress {
   /** What is happening, e.g. "Reading export.zip". Shown to the user as-is. */
   label: string;
@@ -34,9 +46,17 @@ export interface ImportSink {
   /** Called once per activity found. If it returns a promise the importer awaits it. */
   activity(parsed: ParsedActivity, source: SourceKind): void | Promise<void>;
   skip(skip: ImportSkip): void;
+  /** See `ImportNote`. A sink without a place for notes gets them through `skip` (see `tell`). */
+  note?(note: ImportNote): void;
   progress(progress: ImportProgress): void;
   /** Importers should poll this between files and stop quietly when it returns true. */
   cancelled?(): boolean;
+}
+
+/** Hands a note to the sink, as a line among the skipped files when it keeps no notes. */
+export function tell(sink: ImportSink, note: ImportNote): void {
+  if (sink.note) sink.note(note);
+  else sink.skip({ name: note.name, reason: note.text });
 }
 
 /** One member of a ZIP archive, as listed in its central directory. */

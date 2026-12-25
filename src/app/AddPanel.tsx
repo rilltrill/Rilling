@@ -38,6 +38,11 @@ function ImportReport() {
           territory and are left out.
         </p>
       )}
+      {summary.notes?.map((note, i) => (
+        <p className="note" key={i}>
+          <span className="skipped-name">{note.name}</span> {note.text}.
+        </p>
+      ))}
       {summary.skippedCount > 0 && (
         <details className="more">
           <summary>
