@@ -386,21 +386,40 @@ async function adoptStored(): Promise<boolean> {
       }
       const choice = meanwhile.choices.get(mine.id);
       const same = byId.get(mine.id);
+      // What the page's copy carries and the user did not choose by hand came with a backup. A
+      // backup gives its choices to a run about which nothing was decided here, and to no other
+      // (see `restoreBackup`): so they hold for a stored run that has no note, under its own
+      // name or the page copy's, and carries no choice itself.
+      const brought = decisionOf(mine);
+      const undecided = (storedCopy: Activity) =>
+        !(storedCopy.id in before) &&
+        !(mine.id in before) &&
+        !Object.keys(decisionOf(storedCopy)).length;
       let next: Activity;
       if (same && mine.cachedAt !== undefined && same.cachedAt !== undefined) {
         // A synced run fetched afresh: the new copy, as a sync would have refreshed it in place.
         next = { ...withChoicesOf(mine, same), importedAt: same.importedAt };
+        if (undecided(same)) next = withAdded(next, brought);
       } else {
         const decision = mergeDecision(lite, known);
         if (decision.action === 'skip') {
-          // The stored copy is as good and stays. Only what the user chose about the run on the
-          // page is taken over from here.
+          // The stored copy is as good and stays. Taken over from the page are what the user
+          // chose about the run by hand, and what a backup says about a run nobody decided about.
           const kept = byId.get(decision.existingId);
-          if (!kept || !choice) continue;
-          next = kept;
+          if (!kept) continue;
+          const takes = kept.id === mine.id && Object.keys(brought).length > 0 && undecided(kept);
+          if (!takes && !choice) continue;
+          next = takes ? withAdded(kept, brought) : kept;
         } else if (decision.action === 'replace') {
           const old = byId.get(decision.existingId);
-          next = old ? withChoicesOf(mine, old) : mine;
+          if (!old) next = mine;
+          else if (undecided(old)) next = withAdded(withChoicesOf(mine, old), brought);
+          else {
+            next = withChoicesOf(mine, old);
+            // What was decided about the stored copy goes with the run to its new name, also
+            // when it was to take a choice back (noted as that below, see `agreeing`).
+            if (!(mine.id in notes)) notes[mine.id] = {};
+          }
           if (old && old.id !== mine.id) {
             byId.delete(old.id);
             loops.delete(old.id);
@@ -461,8 +480,9 @@ async function adoptStored(): Promise<boolean> {
 /**
  * The notes of this session laid over the stored ones. What the user decided here by hand is
  * the newer word. What merely came with a backup file gives way to what is stored, as at any
- * restore. And a deletion noted before is not overruled by a choice: only by the run itself, put
- * back on the page on purpose (see `agreeing`).
+ * restore, and holds where nothing is stored about the run (for the run itself, see `brought`
+ * in `adoptStored`). And a deletion noted before is not overruled by a choice: only by the run
+ * itself, put back on the page on purpose (see `agreeing`).
  */
 function notesOver(before: Readonly<Record<string, Decision>>): Record<string, Decision> {
   const out = { ...before };
@@ -746,7 +766,11 @@ function saveDecision(activity: Activity): void {
 }
 
 function withDecision(activity: Activity): Activity {
-  const d = decisions[activity.id];
+  return withAdded(activity, decisions[activity.id]);
+}
+
+/** `activity` with these choices added to those it carries itself. */
+function withAdded(activity: Activity, d: Decision | undefined): Activity {
   if (!d) return activity;
   const next = { ...activity };
   if (d.excluded) next.excluded = true;
