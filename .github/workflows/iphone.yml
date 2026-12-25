@@ -134,7 +134,18 @@ jobs:
         run: |
           brew install xcodegen > /dev/null 2>&1 || brew install xcodegen
           xcodegen --spec ios/SmokeTest/project.yml --project ios/SmokeTest > /dev/null
-          rm -rf /tmp/rilling-smoke
+          # The test asks for pictures by leaving notes in this folder; they are taken here,
+          # from outside the Simulator, so that a slow screenshot cannot fail the test.
+          rm -rf /tmp/rilling-smoke && mkdir -p /tmp/rilling-smoke
+          ( while true; do
+              for note in /tmp/rilling-smoke/want-*; do
+                [ -e "$note" ] || continue
+                xcrun simctl io "$UDID" screenshot "/tmp/rilling-smoke/${note##*/want-}.png" > /dev/null 2>&1 || true
+                rm -f "$note"
+              done
+              sleep 0.3
+            done ) &
+          photographer=$!
           xcodebuild test \
             -project ios/SmokeTest/SmokeTest.xcodeproj \
             -scheme SmokeTest \
@@ -142,6 +153,7 @@ jobs:
             -derivedDataPath build-smoke \
             CODE_SIGN_IDENTITY=- \
             > smoke.log 2>&1 && passed=yes || passed=no
+          kill "$photographer" 2> /dev/null || true
           grep -E 'SMOKE:|Test Case|error:|XCTAssert|failed|TEST SUCCEEDED|TEST FAILED' smoke.log | cut -c1-600 | head -60
           if [ "$passed" = no ]; then
             echo "----- the end of the test log -----"

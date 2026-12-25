@@ -143,14 +143,26 @@ final class SmokeTest: XCTestCase {
         element.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
     }
 
-    /// Saves a picture of the screen where the build machine can pick it up. (Programs in the
-    /// Simulator see the Mac's own disk.)
+    /// Asks the build machine for a picture of the screen: leaves a note in a folder both can
+    /// see (programs in the Simulator see the Mac's own disk), and waits until the machine has
+    /// taken the picture and removed the note. A picture that cannot be taken is not a fault of
+    /// the app, so nothing here can fail the test. (XCTest's own screenshot can: it times out.)
     private func picture(_ name: String) {
         let folder = ProcessInfo.processInfo.environment["SMOKE_OUT"] ?? "/tmp/rilling-smoke"
-        try? FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
-        let png = XCUIScreen.main.screenshot().pngRepresentation
-        if !FileManager.default.createFile(atPath: "\(folder)/\(name).png", contents: png) {
-            print("SMOKE: (could not save the picture \(name))")
+        let files = FileManager.default
+        try? files.createDirectory(atPath: folder, withIntermediateDirectories: true)
+        let note = "\(folder)/want-\(name)"
+        guard files.createFile(atPath: note, contents: nil) else {
+            print("SMOKE: (could not ask for the picture \(name))")
+            return
+        }
+        let deadline = Date().addingTimeInterval(20)
+        while files.fileExists(atPath: note), Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.25)
+        }
+        if files.fileExists(atPath: note) {
+            try? files.removeItem(atPath: note)
+            print("SMOKE: (no picture \(name): nobody took it)")
         }
     }
 
