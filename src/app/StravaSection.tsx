@@ -47,6 +47,10 @@ function CopyField({ label, value }: { label: string; value: string }) {
  */
 function PasteCode({ waiting }: { waiting: boolean }) {
   const [code, setCode] = useState('');
+  // In the iPhone app Strava's page opens in Safari and comes back by opening the app; no code
+  // is shown anywhere. What can be pasted is the address Safari stopped on, should that fail.
+  const native = isNative();
+  const what = native ? 'Address of the page Safari stopped on' : 'Sign-in code or link';
   const form = (
     <form
       className="inline-form"
@@ -59,20 +63,17 @@ function PasteCode({ waiting }: { waiting: boolean }) {
         type="text"
         value={code}
         onChange={(e) => setCode(e.target.value)}
-        placeholder="Sign-in code or link"
-        aria-label="Sign-in code or link"
+        placeholder={native ? 'Address of that page' : what}
+        aria-label={what}
         autoCapitalize="off"
         autoCorrect="off"
         spellCheck={false}
       />
       <button className="btn" type="submit" disabled={!code.trim()}>
-        Use code
+        {native ? 'Use address' : 'Use code'}
       </button>
     </form>
   );
-  // In the iPhone app Strava's page opens in Safari and comes back by opening the app; no code
-  // is shown anywhere. What can be pasted is the address Safari stopped on, should that fail.
-  const native = isNative();
   if (waiting) {
     return (
       <div className="note">

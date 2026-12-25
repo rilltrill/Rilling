@@ -295,11 +295,20 @@ test("Strava's sign-in comes back through the app's own address", async ({ page 
   await expect(page.getByText('localhost', { exact: true }).first()).toBeVisible();
   await page.getByLabel('Client ID').fill('123456');
   await page.getByLabel('Client Secret').fill('0123456789abcdef0123456789abcdef01234567');
+  // The app speaks of the iPhone, not of a browser.
+  await expect(page.getByText('The keys are saved on this iPhone only')).toBeVisible();
   await page.getByRole('button', { name: 'Connect with Strava' }).click();
 
   await expect.poll(() => asked.length).toBe(1);
   expect(asked[0]!.searchParams.get('redirect_uri')).toBe('rilling://localhost/strava');
   const state = asked[0]!.searchParams.get('state')!;
+  // While Safari shows Strava's page, the app says how the way back works here: no code is
+  // shown anywhere in the app's sign-in.
+  const waitingNote = page.locator('.note', { hasText: 'Waiting for Strava.' });
+  await expect(waitingNote).toContainText('brings you back here by itself');
+  await expect(waitingNote).not.toContainText('showed you a code');
+  await expect(waitingNote.getByLabel('Address of the page Safari stopped on')).toBeVisible();
+  await expect(waitingNote.getByRole('button', { name: 'Use address' })).toBeDisabled();
 
   // A link from somewhere else, with somebody else's code, opens the app: nothing happens.
   await openWithAddress(
