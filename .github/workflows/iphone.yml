@@ -175,10 +175,20 @@ jobs:
           }
           ui_test && passed=yes || passed=no
           # A slow cloud Mac sometimes does not get the app started in time ("Failed to launch"),
-          # before the test has touched anything. That says nothing about the app, and nothing
-          # has changed yet, so the test is run once more. Any later failure counts as it is.
-          if [ "$passed" = no ] && grep -q 'Failed to launch' smoke.log && ! grep -q 'SMOKE: the page is up' smoke.log; then
-            echo "::warning::The Simulator did not start the app in time; running the UI test once more"
+          # or its accessibility service, through which the test sees and taps the screen, does
+          # not answer (kAXErrorIPCTimeout) while the first page is still up. Either says nothing
+          # about the app, and nothing has been decided in it yet (Apple's permission sheet has
+          # not been answered), so the test is run once more. Any later failure counts as it is.
+          again=
+          if [ "$passed" = no ]; then
+            if grep -q 'Failed to launch' smoke.log && ! grep -q 'SMOKE: the page is up' smoke.log; then
+              again='The Simulator did not start the app in time'
+            elif grep -q 'kAXErrorIPCTimeout' smoke.log && ! grep -q 'SMOKE: the permission sheet is up' smoke.log; then
+              again='The accessibility service of the Simulator did not answer the test'
+            fi
+          fi
+          if [ -n "$again" ]; then
+            echo "::warning::$again; running the UI test once more"
             cp smoke.log smoke-first-try.log
             xcrun simctl terminate "$UDID" "$BUNDLE_ID" > /dev/null 2>&1 || true
             sleep 20
