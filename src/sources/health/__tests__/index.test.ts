@@ -22,8 +22,11 @@ const SOON = { timeout: 60_000, interval: 20 };
  *  - A read that fails or is stopped half-way carries on from where it got to.
  *  - A workout that came in through an export file earlier is recognised: one run, not two.
  *  - A run deleted here is not brought back, except by "Read everything again".
- *  - A workout that is in Health before its route is picked up once the route has arrived.
- *  - One route that cannot be read does not stand in the way of the workouts behind it.
+ *  - A workout that is in Health before its route is picked up once the route has arrived,
+ *    whatever its sport and however long ago it was recorded.
+ *  - One route that cannot be read does not stand in the way of the workouts behind it; when
+ *    Health cannot hand over most routes of a page, nothing of that page is kept.
+ *  - No workout drops off the waiting list in silence.
  *  - The bookmark never gets ahead of what the app has safely stored.
  *  - Nothing of this happens outside the iPhone app.
  */
@@ -235,6 +238,8 @@ let native = true;
 /** What the app registered for coming back to the front. */
 let onResume: (() => void) | null = null;
 let onVisible: (() => void) | null = null;
+/** Set to make "the territory is worked out" never come true for the Health reader. */
+let territoryNeverSettles = false;
 
 const KEY = 'rilling.health.v1';
 const stored = () => JSON.parse(localStorage.getItem(KEY) ?? '{}') as Record<string, unknown>;
@@ -265,12 +270,22 @@ async function openApp(): Promise<void> {
       },
     },
   }));
+  let settled: () => Promise<void> = async () => undefined;
+  vi.doMock('../../../data/actions', async (original) => {
+    const real = await original<Actions>();
+    settled = real.territorySettled;
+    return {
+      ...real,
+      territorySettled: () =>
+        territoryNeverSettles ? new Promise<void>(() => undefined) : real.territorySettled(),
+    };
+  });
   await startEngine();
   store = await import('../../../data/store');
   actions = await import('../../../data/actions');
   source = await import('../index');
   await actions.init();
-  await actions.territorySettled();
+  await settled();
   expect(store.getState().storageError).toBeNull();
   await source.initHealth();
 }
@@ -278,6 +293,7 @@ async function openApp(): Promise<void> {
 beforeEach(async () => {
   serial = 0;
   native = true;
+  territoryNeverSettles = false;
   health = new PretendHealth();
   vi.stubGlobal('indexedDB', new IDBFactory());
   vi.stubGlobal('localStorage', new MemoryStorage());
@@ -293,12 +309,19 @@ beforeEach(async () => {
   await openApp();
 });
 
-afterEach(() => {
+afterEach(async () => {
+  // A read the test did not wait for (one the app started by itself, of which the test only
+  // awaited the runs) must be over before the next test puts its own storage in place: it would
+  // write its bookmark there.
+  await vi
+    .waitFor(() => expect(store.getState().health.checking).toBe(false), SOON)
+    .catch(() => undefined);
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.doUnmock('../plugin');
   vi.doUnmock('../../../data/platform');
   vi.doUnmock('@capacitor/app');
+  vi.doUnmock('../../../data/actions');
 });
 
 /** A history of `runs` outdoor runs with other sessions in between: 3 entries per run. */
@@ -880,8 +903,8 @@ describe('a workout that is in Health before its route', () => {
     health.saved = [justFinished().saved];
     await source.connectHealth();
     expect(ids()).toEqual([]);
-    expect(toasts().at(-1)).toMatch(
-      /nothing new yet\. One recent workout has no route in Health so far/,
+    expect(toasts().at(-1)).toBe(
+      'Apple Health: nothing new yet, but one workout has no route in Health so far. Rilling asks again at the next read.',
     );
     // Not "Health showed no workouts", and not a run "without a GPS route".
     expect(store.getState().importReport).toBeNull();
@@ -944,6 +967,294 @@ describe('a workout that is in Health before its route', () => {
     await source.connectHealth();
     expect(store.getState().health.waiting).toBe(0);
   });
+
+  it('waits for the route of a workout of another sport too, without a word', async () => {
+    // A ski tour that ended half an hour ago: Health has the workout, the watch still the route.
+    const start = Date.now() - 50 * 60_000;
+    const tour = outdoorRun(0, {
+      type: 'HKWorkoutActivityTypeCrossCountrySkiing',
+      start,
+      end: start + 20 * 60_000,
+    });
+    const route = tour.route;
+    tour.route = null;
+    health.saved = [outdoorRun(1), tour];
+    await source.connectHealth();
+    expect(ids()).toEqual([idOf(health.saved[0]!)]);
+    expect((stored().waiting as HealthWorkout[]).map((w) => w.id)).toEqual([tour.workout.id]);
+    // Not spoken of: most sessions of other kinds never have a route.
+    expect(store.getState().health).toMatchObject({ waiting: 0, unreadable: 0, outdoor: 1 });
+    expect(store.getState().importReport?.summary).toMatchObject({ added: 1, withoutRoute: 0 });
+
+    tour.route = route;
+    await source.checkHealth({ quiet: true });
+    expect(ids()).toContain(idOf(tour));
+    expect(store.getState().activities.find((a) => a.id === idOf(tour))?.sport).toBe('other');
+    expect(stored().waiting).toEqual([]);
+  });
+
+  it('gives a session of another sport up without a word when no route comes', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const start = Date.now() - 50 * 60_000;
+      const yoga = session(0, 'HKWorkoutActivityTypeYoga', { start, end: start + 30 * 60_000 });
+      health.saved = [yoga];
+      await source.connectHealth();
+      expect(stored().waiting).toHaveLength(1);
+      expect(toasts().at(-1)).toBe('Apple Health: nothing new.');
+
+      vi.setSystemTime(Date.now() + 4 * DAY);
+      health.calls = [];
+      await source.checkHealth();
+      expect(health.count('route')).toBe(1);
+      expect(stored().waiting).toEqual([]);
+      expect(store.getState().importReport).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('never asks a route for an indoor session, and never waits for one', async () => {
+    const start = Date.now() - 50 * 60_000;
+    health.saved = [
+      session(0, 'HKWorkoutActivityTypeRunning', { start, end: start + 30 * 60_000, indoor: true }),
+    ];
+    await source.connectHealth();
+    expect(health.count('route')).toBe(0);
+    expect(stored().waiting).toEqual([]);
+  });
+
+  describe('when it reaches Health long after it was recorded', () => {
+    /** A run from weeks ago that Health lists only now, its route held back until `arrive()`. */
+    function handedOverLate(n: number): { saved: Saved; arrive(): void } {
+      const saved = outdoorRun(n);
+      const route = saved.route;
+      saved.route = null;
+      return { saved, arrive: () => (saved.route = route) };
+    }
+
+    it('waits for its route all the same: Health has only just got it', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        health.saved = history(1);
+        await source.connectHealth();
+        // A watch that was away from the iPhone hands everything over at once: the workout
+        // first, its route a moment later.
+        const old = handedOverLate(30);
+        health.saved.push(old.saved);
+        store.setState({ importReport: null, toasts: [] });
+        await source.checkHealth({ quiet: true });
+        expect(ids()).toHaveLength(1);
+        expect(store.getState().health.waiting).toBe(1);
+        expect(store.getState().importReport).toBeNull();
+        expect(toasts()).toEqual([]);
+
+        // Two days on it still asks: the three days count from when it was first listed.
+        vi.setSystemTime(Date.now() + 2 * DAY);
+        await source.checkHealth({ quiet: true });
+        expect(store.getState().health.waiting).toBe(1);
+
+        old.arrive();
+        await source.checkHealth({ quiet: true });
+        expect(ids()).toContain(idOf(old.saved));
+        expect(store.getState().health.waiting).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('files it as a run without a route three days after it was first listed', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        health.saved = history(1);
+        await source.connectHealth();
+        health.saved.push(handedOverLate(30).saved);
+        await source.checkHealth({ quiet: true });
+        vi.setSystemTime(Date.now() + 2 * DAY);
+        await source.checkHealth({ quiet: true });
+        expect(store.getState().health.waiting).toBe(1);
+
+        store.setState({ importReport: null });
+        vi.setSystemTime(Date.now() + 2 * DAY);
+        await source.checkHealth({ quiet: true });
+        expect(store.getState().health.waiting).toBe(0);
+        expect(store.getState().importReport?.summary).toMatchObject({ withoutRoute: 1 });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('does not wait for the old workouts of a history it reads for the first time', async () => {
+      // Part of a history, not something that has just arrived: no route means none.
+      health.saved = [outdoorRun(0), handedOverLate(1).saved];
+      await source.connectHealth();
+      expect(stored().waiting).toEqual([]);
+      expect(store.getState().importReport?.summary).toMatchObject({ added: 1, withoutRoute: 1 });
+
+      // Nor when that first read is picked up again after "Read everything again".
+      await source.rereadHealth();
+      expect(stored().waiting).toEqual([]);
+    });
+  });
+});
+
+describe('a waiting list that is full', () => {
+  /** `count` runs from weeks ago that reach Health now, none with its route yet. */
+  function lateRuns(count: number): { saved: Saved[]; arrive(): void } {
+    const saved = Array.from({ length: count }, (_, n) => outdoorRun(2 + n));
+    const routes = saved.map((run) => run.route);
+    for (const run of saved) run.route = null;
+    return { saved, arrive: () => saved.forEach((run, n) => (run.route = routes[n]!)) };
+  }
+
+  beforeEach(async () => {
+    health.saved = history(1);
+    await source.connectHealth();
+    store.setState({ importReport: null, toasts: [] });
+  });
+
+  it('hands the oldest on as runs without a route: none drops off in silence', async () => {
+    const late = lateRuns(70);
+    health.saved.push(...late.saved);
+    await source.checkHealth({ quiet: true });
+
+    const waiting = stored().waiting as HealthWorkout[];
+    expect(waiting.map((w) => w.id)).toEqual(late.saved.slice(10).map((run) => run.workout.id));
+    // The ten that gave way are counted, and the bookmark may move past them.
+    expect(store.getState().importReport?.summary).toMatchObject({ added: 0, withoutRoute: 10 });
+    expect(stored()).toMatchObject({ anchor: 'at-73', seen: 73, outdoor: 71, withRoute: 1 });
+    expect(store.getState().health.waiting).toBe(60);
+
+    // The sixty that wait come in when their routes do.
+    late.arrive();
+    await source.checkHealth({ quiet: true });
+    expect(ids()).toHaveLength(61);
+    expect(stored().waiting).toEqual([]);
+    expect(store.getState().health).toMatchObject({ withRoute: 61, waiting: 0 });
+  });
+
+  it('lets sessions of other kinds give way first', async () => {
+    const late = lateRuns(58);
+    const sessions = Array.from({ length: 6 }, (_, n) =>
+      session(2 + n, 'HKWorkoutActivityTypeYoga'),
+    );
+    // The sessions are listed last: by age alone, four runs would have to go.
+    health.saved.push(...late.saved, ...sessions);
+    await source.checkHealth({ quiet: true });
+
+    const waiting = stored().waiting as HealthWorkout[];
+    expect(waiting).toHaveLength(60);
+    expect(waiting.filter((w) => w.id.startsWith('RUN-'))).toHaveLength(58);
+    // Four sessions gave way, which is nothing to report.
+    expect(store.getState().importReport).toBeNull();
+    expect(store.getState().health.waiting).toBe(58);
+  });
+});
+
+describe('when Health cannot hand over its routes', () => {
+  const failAll = (some: Saved[]) => {
+    for (const entry of some) health.failing.set(entry.workout.id, new Error('database busy'));
+  };
+
+  beforeEach(() => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+  });
+
+  it('ends the read as failed and keeps nothing of the page, instead of writing its workouts off', async () => {
+    health.saved = history(10);
+    failAll(health.saved);
+    await source.connectHealth();
+    expect(store.getState().health.error).toMatch(/could not hand over the routes/);
+    expect(toasts().at(-1)).toMatch(/could not hand over the routes/);
+    expect(ids()).toEqual([]);
+    expect(stored().anchor).toBeUndefined();
+    expect(stored().lastCheckAt).toBeUndefined();
+    expect(stored()).toMatchObject({ seen: 0, waiting: [], trouble: 1 });
+
+    // Health is well again: the same page is read once more, and everything is there.
+    health.failing.clear();
+    await source.checkHealth();
+    expect(store.getState().health.error).toBeNull();
+    expect(ids()).toHaveLength(10);
+    expect(stored().trouble).toBeUndefined();
+    expect(stored().waiting).toEqual([]);
+  });
+
+  it('keeps the pages before the troubled one', async () => {
+    health.saved = history(20);
+    failAll(health.saved.slice(40));
+    await source.connectHealth();
+    expect(store.getState().health.error).toMatch(/could not hand over the routes/);
+    expect(stored()).toMatchObject({ anchor: 'at-40', seen: 40, waiting: [] });
+    expect(ids()).toHaveLength(14);
+    expect(area()).toBeGreaterThan(0);
+  });
+
+  it('leaves Health alone for a while afterwards', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      health.saved = history(10);
+      failAll(health.saved);
+      await source.connectHealth();
+      health.calls = [];
+      vi.setSystemTime(Date.now() + 60_000);
+      onResume!();
+      await Promise.resolve();
+      expect(health.calls).toEqual([]);
+      health.failing.clear();
+      vi.setSystemTime(Date.now() + 5 * 60_000);
+      onResume!();
+      await vi.waitFor(() => expect(ids()).toHaveLength(10), SOON);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('after three such reads takes the workouts one by one: routes that never read must not keep the rest out', async () => {
+    health.saved = history(10);
+    failAll(health.saved);
+    await source.connectHealth();
+    await source.checkHealth();
+    await source.checkHealth();
+    expect(stored()).toMatchObject({ seen: 0, trouble: 3 });
+    expect(stored().anchor).toBeUndefined();
+
+    await source.checkHealth();
+    expect(store.getState().health.error).toBeNull();
+    expect(stored()).toMatchObject({ anchor: 'at-30', seen: 30 });
+    expect(stored().lastCheckAt).toBeDefined();
+    expect(stored().trouble).toBeUndefined();
+    expect(stored().waiting).toHaveLength(30);
+    // Of the thirty, the ten runs are spoken of.
+    expect(store.getState().health).toMatchObject({ waiting: 0, unreadable: 10 });
+
+    // Health recovers: the runs come in, and the sessions, which have no route, leave the list.
+    health.failing.clear();
+    await source.checkHealth({ quiet: true });
+    expect(ids()).toHaveLength(10);
+    expect(stored().waiting).toEqual([]);
+  });
+
+  it('does not take a few unreadable routes among many for trouble', async () => {
+    health.saved = history(10);
+    // Six of thirty.
+    failAll(health.saved.filter((entry) => entry.route !== null).slice(0, 6));
+    await source.connectHealth();
+    expect(store.getState().health.error).toBeNull();
+    expect(ids()).toHaveLength(4);
+    expect(stored().waiting).toHaveLength(6);
+    expect(store.getState().health.unreadable).toBe(6);
+    expect(stored().anchor).toBe('at-30');
+  });
+
+  it('nor four unreadable routes in a short list', async () => {
+    health.saved = [0, 1, 2, 3, 4].map((n) => outdoorRun(n));
+    failAll(health.saved.slice(1));
+    await source.connectHealth();
+    expect(store.getState().health.error).toBeNull();
+    expect(ids()).toHaveLength(1);
+    expect(store.getState().health.unreadable).toBe(4);
+  });
 });
 
 describe('one bad entry', () => {
@@ -968,18 +1279,93 @@ describe('one bad entry', () => {
   });
 
   it('files a workout whose route stays unreadable as one without a route, in the end', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      health.saved = [outdoorRun(0), outdoorRun(1)];
+      health.failing.set(health.saved[1]!.workout.id, new Error('database busy'));
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      await source.connectHealth();
+      // Reads that follow each other within moments do not use it up: the trouble may last.
+      for (let read = 2; read <= 7; read++) {
+        await source.checkHealth({ quiet: true });
+        expect(stored().waiting).toMatchObject([{ tries: read, unreadable: true }]);
+      }
+      expect(store.getState().health).toMatchObject({ waiting: 0, unreadable: 1 });
+      expect(store.getState().importReport?.summary).toMatchObject({ added: 1, withoutRoute: 0 });
+
+      // Days later it still cannot be read: now it is a run without a route.
+      store.setState({ importReport: null });
+      vi.setSystemTime(Date.now() + 3 * DAY + 60_000);
+      await source.checkHealth({ quiet: true });
+      expect(stored().waiting).toEqual([]);
+      expect(store.getState().health).toMatchObject({ waiting: 0, unreadable: 0 });
+      expect(store.getState().importReport?.summary).toMatchObject({ withoutRoute: 1 });
+      expect(ids()).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('asks for an unreadable route at five reads at least, however far apart they are', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      health.saved = [outdoorRun(0), outdoorRun(1)];
+      health.failing.set(health.saved[1]!.workout.id, new Error('database busy'));
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      await source.connectHealth();
+      // The app is opened again a week later, and then now and again.
+      for (let read = 2; read <= 4; read++) {
+        vi.setSystemTime(Date.now() + 7 * DAY);
+        await source.checkHealth({ quiet: true });
+        expect(stored().waiting).toMatchObject([{ tries: read }]);
+      }
+      store.setState({ importReport: null });
+      vi.setSystemTime(Date.now() + 7 * DAY);
+      await source.checkHealth({ quiet: true });
+      expect(stored().waiting).toEqual([]);
+      expect(store.getState().importReport?.summary).toMatchObject({ withoutRoute: 1 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('takes the run in when its route can be read after all, and tells the two kinds of waiting apart', async () => {
     health.saved = [outdoorRun(0), outdoorRun(1)];
-    health.failing.set(health.saved[1]!.workout.id, new Error('database busy'));
+    const bad = health.saved[1]!;
+    health.failing.set(bad.workout.id, new Error('database busy'));
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     await source.connectHealth();
-    for (let read = 2; read <= 4; read++) {
-      await source.checkHealth({ quiet: true });
-      expect(stored().waiting).toMatchObject([{ tries: read }]);
-    }
+    expect(store.getState().health).toMatchObject({ waiting: 0, unreadable: 1 });
+
+    // Asked by hand, with nothing new: the toast says what is open, in the right words.
+    store.setState({ toasts: [] });
+    await source.checkHealth();
+    expect(toasts().at(-1)).toBe(
+      'Apple Health: nothing new yet, but the route of one workout could not be read just now. Rilling asks again at the next read.',
+    );
+
+    health.failing.clear();
+    await source.checkHealth({ quiet: true });
+    expect(ids()).toHaveLength(2);
+    expect(store.getState().health).toMatchObject({ waiting: 0, unreadable: 0, withRoute: 2 });
+  });
+
+  it('drops an old session that only waited because its route could not be read, once it reads as none', async () => {
+    // A swim from months ago: no route, and Health could not even say so at the first read.
+    const swim = session(0, 'HKWorkoutActivityTypeSwimming');
+    health.saved = [outdoorRun(0), swim];
+    health.failing.set(swim.workout.id, new Error('database busy'));
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    await source.connectHealth();
+    expect((stored().waiting as HealthWorkout[]).map((w) => w.id)).toEqual([swim.workout.id]);
+    // It waits without a word: a swim without a route is nothing to report.
+    expect(store.getState().health).toMatchObject({ waiting: 0, unreadable: 0 });
+
+    health.failing.clear();
     store.setState({ importReport: null });
     await source.checkHealth({ quiet: true });
     expect(stored().waiting).toEqual([]);
-    expect(store.getState().importReport?.summary).toMatchObject({ withoutRoute: 1 });
+    expect(store.getState().importReport).toBeNull();
     expect(ids()).toHaveLength(1);
   });
 
@@ -1073,6 +1459,110 @@ describe('the bookmark never gets ahead of what is safely here', () => {
     expect(stored()).toMatchObject({ anchor: 'at-7', seen: 7 });
   });
 
+  it('does not tick "Read everything again" off in storage while its runs could not be saved', async () => {
+    health.saved = history(2);
+    await source.connectHealth();
+    const gone = idOf(health.saved[0]!);
+    await actions.removeActivities([gone]);
+
+    // Storage shuts; the user asks for everything again to get the run back.
+    store.setState({ storageError: 'QuotaExceededError' });
+    await source.rereadHealth();
+    expect(ids()).toContain(gone);
+    expect(store.getState().health.lastCheckAt).not.toBeNull();
+    // In storage that read never came through: its runs are not there.
+    expect(stored().reread).toBeGreaterThan(0);
+    expect(stored().lastCheckAt).toBeUndefined();
+    expect(stored().anchor).toBeUndefined();
+
+    // The app is closed with the run unsaved. The next start is still that reread.
+    const db = await import('../../../data/db');
+    await db.writeActivities([], [gone], []);
+    await openApp();
+    await vi.waitFor(() => expect(ids()).toContain(gone), SOON);
+    await vi.waitFor(() => expect(stored().reread).toBeUndefined(), SOON);
+    expect(stored().lastCheckAt).toBeDefined();
+  });
+
+  it('does not call Health read in storage when the first read could not be saved', async () => {
+    health.saved = history(2);
+    store.setState({ storageError: 'QuotaExceededError' });
+    await source.connectHealth();
+    expect(ids()).toHaveLength(2);
+    // On screen it is read; in storage only the connection is noted.
+    expect(store.getState().health).toMatchObject({ seen: 6, withRoute: 2 });
+    expect(store.getState().health.lastCheckAt).not.toBeNull();
+    expect(stored()).toMatchObject({ connected: true, seen: 0 });
+    expect(stored().lastCheckAt).toBeUndefined();
+  });
+
+  it('stores it all once saving works again in the middle of a read', async () => {
+    health.saved = history(30);
+    store.setState({ storageError: 'QuotaExceededError' });
+    let routes = 0;
+    health.beforeRoute = () => {
+      // In the second page: everything the app holds has just been saved after all.
+      if (++routes === 60) store.setState({ storageError: null });
+    };
+    await source.connectHealth();
+    expect(ids()).toHaveLength(30);
+    expect(stored()).toMatchObject({ anchor: 'at-90', seen: 90, withRoute: 30 });
+    expect(stored().lastCheckAt).toBeDefined();
+  });
+
+  it('keeps what it noted about an unsaved read when saving returns during the next one', async () => {
+    health.saved = history(2);
+    await source.connectHealth();
+    await actions.removeActivities([idOf(health.saved[0]!)]);
+    // "Read everything again" comes through while nothing can be saved.
+    store.setState({ storageError: 'QuotaExceededError' });
+    await source.rereadHealth();
+    expect(stored().reread).toBeGreaterThan(0);
+    expect(stored().lastCheckAt).toBeUndefined();
+
+    // During the next read saving works again (everything the app holds is saved then), and
+    // after its first page the iPhone locks.
+    health.saved.push(...history(20));
+    let routes = 0;
+    health.beforeRoute = () => {
+      if (++routes !== 20) return;
+      store.setState({ storageError: null });
+      health.failing.set('changes', Object.assign(new Error('nope'), { code: 'locked' }));
+    };
+    await source.checkHealth({ quiet: true });
+    expect(store.getState().health.error).toMatch(/while the iPhone is locked/);
+    // What is stored now is past the reread that came through: it is ticked off, with its time.
+    expect(stored()).toMatchObject({ anchor: 'at-46', seen: 46 });
+    expect(stored().reread).toBeUndefined();
+    expect(stored().lastCheckAt).toBeDefined();
+  });
+
+  it('stays connected for the session when even the bookmark cannot be written, and says so', async () => {
+    health.saved = history(2);
+    const write = localStorage.setItem.bind(localStorage);
+    vi.spyOn(localStorage, 'setItem').mockImplementation((key: string, value: string) => {
+      if (key === KEY) throw new Error('QuotaExceededError');
+      write(key, value);
+    });
+    await source.connectHealth();
+    expect(store.getState().health).toMatchObject({ connected: true, seen: 6, withRoute: 2 });
+    expect(ids()).toHaveLength(2);
+    expect(toasts().some((text) => /not letting Rilling store anything/.test(text))).toBe(true);
+    expect(stored()).toEqual({});
+
+    // Within the session reads go on from where the last one got to.
+    health.calls = [];
+    await source.checkHealth({ quiet: true });
+    expect(health.calls).toEqual(['requestAccess', 'changes:at-6']);
+
+    // And Disconnect holds for the session as well.
+    source.disconnectHealth();
+    expect(store.getState().health.connected).toBe(false);
+    health.calls = [];
+    await source.checkHealth();
+    expect(health.calls).toEqual([]);
+  });
+
   it('starts over after "Delete all runs", and brings the history back at the next read', async () => {
     health.saved = history(3);
     await source.connectHealth();
@@ -1116,9 +1606,79 @@ describe('the bookmark never gets ahead of what is safely here', () => {
   });
 });
 
+describe('"Delete all runs" while a read is waiting for another job', () => {
+  it('gives that read up: the history comes back the next time the app is opened, not at once', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      health.saved = history(2);
+      await source.connectHealth();
+      expect(ids()).toHaveLength(2);
+      health.calls = [];
+
+      // Another job is running (a Strava sync, say) when the app comes to the front.
+      vi.setSystemTime(Date.now() + 10 * 60_000);
+      actions.beginJob('Syncing', () => void setTimeout(() => actions.endJob(), 0));
+      onResume!();
+      await actions.deleteEverything();
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(store.getState().job).toBeNull();
+      expect(health.calls).toEqual([]);
+      expect(ids()).toEqual([]);
+      expect(toasts().at(-1)).toBe('All runs deleted from this device.');
+
+      // Coming back to the app is what brings it back.
+      vi.setSystemTime(Date.now() + 60_000);
+      onResume!();
+      await vi.waitFor(() => expect(ids()).toHaveLength(2), SOON);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe('starting the app', () => {
+  it(
+    'does not wait for the territory when Health is not connected',
+    { timeout: 20_000 },
+    async () => {
+      // After an update working the territory out can take minutes; the rest of the start-up
+      // (Strava, for one) waits for this to return.
+      territoryNeverSettles = true;
+      await openApp();
+      expect(store.getState().health).toMatchObject({ available: true, connected: false });
+      expect(health.count('changes')).toBe(0);
+    },
+  );
+});
+
+describe('a copy of the app without the Health permission', () => {
+  it('says that, not "allow it in Settings", where there is no switch for it', async () => {
+    health.failing.set(
+      'requestAccess',
+      Object.assign(new Error('Missing com.apple.developer.healthkit entitlement.'), {
+        code: 'not-allowed',
+      }),
+    );
+    await source.connectHealth();
+    const said = store.getState().health.error;
+    expect(said).toMatch(/without the permission to use Apple Health/);
+    expect(said).not.toMatch(/Settings app/);
+    expect(store.getState().health.connected).toBe(false);
+  });
+
+  it('still names the switch for a plain refusal', async () => {
+    health.failing.set(
+      'requestAccess',
+      Object.assign(new Error('Authorization denied'), { code: 'not-allowed' }),
+    );
+    await source.connectHealth();
+    expect(store.getState().health.error).toMatch(/Settings app under Health/);
+  });
+});
+
 describe('a long first read', () => {
-  it('works the territory out once, not after every page', async () => {
-    health.saved = history(30);
+  /** Count how often the territory is worked out while `during` runs. */
+  async function territoriesDuring(during: () => Promise<void>): Promise<number> {
     let territories = 0;
     let last = store.getState().territory;
     const stop = store.subscribe(() => {
@@ -1126,15 +1686,73 @@ describe('a long first read', () => {
       if (now !== last) territories++;
       last = now;
     });
-    await source.connectHealth();
+    await during();
     stop();
-    expect(ids()).toHaveLength(30);
-    expect(area()).toBeGreaterThan(0);
-    expect(territories).toBe(1);
+    return territories;
+  }
+
+  it('puts ground on the map after the first page, then works it out once more at the end', async () => {
+    // Five pages. Without this the map stays empty until the last page is in.
+    health.saved = history(60);
+    let routes = 0;
+    const areaInPage: number[] = [];
+    health.beforeRoute = () => {
+      // In the middle of pages 1, 2 and 5.
+      if ([20, 60, 170].includes(++routes)) areaInPage.push(area());
+    };
+    const territories = await territoriesDuring(() => source.connectHealth());
+    expect(ids()).toHaveLength(60);
+    expect(areaInPage[0]).toBe(0);
+    expect(areaInPage[1]).toBeGreaterThan(0);
+    // Not after every page: the pages in between add runs, not ground, until the end.
+    expect(areaInPage[2]).toBe(areaInPage[1]);
+    expect(area()).toBeGreaterThan(areaInPage[2]!);
+    expect(territories).toBe(2);
     expect(store.getState().job).toBeNull();
   });
 
+  it('works the territory out again during a read that takes long', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      health.saved = history(60);
+      // Each route takes a second: forty seconds a page.
+      health.beforeRoute = () => vi.setSystemTime(Date.now() + 1000);
+      const territories = await territoriesDuring(() => source.connectHealth());
+      expect(ids()).toHaveLength(60);
+      // After each of the first four pages, and at the end.
+      expect(territories).toBe(5);
+      expect(store.getState().job).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('can be stopped while the ground is being worked out in the middle of it', async () => {
+    health.saved = history(60);
+    let pressed = false;
+    const stop = store.subscribe(() => {
+      const job = store.getState().job;
+      if (!pressed && job?.label === 'Merging territory' && job.cancellable) {
+        pressed = true;
+        actions.cancelJob();
+      }
+    });
+    await source.connectHealth();
+    stop();
+    expect(pressed).toBe(true);
+    // The first page is in and its bookmark kept; the rest waits for the next read.
+    expect(stored().anchor).toBe('at-40');
+    expect(stored().lastCheckAt).toBeUndefined();
+    expect(area()).toBeGreaterThan(0);
+    expect(store.getState().job).toBeNull();
+    await source.checkHealth();
+    expect(ids()).toHaveLength(60);
+  });
+
   it('keeps the screen on while the bar is up, and lets it lock again after', async () => {
+    // Starting the app said so once: a page loaded again in mid-read never did.
+    expect(health.awake).toEqual([false]);
+    health.awake = [];
     health.saved = history(3);
     await source.connectHealth();
     expect(health.awake).toEqual([true, false]);
@@ -1184,7 +1802,7 @@ describe('"Read everything again"', () => {
     health.failing.set('changes', Object.assign(new Error('nope'), { code: 'locked' }));
     await source.rereadHealth();
     expect(ids()).toHaveLength(2);
-    expect(stored().reread).toBe(true);
+    expect(stored().reread).toBeGreaterThan(0);
 
     // The next read, whoever starts it, is still that reread.
     health.failing.clear();
@@ -1197,6 +1815,73 @@ describe('"Read everything again"', () => {
     localStorage.setItem(KEY, JSON.stringify({ connected: true }));
     await source.checkHealth({ quiet: true });
     expect(ids()).not.toContain(all[1]);
+  });
+});
+
+describe('a run deleted while "Read everything again" is not finished', () => {
+  it('stays deleted; what was deleted before asking comes back', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      health.saved = history(3);
+      await source.connectHealth();
+      const all = ids();
+      await actions.removeActivities([all[0]!]);
+
+      // The reread does not get through (the iPhone locks).
+      vi.setSystemTime(Date.now() + 60_000);
+      health.failing.set('changes', Object.assign(new Error('nope'), { code: 'locked' }));
+      await source.rereadHealth();
+      expect(stored().reread).toBeGreaterThan(0);
+
+      vi.setSystemTime(Date.now() + 60_000);
+      await actions.removeActivities([all[1]!]);
+
+      // The app comes back to the front and carries the reread on by itself.
+      health.failing.clear();
+      store.setState({ importReport: null });
+      vi.setSystemTime(Date.now() + 60_000);
+      await source.checkHealth({ quiet: true });
+      expect(ids()).toEqual([all[0], all[2]].sort());
+      expect(store.getState().importReport?.summary).toMatchObject({ added: 1, deleted: 1 });
+      expect(stored().reread).toBeUndefined();
+
+      // A later reread is asked for after that deletion: it brings the run back.
+      vi.setSystemTime(Date.now() + 60_000);
+      await source.rereadHealth();
+      expect(ids()).toEqual(all);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('holds for a reread that was pressed and then cancelled, too', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      health.saved = history(30);
+      await source.connectHealth();
+      const all = ids();
+
+      vi.setSystemTime(Date.now() + 60_000);
+      let routes = 0;
+      health.beforeRoute = () => {
+        // In the second page.
+        if (++routes === 60) actions.cancelJob();
+      };
+      await source.rereadHealth();
+      health.beforeRoute = null;
+      expect(stored().reread).toBeGreaterThan(0);
+
+      // A run from the last page, which the reread has not reached yet.
+      vi.setSystemTime(Date.now() + 60_000);
+      const late = idOf(health.saved[87]!);
+      await actions.removeActivities([late]);
+      vi.setSystemTime(Date.now() + 60_000);
+      await source.checkHealth({ quiet: true });
+      expect(ids()).toHaveLength(all.length - 1);
+      expect(ids()).not.toContain(late);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

@@ -29,7 +29,8 @@ import { Health, type HealthRoute, type HealthWorkout } from './plugin';
  *
  * A workout can be in Health before its route is (the watch hands them over one after the
  * other). The bookmark only watches workouts, so such a workout is put on a short waiting list
- * and asked for its route again at every read, for a few days.
+ * and asked for its route again at every read, for a few days. So is one whose route Health
+ * could not hand over just then.
  *
  * None of this exists on the web (a website cannot read Apple Health); there, the export file
  * from the Health app is the way in.
@@ -48,24 +49,51 @@ const PAGE = 40;
 const AUTO_CHECK_AFTER_MS = 15_000;
 /** After a read that failed, the app does not try by itself again for this long. */
 const HOLD_AFTER_FAILURE_MS = 5 * 60_000;
+const DAY_MS = 24 * 3600_000;
 /**
- * An outdoor workout that came without a route is asked for it again until it ended this long
- * ago. Routes mostly follow their workout within moments; this is generous on purpose, and costs
- * one small question per waiting workout at each read.
+ * A workout that came without a route is asked for it again for this long: counted from when it
+ * was first listed without one, and at least until it ended this long ago. Routes mostly follow
+ * their workout within moments; this is generous on purpose, and costs one small question per
+ * waiting workout at each read.
  */
-const WAIT_FOR_ROUTE_MS = 3 * 24 * 3600_000;
-/** No more than this many workouts wait for a route (the oldest give way). */
+const WAIT_FOR_ROUTE_MS = 3 * DAY_MS;
+/**
+ * No more than this many workouts wait for a route. When the list is full the oldest give way,
+ * and are taken as workouts without a route (which the report says), never dropped in silence.
+ */
 const MAX_WAITING = 60;
 /**
  * A route Health could not hand over (as opposed to one that is not there) is asked for at this
- * many reads, however old its workout, before the workout is taken as one without a route.
+ * many reads at least, and for the time above, before its workout is taken as one without a
+ * route. (Five reads can follow each other within a minute; the trouble may last longer.)
  */
 const UNREADABLE_TRIES = 5;
+/**
+ * A page in which Health could not hand over this many routes, and more than half of those asked
+ * for, is not a page with some bad entries: Health is in trouble, and the read ends as failed
+ * with nothing of that page kept. Only so many reads in a row end that way; after that the
+ * entries are taken one by one (see above), so that routes that can never be read do not keep
+ * the workouts behind them out for good.
+ */
+const MANY_UNREADABLE = 5;
+const TROUBLED_READS = 3;
+/**
+ * During a long read the territory is worked out after the first page that brought runs, and
+ * then when this much time has passed since: the map has ground on it within moments, without
+ * the whole of it being worked out again page after page.
+ */
+const GROUND_EVERY_MS = 20_000;
 
 /** A workout whose route is asked for again at the next reads. */
 interface Waiting extends HealthWorkout {
+  /** When it was first listed without its route. */
+  since?: number;
+  /** Set when its route may still be on its way (see `stillWaiting`). */
+  late?: true;
   /** At how many reads Health could not hand its route over. */
   tries?: number;
+  /** Set when that was the answer at the last read (as against: no route there yet). */
+  unreadable?: true;
 }
 
 /** How far Health has been read. */
@@ -79,7 +107,7 @@ interface Place {
   seen: number;
   withRoute: number;
   outdoor: number;
-  /** Outdoor workouts whose route was not in Health yet, or could not be read. */
+  /** Workouts whose route was not in Health yet, or could not be read. */
   waiting: Waiting[];
 }
 
@@ -87,15 +115,18 @@ interface Stored extends Place {
   connected: boolean;
   lastCheckAt?: number;
   /**
-   * Set by "Read everything again" until that read has come through: runs deleted here that
-   * Health delivers are taken in again.
+   * Set by "Read everything again" until that read has come through: the moment it was asked
+   * for. Runs deleted here before then that Health delivers are taken in again; a run deleted
+   * since stays deleted.
    */
-  reread?: true;
+  reread?: number;
+  /** How many reads in a row ended because Health could not hand over most routes of a page. */
+  trouble?: number;
 }
 
 const NOTHING: Stored = { connected: false, seen: 0, withRoute: 0, outdoor: 0, waiting: [] };
 
-function load(): Stored {
+function read(): Stored {
   try {
     const raw: unknown = JSON.parse(localStorage.getItem(KEY) ?? 'null');
     if (!raw || typeof raw !== 'object') return { ...NOTHING };
@@ -108,69 +139,140 @@ function load(): Stored {
       outdoor: count(r.outdoor),
       waiting: (Array.isArray(r.waiting) ? r.waiting : [])
         .map((raw: unknown): Waiting | null => {
-          const workout = checkWorkout(raw);
-          const tries = count((raw as { tries?: unknown } | null)?.tries);
-          return workout && tries ? { ...workout, tries } : workout;
+          const workout: Waiting | null = checkWorkout(raw);
+          if (!workout) return null;
+          const more = raw as {
+            since?: unknown;
+            late?: unknown;
+            tries?: unknown;
+            unreadable?: unknown;
+          };
+          if (count(more.since)) workout.since = count(more.since);
+          if (more.late === true) workout.late = true;
+          if (count(more.tries)) workout.tries = count(more.tries);
+          if (more.unreadable === true) workout.unreadable = true;
+          return workout;
         })
         .filter((w): w is Waiting => w !== null)
         .slice(-MAX_WAITING),
     };
     if (typeof r.anchor === 'string' && r.anchor) stored.anchor = r.anchor;
     if (count(r.lastCheckAt)) stored.lastCheckAt = count(r.lastCheckAt);
-    if (r.reread === true) stored.reread = true;
+    // An earlier version kept `true`: asked for at a time unknown, before any deletion it noted
+    // the time of.
+    if (r.reread === true) stored.reread = 1;
+    else if (count(r.reread)) stored.reread = count(r.reread);
+    if (count(r.trouble)) stored.trouble = count(r.trouble);
     return stored;
   } catch {
     return { ...NOTHING };
   }
 }
 
+/**
+ * What could not be written (the device's storage refused): kept for this session, so that the
+ * app goes on as it would have. After a restart Health is connected again by hand, and read from
+ * an older bookmark, which finds the same workouts "already here".
+ */
+let notWritten: Stored | null = null;
+
+function load(): Stored {
+  return notWritten ? structuredClone(notWritten) : read();
+}
+
 function save(stored: Stored): void {
   try {
     localStorage.setItem(KEY, JSON.stringify(stored));
+    notWritten = null;
   } catch (err) {
-    // The read itself worked; the next one starts from an older bookmark and finds the same
-    // workouts "already here".
     console.error('Could not store the Apple Health bookmark', err);
+    notWritten = structuredClone(stored);
   }
 }
 
 /**
- * The place reached while the app could not save runs (storage shut or full): kept for this
+ * What was reached while the app could not save runs (storage shut or full): kept for this
  * session only. Runs read then live in memory; a bookmark stored past them would lose them for
  * good if the app closed before storage came back, because Health is never asked for them again.
+ * What is noted about a read made in that state (that it came through) is kept with it, and
+ * dropped with it.
  */
-let unstored: Place | null = null;
+interface Unstored extends Place {
+  lastCheckAt?: number;
+  trouble?: number;
+  rereadDone?: true;
+}
+let unstored: Unstored | null = null;
 
 /** True when runs taken in now are being saved. */
 function savingWorks(): boolean {
   return getState().storageError === null;
 }
 
-/** Everything known: what is stored, with this session's unstored place laid over it. */
-function current(): Stored {
-  return { ...load(), ...(unstored ?? {}) };
+function placeOf(stored: Stored): Place {
+  return {
+    seen: stored.seen,
+    withRoute: stored.withRoute,
+    outdoor: stored.outdoor,
+    waiting: stored.waiting,
+    ...(stored.anchor ? { anchor: stored.anchor } : {}),
+  };
 }
 
-/** Change what is not part of the place: connected, and when Health was last read through. */
-function note(
-  fields: Partial<Pick<Stored, 'connected' | 'lastCheckAt'>>,
-  rereadDone = false,
-): void {
-  const next = { ...load(), ...fields };
+/** Everything known: what is stored, with what this session could not store laid over it. */
+function current(): Stored {
+  const stored = load();
+  if (!unstored) return stored;
+  const { rereadDone, ...rest } = unstored;
+  const all: Stored = { ...stored, ...rest };
+  if (rest.anchor === undefined) delete all.anchor;
+  if (rereadDone) delete all.reread;
+  if (!all.trouble) delete all.trouble;
+  return all;
+}
+
+function setConnected(connected: boolean): void {
+  save({ ...load(), connected });
+}
+
+/**
+ * Note how a read ended: when Health was last read through (which also ends "Read everything
+ * again"), and how often in a row it could not hand over its routes. Stored when the runs of
+ * that read are; otherwise kept for this session with the place it reached.
+ */
+function note(fields: { lastCheckAt?: number; trouble?: number }, rereadDone = false): void {
+  if (unstored || !savingWorks()) {
+    unstored = {
+      ...(unstored ?? placeOf(load())),
+      ...fields,
+      ...(rereadDone ? { rereadDone: true as const } : {}),
+    };
+    return;
+  }
+  const next: Stored = { ...load(), ...fields };
   if (rereadDone) delete next.reread;
+  if (!next.trouble) delete next.trouble;
   save(next);
 }
 
 /** Move the place on: stored when the runs behind it are, otherwise kept for this session. */
 function advance(place: Place): void {
-  if (savingWorks()) {
-    unstored = null;
-    const next: Stored = { ...load(), ...place };
-    if (place.anchor === undefined) delete next.anchor;
-    save(next);
-  } else {
-    unstored = place;
+  if (!savingWorks()) {
+    unstored = { ...(unstored ?? {}), ...place };
+    if (place.anchor === undefined) delete unstored.anchor;
+    return;
   }
+  // Saving works (again): by now the app has saved every run it holds, so what was kept for
+  // the session is true of what is stored, and goes into storage with the place.
+  const { rereadDone = false, lastCheckAt, trouble } = unstored ?? {};
+  unstored = null;
+  const next: Stored = { ...load(), ...place };
+  if (place.anchor === undefined) delete next.anchor;
+  if (lastCheckAt !== undefined) next.lastCheckAt = lastCheckAt;
+  if (trouble !== undefined) next.trouble = trouble;
+  if (rereadDone) delete next.reread;
+  if (!next.trouble) delete next.trouble;
+  save(next);
 }
 
 let available = false;
@@ -181,8 +283,17 @@ let holdUntil = 0;
 /** Goes up when "Delete all runs" empties the app: a read under way stops and keeps nothing. */
 let wipes = 0;
 
+/** True for a run, walk, hike or ride: a workout that is worth a word when it has no route. */
+function shouldHaveRoute(workout: HealthWorkout): boolean {
+  return isRouteSport(workoutSport(workout));
+}
+
 function publish(): void {
   const stored = current();
+  // Of the workouts that wait, only those are spoken of that are worth a word without a route:
+  // a yoga session waits as well (Health does not say that it never has one), in silence.
+  const spoken = stored.waiting.filter(shouldHaveRoute);
+  const unreadable = spoken.filter((w) => w.unreadable).length;
   const health: HealthStatus = {
     available,
     connected: available && stored.connected,
@@ -191,7 +302,8 @@ function publish(): void {
     seen: stored.seen,
     withRoute: stored.withRoute,
     outdoor: stored.outdoor,
-    waiting: stored.waiting.length,
+    waiting: spoken.length - unreadable,
+    unreadable,
     error,
   };
   setState({ health });
@@ -233,24 +345,54 @@ async function routeOf(workout: HealthWorkout): Promise<HealthRoute> {
 
 /** True for a workout that ended a short while ago: its route may still be on its way. */
 function isRecent(workout: HealthWorkout, now: number): boolean {
-  return workout.end <= now + 24 * 3600_000 && now - workout.end < WAIT_FOR_ROUTE_MS;
+  return workout.end <= now + DAY_MS && now - workout.end < WAIT_FOR_ROUTE_MS;
 }
 
 /**
- * For an outdoor workout that came without a route: the entry to keep on the waiting list, or
- * null when there is nothing to wait for and it is taken as a workout without a route.
+ * For a workout that was not indoors and came without a route: the entry to keep on the waiting
+ * list, or null when there is nothing (more) to wait for.
+ *
+ * Whether its route may still be on its way is decided when it is first listed: it may when the
+ * workout ended a short while ago, or when it is `fresh`, listed by a read after one that came
+ * through. Then it has only just reached Health, however long ago it ended (a watch that was
+ * away from the iPhone for a week hands everything over at once, workouts before routes).
+ * Without one of these it is part of an old history, in which a workout without a route simply
+ * has none. Apart from that, a route Health could not hand over is always asked for again.
  */
-function stillWaiting(workout: Waiting, route: HealthRoute | null, now: number): Waiting | null {
-  if (route?.unreadable) {
-    const tries = (workout.tries ?? 0) + 1;
-    return tries < UNREADABLE_TRIES || isRecent(workout, now) ? { ...workout, tries } : null;
-  }
-  return isRecent(workout, now) ? workout : null;
+function stillWaiting(
+  workout: Waiting,
+  route: HealthRoute | null,
+  now: number,
+  fresh = false,
+): Waiting | null {
+  const unreadable = route?.unreadable === true;
+  const first = workout.since === undefined;
+  // A time in the future means the clock was set back since: counted from now.
+  const since = workout.since !== undefined && workout.since <= now + DAY_MS ? workout.since : now;
+  const late = first ? fresh || isRecent(workout, now) : workout.late === true;
+  const tries = (workout.tries ?? 0) + (unreadable ? 1 : 0);
+  const wait = unreadable
+    ? tries < UNREADABLE_TRIES || now - since < WAIT_FOR_ROUTE_MS
+    : (late && now - since < WAIT_FOR_ROUTE_MS) || isRecent(workout, now);
+  if (!wait) return null;
+  const { unreadable: _before, late: _was, ...entry } = workout;
+  return {
+    ...entry,
+    since,
+    ...(late ? { late: true as const } : {}),
+    ...(tries ? { tries } : {}),
+    ...(unreadable ? { unreadable: true as const } : {}),
+  };
 }
 
 /** What went wrong, in words for the card. The native side sends a short code with each failure. */
 function explain(err: unknown): string {
   const code = (err as { code?: unknown } | null)?.code;
+  const said = err instanceof Error ? err.message : typeof err === 'string' ? err : '';
+  // iOS words it "Missing com.apple.developer.healthkit entitlement", and files it with the
+  // refusals; no switch in Settings can change it.
+  if (/entitlement/i.test(said))
+    return 'This copy of Rilling was put together without the permission to use Apple Health, so it cannot read it. That happens when an app is signed again by another tool; a copy installed from TestFlight or from Xcode has it. Your Health export file still works, under Add runs.';
   if (code === 'not-allowed')
     return 'Rilling is not allowed to read Apple Health. Allow it in the Settings app under Health → Data Access & Devices → Rilling.';
   if (code === 'locked')
@@ -258,8 +400,9 @@ function explain(err: unknown): string {
   if (code === 'unavailable') return 'Apple Health is not available on this device.';
   if (code === 'bad-anchor')
     return 'Rilling lost its place in Apple Health. “Read everything again” below starts over; runs already here are recognised.';
-  const text = err instanceof Error ? err.message : typeof err === 'string' ? err : '';
-  return text ? `Apple Health could not be read: ${text}` : 'Apple Health could not be read.';
+  if (code === 'routes-unreadable')
+    return 'Apple Health could not hand over the routes of its workouts just now. Rilling tries again in a few minutes; nothing was skipped.';
+  return said ? `Apple Health could not be read: ${said}` : 'Apple Health could not be read.';
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -279,6 +422,9 @@ export async function initHealth(): Promise<void> {
   // One line for whoever reads the app's log (the build check looks for it).
   console.info(`[rilling] app shell running; Apple Health available: ${available}`);
   if (!available) return;
+  // A page that was loaded again in the middle of a read (iOS does that when memory is short)
+  // never told the iPhone that it may lock again.
+  keepAwake(false);
 
   // "Delete all runs" starts Health over as well: the next read brings the history back, as a
   // connected Strava does at its next sync. Without this the bookmark would stand at the end
@@ -288,6 +434,9 @@ export async function initHealth(): Promise<void> {
     unstored = null;
     save({ ...NOTHING, connected: load().connected });
     error = null;
+    // A read that was only waiting for another job to end is not made now, in the middle of
+    // the deleting: the next time the app is opened is early enough, and is what was announced.
+    forgetIdleWish?.();
     publish();
   });
 
@@ -301,12 +450,15 @@ export async function initHealth(): Promise<void> {
   } catch (err) {
     console.info('No resume events', err);
   }
+  // Not connected: nothing to read, and nothing for the rest of the start-up to wait for.
+  if (!current().connected) return;
   await territorySettled();
   // A fresh start always looks, however recent the last read.
   await autoCheck(true);
 }
 
-let waitingForIdle = false;
+/** Set while a read waits for another job to end: calling it gives the wish up. */
+let forgetIdleWish: (() => void) | null = null;
 
 /**
  * Read Health when connected and the last read is a little while ago (or `now`: whenever it
@@ -330,14 +482,16 @@ async function autoCheck(now = false): Promise<void> {
 
 /** Look again, whenever the last read was, as soon as no job is running. */
 function whenIdle(): void {
-  if (waitingForIdle) return;
-  waitingForIdle = true;
+  if (forgetIdleWish) return;
   const stop = subscribe(() => {
     if (getState().job !== null) return;
-    stop();
-    waitingForIdle = false;
+    forgetIdleWish?.();
     void autoCheck(true);
   });
+  forgetIdleWish = () => {
+    stop();
+    forgetIdleWish = null;
+  };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -355,9 +509,16 @@ export async function connectHealth(): Promise<void> {
     toast(error, 'error', 12_000);
     return;
   }
-  note({ connected: true });
+  setConnected(true);
   error = null;
   publish();
+  if (notWritten) {
+    toast(
+      'This iPhone is not letting Rilling store anything right now (its storage may be full). Apple Health stays connected until the app is closed.',
+      'error',
+      12_000,
+    );
+  }
   await checkHealth();
 }
 
@@ -366,7 +527,7 @@ export async function connectHealth(): Promise<void> {
  * allows Rilling to read is changed in the Health app, not here.
  */
 export function disconnectHealth(): void {
-  note({ connected: false });
+  setConnected(false);
   error = null;
   publish();
 }
@@ -382,7 +543,7 @@ export async function rereadHealth(): Promise<void> {
     return;
   }
   unstored = null;
-  save({ ...NOTHING, connected: load().connected, reread: true });
+  save({ ...NOTHING, connected: load().connected, reread: Date.now() });
   publish();
   await checkHealth();
 }
@@ -433,8 +594,17 @@ export async function checkHealth(options: { quiet?: boolean } = {}): Promise<vo
   const wipe = wipes;
   /** "Delete all runs" was pressed during this read: it ends, and nothing more is kept. */
   const wiped = () => wipes !== wipe;
-  /** Runs deleted here count as still here, except when everything is being read again. */
-  const keepDeleted = start.reread !== true;
+  /**
+   * Runs deleted here count as still here. While everything is being read again that holds only
+   * for runs deleted since that was asked for: the others are what it is there to bring back.
+   */
+  const deleted =
+    start.reread !== undefined ? { keepDeletedSince: start.reread } : { keepDeleted: true };
+  /**
+   * True when a read came through before and left a bookmark: what Health lists now has only
+   * just reached it, however long ago it was recorded (see `stillWaiting`).
+   */
+  const fresh = start.lastCheckAt !== undefined && start.anchor !== undefined;
 
   checking = true;
   error = null;
@@ -443,20 +613,24 @@ export async function checkHealth(options: { quiet?: boolean } = {}): Promise<vo
   const tally = beginTally();
   let failed = false;
   let failure: unknown = null;
-  /** True once a part was handed to the engine: the territory is worked out once, at the end. */
-  let tookIn = false;
+  /**
+   * True while the engine holds runs of this read that the territory does not show yet. The
+   * territory is not worked out page by page (see GROUND_EVERY_MS), and always at the end.
+   */
+  let owed = false;
+  let lastGround = 0;
   /** True when Health had no more to give: everything up to now has been read. */
   let through = false;
 
   /** Hand runs to the engine. False when the read has to end here. */
   const takeIn = async (items: ParsedActivity[]): Promise<boolean> => {
     if (!items.length) return true;
-    tookIn = true;
+    owed = true;
     const summary = await ingestParsed(items, 'apple-health', {
       title: 'Apple Health',
       label: 'Finding loops',
       ownsJob: true,
-      keepDeleted,
+      ...deleted,
       deferTerritory: true,
       tally,
     });
@@ -475,13 +649,7 @@ export async function checkHealth(options: { quiet?: boolean } = {}): Promise<vo
   try {
     // Shows nothing once permission has been asked for; needed before any query all the same.
     await Health.requestAccess();
-    let place: Place = {
-      seen: start.seen,
-      withRoute: start.withRoute,
-      outdoor: start.outdoor,
-      waiting: start.waiting,
-      ...(start.anchor ? { anchor: start.anchor } : {}),
-    };
+    let place: Place = placeOf(start);
 
     // First the workouts that were waiting for their route.
     if (place.waiting.length) {
@@ -494,13 +662,16 @@ export async function checkHealth(options: { quiet?: boolean } = {}): Promise<vo
         // Deleted in Health since.
         if (route.missing) continue;
         const parsed = convertWorkout(workout, route);
-        const wait = parsed.segments.length ? null : stillWaiting(workout, route, now);
-        if (wait) still.push(wait);
-        else {
-          // Its route has arrived; or it is given up, and reported as a workout without one.
-          if (parsed.segments.length) arrived++;
+        if (parsed.segments.length) {
+          arrived++;
           late.push(parsed);
+          continue;
         }
+        const wait = stillWaiting(workout, route, now);
+        if (wait) still.push(wait);
+        // Given up. A run is then reported as a workout without a route; of any other kind of
+        // workout that is not worth a word.
+        else if (shouldHaveRoute(workout)) late.push(parsed);
       }
       const taken = !late.length || (!stopped && !wiped() && raiseBar() && (await takeIn(late)));
       if (taken && !wiped()) {
@@ -520,9 +691,13 @@ export async function checkHealth(options: { quiet?: boolean } = {}): Promise<vo
       const now = Date.now();
       const items: ParsedActivity[] = [];
       const waiting: Waiting[] = [];
+      const ids = new Set<string>();
       let seen = 0;
       let withRoute = 0;
       let outdoor = 0;
+      /** Routes asked for in this page, and how many of them Health could not hand over. */
+      let asked = 0;
+      let unreadable = 0;
       for (const raw of listed) {
         if (stopped) break;
         const workout = checkWorkout(raw);
@@ -530,29 +705,65 @@ export async function checkHealth(options: { quiet?: boolean } = {}): Promise<vo
         looked++;
         updateJob(label(looked), 0, 0);
         if (!workout) continue;
-        const sport = workoutSport(workout);
-        if (isRouteSport(sport)) outdoor++;
+        ids.add(workout.id);
+        const wanted = shouldHaveRoute(workout);
+        if (wanted) outdoor++;
         // An indoor session has no route to ask for.
-        const route = workout.indoor ? null : await routeOf(workout);
+        let route: HealthRoute | null = null;
+        if (!workout.indoor) {
+          asked++;
+          route = await routeOf(workout);
+          if (route.unreadable) unreadable++;
+        }
         const parsed = convertWorkout(workout, route);
         if (parsed.segments.length) withRoute++;
-        // A swim or a gym session without a route is not worth a word; a run without one is.
-        else if (!isRouteSport(sport)) continue;
         else {
-          // Its route may not have reached Health yet: asked for again at the next reads.
-          const wait = stillWaiting(workout, route, now);
+          // Its route may not have reached Health yet, or could not be read: asked for again at
+          // the next reads, whatever kind of workout it is.
+          const wait = workout.indoor ? null : stillWaiting(workout, route, now, fresh);
           if (wait) {
             waiting.push(wait);
             continue;
           }
+          // A swim or a gym session without a route is not worth a word; a run without one is.
+          if (!wanted) continue;
         }
         items.push(parsed);
       }
       // A page that was not finished is read again next time: its bookmark is not kept.
       if (stopped || wiped()) break;
+      if (
+        unreadable >= MANY_UNREADABLE &&
+        unreadable * 2 > asked &&
+        (start.trouble ?? 0) < TROUBLED_READS
+      ) {
+        // Health is in trouble, not these workouts: nothing of this page is kept (see
+        // MANY_UNREADABLE).
+        throw Object.assign(new Error('Most routes of a page could not be read'), {
+          code: 'routes-unreadable',
+        });
+      }
+
+      // The waiting list as it is after this page: without what Health has deleted, and with one
+      // entry at most for a workout (a page can list again what is waiting already).
+      const gone = new Set(Array.isArray(page?.deleted) ? page.deleted : []);
+      let list = [...place.waiting.filter((w) => !ids.has(w.id)), ...waiting].filter(
+        (w) => !gone.has(w.id),
+      );
+      if (list.length > MAX_WAITING) {
+        // A full list. Sessions of other kinds give way first (few of them ever have a route),
+        // then the oldest; a run that gives way is taken as a workout without a route.
+        const order = list
+          .map((workout, at) => ({ workout, at, run: shouldHaveRoute(workout) }))
+          .sort((a, b) => Number(a.run) - Number(b.run) || a.at - b.at);
+        const out = new Set(order.slice(0, list.length - MAX_WAITING).map((o) => o.workout));
+        for (const workout of out) {
+          if (shouldHaveRoute(workout)) items.push(convertWorkout(workout, null));
+        }
+        list = list.filter((workout) => !out.has(workout));
+      }
       if (!(await takeIn(items)) || wiped()) break;
 
-      const gone = new Set(Array.isArray(page?.deleted) ? page.deleted : []);
       const next = typeof page?.anchor === 'string' && page.anchor ? page.anchor : undefined;
       const moved = next !== undefined && next !== cursor;
       if (moved) cursor = next;
@@ -560,7 +771,7 @@ export async function checkHealth(options: { quiet?: boolean } = {}): Promise<vo
         seen: place.seen + seen,
         withRoute: place.withRoute + withRoute,
         outdoor: place.outdoor + outdoor,
-        waiting: [...place.waiting, ...waiting].filter((w) => !gone.has(w.id)).slice(-MAX_WAITING),
+        waiting: list,
         // While Health has shown nothing at all, no bookmark is kept: every read then starts
         // from the beginning. That costs nothing, and it is what makes "allow it in the Health
         // app, then press Check now" work whatever bookmark iOS gave an app it showed nothing.
@@ -577,6 +788,13 @@ export async function checkHealth(options: { quiet?: boolean } = {}): Promise<vo
         console.warn('Apple Health said there was more but gave no new bookmark');
         break;
       }
+      // A long read: ground on the map before the end (see GROUND_EVERY_MS).
+      if (owed && Date.now() - lastGround >= GROUND_EVERY_MS) {
+        if (barUp) beginJob('Merging territory', stop);
+        await refreshTerritory();
+        owed = false;
+        lastGround = Date.now();
+      }
     }
   } catch (err) {
     failed = true;
@@ -587,8 +805,8 @@ export async function checkHealth(options: { quiet?: boolean } = {}): Promise<vo
   }
 
   try {
-    if (tookIn && !wiped()) {
-      // The pages were taken in without working the territory out each time: once, now.
+    if (owed && !wiped()) {
+      // The pages were taken in without working the territory out each time: now.
       if (barUp) beginJob('Merging territory');
       await refreshTerritory();
     }
@@ -611,14 +829,15 @@ export async function checkHealth(options: { quiet?: boolean } = {}): Promise<vo
     whenIdle();
     return;
   }
-  // Locked is over as soon as the iPhone is unlocked: coming back to the app tries again.
   if (failed) {
-    if ((failure as { code?: unknown } | null)?.code !== 'locked')
-      holdUntil = Date.now() + HOLD_AFTER_FAILURE_MS;
+    const code = (failure as { code?: unknown } | null)?.code;
+    // Locked is over as soon as the iPhone is unlocked: coming back to the app tries again.
+    if (code !== 'locked') holdUntil = Date.now() + HOLD_AFTER_FAILURE_MS;
+    if (code === 'routes-unreadable') note({ trouble: (start.trouble ?? 0) + 1 });
   } else if (through) {
     // A Cancel that came when everything was in changes nothing: the read is complete.
     stopped = false;
-    note({ lastCheckAt: Date.now() }, true);
+    note({ lastCheckAt: Date.now(), trouble: 0 }, true);
   }
   publish();
 
@@ -632,12 +851,20 @@ export async function checkHealth(options: { quiet?: boolean } = {}): Promise<vo
   if (took) toast(`Apple Health: ${summaryText(summary)}`, 'success');
   else if (stopped) toast('Stopped. Rilling carries on from here next time.');
   else if (!quiet) {
-    const now = current();
-    const waiting = now.waiting.length;
+    const { waiting, unreadable, seen } = getState().health;
+    const noRoute =
+      waiting === 1
+        ? 'one workout has no route in Health so far'
+        : `${waiting.toLocaleString()} workouts have no route in Health so far`;
+    const notRead =
+      unreadable === 1
+        ? 'the route of one workout could not be read just now'
+        : `the routes of ${unreadable.toLocaleString()} workouts could not be read just now`;
+    const open = [...(waiting ? [noRoute] : []), ...(unreadable ? [notRead] : [])].join(', and ');
     toast(
-      waiting
-        ? `Apple Health: nothing new yet. ${waiting === 1 ? 'One recent workout has' : `${waiting.toLocaleString()} recent workouts have`} no route in Health so far; Rilling asks again at the next read.`
-        : now.seen
+      open
+        ? `Apple Health: nothing new yet, but ${open}. Rilling asks again at the next read.`
+        : seen
           ? 'Apple Health: nothing new.'
           : 'Apple Health showed Rilling no workouts. See the note under Add runs.',
     );

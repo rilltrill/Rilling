@@ -14,9 +14,11 @@ export function Welcome() {
     if (!h.available || !h.connected || h.checking) return null;
     if (h.error) return 'error';
     if (h.waiting > 0) return 'waiting';
+    if (h.unreadable > 0) return 'unreadable';
     if (h.lastCheckAt === null) return null;
     if (h.seen === 0) return 'nothing';
-    return h.withRoute === 0 ? 'no-routes' : null;
+    if (h.withRoute > 0) return null;
+    return h.outdoor > 0 ? 'no-routes' : 'no-outdoor';
   });
   return (
     <section className="welcome glass" aria-label="Welcome">
@@ -36,11 +38,15 @@ export function Welcome() {
           {healthNote === 'error' &&
             'Apple Health is connected, but the last read did not work. Add runs shows why.'}
           {healthNote === 'waiting' &&
-            'Apple Health has a recent workout without its route so far. Rilling asks again each time you open it.'}
+            'Apple Health has a workout without its route so far. Rilling asks again each time you open it.'}
+          {healthNote === 'unreadable' &&
+            'Apple Health could not hand over the route of a workout just now. Rilling asks again each time you open it.'}
           {healthNote === 'nothing' &&
             'Apple Health is connected but showed Rilling no workouts: either there are none yet, or reading was not allowed. Add runs says how to allow it.'}
           {healthNote === 'no-routes' &&
-            'Apple Health is connected, but none of its workouts came with a route. Add runs says how to switch routes on.'}
+            'Apple Health is connected, but none of your outdoor workouts came with a route. Add runs says how to switch routes on.'}
+          {healthNote === 'no-outdoor' &&
+            'Apple Health is connected, but showed Rilling only workouts without a route to draw: indoor sessions and other sports. An outdoor run with its route will show up here.'}
         </p>
       )}
       <div className="welcome-actions">

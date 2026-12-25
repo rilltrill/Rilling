@@ -52,6 +52,9 @@ export function HealthSection() {
   }
 
   const read = health.lastCheckAt !== null;
+  // Outdoor workouts that are not still being asked for their route: of these it is settled
+  // whether they have one.
+  const settled = health.outdoor - health.waiting - health.unreadable;
   const count = (n: number) => `${n.toLocaleString()} workout${n === 1 ? '' : 's'}`;
   return (
     <section className="card">
@@ -72,9 +75,17 @@ export function HealthSection() {
       {!health.checking && health.waiting > 0 && (
         <p className="note">
           {health.waiting === 1
-            ? 'One recent workout is in Health without its route so far.'
-            : `${health.waiting.toLocaleString()} recent workouts are in Health without their routes so far.`}{' '}
+            ? 'One workout is in Health without its route so far.'
+            : `${health.waiting.toLocaleString()} workouts are in Health without their routes so far.`}{' '}
           A route can arrive a little after its workout; Rilling asks again each time it reads.
+        </p>
+      )}
+      {!health.checking && health.unreadable > 0 && (
+        <p className="note">
+          {health.unreadable === 1
+            ? 'Health could not hand over the route of one workout when Rilling last asked.'
+            : `Health could not hand over the routes of ${health.unreadable.toLocaleString()} workouts when Rilling last asked.`}{' '}
+          Rilling asks again each time it reads, for a few days; the other workouts are not held up.
         </p>
       )}
       {read && !health.checking && health.seen === 0 && (
@@ -84,11 +95,18 @@ export function HealthSection() {
           Check now.
         </p>
       )}
-      {read && !health.checking && health.outdoor > 0 && health.withRoute === 0 && (
+      {read && !health.checking && settled > 0 && health.withRoute === 0 && (
         <p className="note">
           <strong>None of your outdoor workouts came with a route.</strong> The likeliest reason is
           that routes are switched off for Rilling: <WhereToAllow />, then press Read everything
           again below.
+        </p>
+      )}
+      {read && !health.checking && health.seen > 0 && health.outdoor === 0 && (
+        <p className="note">
+          Health has shown Rilling only workouts that have no route to draw: indoor sessions and
+          sports other than running, walking, hiking and cycling. An outdoor run recorded with the
+          Workout app, or with any app that saves its route to Health, will show up here.
         </p>
       )}
       <div className="row">

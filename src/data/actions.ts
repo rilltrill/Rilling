@@ -78,12 +78,19 @@ interface Decision {
   removed?: DeletedRun;
 }
 
-/** What tells one run from another without its route: when, how far and whereabouts. */
-type DeletedRun = Pick<Activity, 'startTime' | 'distanceM' | 'bbox'> & { startApprox?: true };
+/**
+ * What tells one run from another without its route: when, how far and whereabouts. `at` is when
+ * it was deleted (notes written before that was kept have none).
+ */
+type DeletedRun = Pick<Activity, 'startTime' | 'distanceM' | 'bbox'> & {
+  startApprox?: true;
+  at?: number;
+};
 
 /** The memory of a deleted run, in the form in which runs are compared (see `isSameRun`). */
 function deletedAsRun(id: string, note: DeletedRun): ActivityLite {
-  return { id, ...note, trackDetail: 'full', importedAt: 0 };
+  const { at: _at, ...run } = note;
+  return { id, ...run, trackDetail: 'full', importedAt: 0 };
 }
 
 let decisions: Record<string, Decision> = {};
@@ -203,7 +210,9 @@ async function persist(
     owe(removes === 'all' ? removes : [...removes, ...replaced]);
     warnStorage(
       err,
-      'Your browser refused to save data (storage full or private browsing). Runs added now will be gone when this tab closes.',
+      isNative()
+        ? 'Rilling could not save to this device (its storage may be full). Runs added now will be gone when the app closes.'
+        : 'Your browser refused to save data (storage full or private browsing). Runs added now will be gone when this tab closes.',
     );
     return;
   }
@@ -582,7 +591,11 @@ async function reloadFromStorage(): Promise<void> {
   await refreshTerritory();
 }
 
-function existing(s: AppState = getState(), withDeleted = false): ExistingActivity[] {
+function existing(
+  s: AppState = getState(),
+  withDeleted = false,
+  deletedSince?: number,
+): ExistingActivity[] {
   const list = s.activities.map((a) => {
     const e: ExistingActivity = toLite(a);
     if (a.cachedAt !== undefined) e.cachedAt = a.cachedAt;
@@ -600,6 +613,8 @@ function existing(s: AppState = getState(), withDeleted = false): ExistingActivi
     const here = new Set(s.activities.map((a) => a.id));
     for (const [id, decision] of Object.entries(decisions)) {
       if (!decision.removed || here.has(id)) continue;
+      // See `IngestOptions.keepDeletedSince`: a deletion up to that moment does not count.
+      if (deletedSince !== undefined && !((decision.removed.at ?? 0) > deletedSince)) continue;
       list.push({ ...deletedAsRun(id, decision.removed), removed: true });
     }
   }
@@ -1191,6 +1206,12 @@ interface IngestOptions {
    */
   keepDeleted?: boolean;
   /**
+   * For such a source while it reads everything again at the user's request, which is the way to
+   * get deleted runs back: only runs deleted after this moment (when the request was made) count
+   * as still here. A run deleted while that read is still unfinished stays deleted.
+   */
+  keepDeletedSince?: number;
+  /**
    * For a job in several parts: do not work the territory out again after this part. The caller
    * does it once, with `refreshTerritory`, when the last part is in. (Each refresh replays every
    * run that comes after the new ones; a long history a page at a time would do that per page.)
@@ -1453,7 +1474,13 @@ export function ingestParsed(
     source,
     // Only a source that reads by itself treats deleted runs as still here; a file is imported
     // on purpose.
-    existing: existing(getState(), options.cachedAt !== undefined || options.keepDeleted === true),
+    existing: existing(
+      getState(),
+      options.cachedAt !== undefined ||
+        options.keepDeleted === true ||
+        options.keepDeletedSince !== undefined,
+      options.keepDeletedSince,
+    ),
     params: getState().settings.loopParams,
     ...(options.cachedAt !== undefined ? { cachedAt: options.cachedAt } : {}),
   };
@@ -1524,6 +1551,7 @@ export async function removeActivities(ids: readonly string[], forget = true): P
             distanceM: a.distanceM,
             bbox: a.bbox,
             ...(a.startApprox ? { startApprox: true as const } : {}),
+            at: Date.now(),
           },
         };
       } else if (id in decisions) {
@@ -1819,6 +1847,7 @@ function sanitizeDeleted(raw: unknown): DeletedRun | null {
     distanceM: r.distanceM,
     bbox: [...r.bbox],
     ...(r.startApprox === true ? { startApprox: true as const } : {}),
+    ...(finite(r.at) && r.at > 0 ? { at: r.at } : {}),
   };
 }
 

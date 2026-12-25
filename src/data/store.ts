@@ -86,8 +86,10 @@ export interface HealthStatus {
   withRoute: number;
   /** How many were outdoor runs, walks, hikes or rides: the ones that should have a route. */
   outdoor: number;
-  /** Recent outdoor workouts whose route has not reached Health yet; asked for again. */
+  /** Runs, walks, hikes and rides whose route has not reached Health yet; asked for again. */
   waiting: number;
+  /** The same, whose route Health could not hand over at the last read. */
+  unreadable: number;
   /** A message for the user when the last read failed. */
   error: string | null;
 }
@@ -158,6 +160,7 @@ let state: AppState = {
     withRoute: 0,
     outdoor: 0,
     waiting: 0,
+    unreadable: 0,
     error: null,
   },
 };
