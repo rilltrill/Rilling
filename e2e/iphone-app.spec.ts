@@ -132,16 +132,18 @@ test('a workout that is in Health before its route waits for it', async ({ page 
 
   // Not written off as a run without a route, and the empty screen says what is going on.
   await expect(
-    toast(page, /nothing new yet\. One recent workout has no route in Health so far/),
+    toast(page, /nothing new yet, but one workout has no route in Health so far/),
   ).toBeVisible();
   await expect(
-    page.getByText('Apple Health has a recent workout without its route so far.', { exact: false }),
+    page.getByText('Apple Health has a workout without its route so far.', { exact: false }),
   ).toBeVisible();
   await openSection(page, 'Add runs');
   const card = page.locator('.card', {
     has: page.getByRole('heading', { name: 'Apple Health', exact: true }),
   });
-  await expect(card).toContainText('One recent workout is in Health without its route so far.');
+  await expect(card).toContainText('One workout is in Health without its route so far.');
+  // While the route is still awaited, nothing says that routes are switched off.
+  await expect(card).not.toContainText('None of your outdoor workouts came with a route');
   await expect(page.locator('.card', { hasText: /^Apple Health ·/ })).toHaveCount(0);
 
   // The route arrives. Health's list of workouts does not change, yet the next start finds it.
@@ -150,7 +152,32 @@ test('a workout that is in Health before its route waits for it', async ({ page 
   await expect(subline(page)).toHaveText('1 loop from 1 run');
   await expect(toast(page, 'Apple Health: 1 run added')).toBeVisible();
   const calls = (await shell(page)).calls;
-  expect(calls.filter((c) => c === 'RillingHealth.keepAwake')).toHaveLength(2);
+  // "The screen may lock" as the page starts (one loaded again in mid-read never said so), then
+  // on for the read and off after it.
+  expect(calls.filter((c) => c === 'RillingHealth.keepAwake')).toHaveLength(3);
+});
+
+test('a Health that holds only indoor sessions is not told that routes are switched off', async ({
+  page,
+}) => {
+  await asIPhoneApp(page, [
+    block(0, { indoor: true }),
+    block(1, { type: 'HKWorkoutActivityTypeYoga', noRoute: true }),
+  ]);
+  await openApp(page);
+  await page.getByRole('button', { name: 'Connect Apple Health' }).click();
+
+  // The empty screen says what Health showed, and does not send the user to a switch.
+  const note = page.locator('.welcome .note');
+  await expect(note).toContainText('showed Rilling only workouts without a route to draw');
+  await expect(note).not.toContainText('switch routes on');
+  await openSection(page, 'Add runs');
+  const card = page.locator('.card', {
+    has: page.getByRole('heading', { name: 'Apple Health', exact: true }),
+  });
+  await expect(card).toContainText('Health has shown 2 workouts so far, 0 with a route.');
+  await expect(card).toContainText('only workouts that have no route to draw');
+  await expect(card).not.toContainText('None of your outdoor workouts came with a route');
 });
 
 test('a run deleted here stays deleted until everything is read again', async ({ page }) => {
