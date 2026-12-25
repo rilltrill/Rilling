@@ -215,24 +215,26 @@ async function autoSync(backOnline = false): Promise<void> {
     await clearExpired();
   } finally {
     autoSyncing = false;
+    // The job this pass was waiting for may have ended while the pass itself was still at work.
+    lookWhenIdle?.();
   }
 }
 
-/** Set while an automatic sync waits for another job to end: calling it gives the wait up. */
-let stopWaitingForIdle: (() => void) | null = null;
+/** Set while an automatic sync waits for another job to end: looks whether it is over. */
+let lookWhenIdle: (() => void) | null = null;
 
 /** Make the automatic sync as soon as no job is running. */
 function whenIdle(backOnline: boolean): void {
-  if (stopWaitingForIdle) return;
-  const stop = subscribe(() => {
-    if (isBusy()) return;
-    stopWaitingForIdle?.();
-    void autoSync(backOnline);
-  });
-  stopWaitingForIdle = () => {
+  if (lookWhenIdle) return;
+  const look = () => {
+    // While the pass that asked for this is still running, its own end looks again.
+    if (isBusy() || autoSyncing) return;
     stop();
-    stopWaitingForIdle = null;
+    lookWhenIdle = null;
+    void autoSync(backOnline);
   };
+  const stop = subscribe(look);
+  lookWhenIdle = look;
 }
 
 /**

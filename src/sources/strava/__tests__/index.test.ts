@@ -68,6 +68,8 @@ const app = vi.hoisted(() => ({
    */
   closedDuringPurge: false,
   busy: false,
+  /** Something that happens while a clear-out is being looked into. */
+  whilePurging: null as (() => void) | null,
   /** Who asked to be told when the app's state changes (a job ending is such a change). */
   listeners: new Set<() => void>(),
   /** How often a running job was abandoned (its remaining results thrown away). */
@@ -131,6 +133,13 @@ vi.mock('../../../data/actions', () => ({
   // The stale-cache clear-out as the app does it: runs cached more than seven days ago go,
   // unless a job is running.
   purgeExpiredStrava: async () => {
+    if (app.whilePurging) {
+      const happens = app.whilePurging;
+      app.whilePurging = null;
+      happens();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      return 0;
+    }
     if (app.busy) return 0;
     const old = app.state.activities
       .filter((a) => a.cachedAt !== undefined && Date.now() - a.cachedAt > 7 * 86_400_000)
@@ -451,6 +460,7 @@ beforeEach(() => {
   app.purgedAfterIngests.length = 0;
   app.closedDuringPurge = false;
   app.busy = false;
+  app.whilePurging = null;
   app.listeners.clear();
   app.abandoned = 0;
   app.cancel = null;
@@ -1511,6 +1521,20 @@ describe('a sync', () => {
       );
       expect(loadSession()?.lastSyncAt).toBe(T0 + 30 * 60_000);
       // It waited once; nobody is left listening.
+      expect(app.listeners.size).toBe(0);
+    });
+
+    it('does not lose that sync when the other job ends while it is still looking round', async () => {
+      await opened();
+      vi.setSystemTime(T0 + 30 * 60_000);
+      app.busy = true;
+      // The job ends in the very moment in which this pass looks whether old runs want clearing.
+      app.whilePurging = jobEnds;
+      fire('visibilitychange');
+      await settle();
+      expect(strava.listCalls().filter((c) => c.url.searchParams.get('page') === '1')).toHaveLength(
+        1,
+      );
       expect(app.listeners.size).toBe(0);
     });
 
