@@ -438,6 +438,13 @@ function endsText(
   if (activity.forceClose) {
     // Closed by hand over next to nothing: there is no line to speak of.
     const line = loops.bridge !== null && gap >= 0.5;
+    const lost = -(loops.byHandM2 ?? 0);
+    if (lost > 0) {
+      // The line took the place of a join that closed more: undoing gives that back. The loop
+      // finder's figure is the difference of two areas and good to a few parts in a hundred.
+      const about = Number(lost.toPrecision(2));
+      return ` You closed this one by hand, but it would enclose about ${areaText(about, u)} more without that.`;
+    }
     if (loops.byHandM2 === 0) {
       // Asking for the line made no difference to the ground. Within the finish setting the line
       // may be one that would be drawn anyway (the run was closed by hand under a lower setting,

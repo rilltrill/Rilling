@@ -1789,6 +1789,7 @@ describe('how long the card gets', () => {
     ['by hand', { endGapM: 950, bridge: BRIDGE, byHandM2: 31_000 }, { forceClose: true }],
     ['by hand, nothing added', { endGapM: 260, bridge: BRIDGE, byHandM2: 0 }, { forceClose: true }],
     ['by hand, not needed', { endGapM: 180, bridge: BRIDGE, byHandM2: 0 }, { forceClose: true }],
+    ['by hand, at a loss', { endGapM: 180, bridge: BRIDGE, byHandM2: -4680 }, { forceClose: true }],
     ['finish joined', { joins: [{ end: 'finish', line: BRIDGE, lengthM: 64 }] }, {}],
     [
       'both joined',
@@ -2192,6 +2193,36 @@ describe('checked against the real loop finder', () => {
     expect(verdict.state).toBe('none');
     expect(verdict.detail).toMatch(/^Even with finish joined to start/);
     expect(verdict.canForceClose).toBe(false);
+  });
+
+  it('a run closed by hand that would enclose more left to itself is told how much', () => {
+    // Round a 248 x 126 m block and on along the home street, the recording starting 57 m up
+    // the side street. Left to itself the start is joined to the street: the whole block.
+    // Closed by hand, the line from finish to start cuts a corner of it off.
+    const home = [
+      pt(183, 62),
+      pt(183, 126),
+      pt(-65, 126),
+      pt(-65, 5),
+      pt(495, 5),
+      pt(495, 0),
+      pt(0, 0),
+    ];
+    for (const shape of [home, home.slice().reverse()]) {
+      const open = replay([imported('home', shape)], METRIC);
+      const closed = replay([imported('home', shape, { patch: { forceClose: true } })], METRIC);
+      expect(open.loops.joins).toHaveLength(1);
+      expect(open.verdict.canForceClose).toBe(false);
+      expect(open.verdict.detail).toMatch(/^One loop around 3\.10 ha, all of it new ground\./);
+      const lost = open.loops.areaM2 - closed.loops.areaM2;
+      expect(lost).toBeGreaterThan(4500);
+      expect(lost).toBeLessThan(4900);
+      expect(closed.loops.byHandM2! / -lost).toBeCloseTo(1, 1);
+      expect(closed.verdict.canForceClose).toBe(false);
+      expect(closed.verdict.detail).toBe(
+        'One loop around 2.64 ha, all of it new ground. You closed this one by hand, but it would enclose about 4,600 m² more without that.',
+      );
+    }
   });
 
   it('a run closed by hand whose line is now drawn anyway is told the line is there', () => {

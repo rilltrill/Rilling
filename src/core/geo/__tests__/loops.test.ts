@@ -1633,6 +1633,30 @@ describe('findLoops: what closing by hand is worth', () => {
     expect(asItIs.byHandM2).toBe(0);
   });
 
+  it('is below zero on a run closed by hand that would enclose more left to itself', () => {
+    // Round a 248 x 126 m block and on along the home street, the recording starting 57 m up the
+    // side street: left to itself that end is joined to the street and the run has the whole
+    // block, some 3.1 ha. The line from finish to start cuts a corner of 0.47 ha off it.
+    const home: XY[] = [
+      [183, 62],
+      [183, 126],
+      [-65, 126],
+      [-65, 5],
+      [495, 5],
+      [495, 0],
+      [0, 0],
+    ];
+    for (const shape of [home, home.slice().reverse()]) {
+      const { asItIs, byHand, added } = both(shape);
+      expect(asItIs.joins).toHaveLength(1);
+      expect(asItIs.byHandM2).toBe(0);
+      expect(byHand.bridge).not.toBeNull();
+      expect(byHand.joins).toBeUndefined();
+      expect(added).toBeLessThan(-4000);
+      expect(byHand.byHandM2! / added).toBeCloseTo(1, 1);
+    }
+  });
+
   it('counts an edge that moves a little as nothing', () => {
     // A lap of a block, then 300 m away along the street and 20 m round a corner. The line home
     // runs beside that street and shifts the block's edge by some tens of m²: no more ground in
