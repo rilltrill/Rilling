@@ -3,16 +3,14 @@
 #   simulator   every push that touches the app: builds it for the iOS Simulator, starts it there
 #               and has a UI test connect Apple Health and read workouts from it. Then builds
 #               the app for a real iPhone, unsigned, and keeps that file with the run.
-#               (no-mac and simulator-intel: the same on an Intel Mac, when no other was free.)
 #   testflight  optional: a signed build, uploaded to TestFlight, from where it installs on your
 #               iPhone. Runs on pushes to main (once the simulator job has passed) and from
 #               "Run workflow", and only when the four secrets below exist. See "iPhone app" in
 #               the README.
 #
-# GitHub's Apple-silicon Macs are sometimes all taken. It gives up after about 15 minutes ("The
-# job was not acquired by Runner of type hosted even after multiple attempts"), and the check
-# then goes to one of its Intel Macs by itself: slower, the same steps. If none of those is free
-# either, nothing was built, and "Re-run failed jobs" on the run's page tries again.
+# When no Mac is free, GitHub gives up after about 15 minutes and the run fails with "The job was
+# not acquired by Runner of type hosted even after multiple attempts". Nothing was built then:
+# "Re-run failed jobs" on the run's page tries again.
 #
 # A green simulator job can carry a warning. Both kinds are about the cloud Mac, not the app:
 # "running the UI test once more" (the Simulator did not start the app, or did not answer the
@@ -61,15 +59,16 @@ env:
 jobs:
   simulator:
     name: Build and try in the iOS Simulator
-    # An Apple-silicon Mac. These are sometimes all taken (see the note at the top): the two
-    # jobs after this one then put the same steps on an Intel Mac.
-    runs-on: macos-26-intel
-    timeout-minutes: 75
+    # An Apple-silicon Mac. These are sometimes all taken; see the note at the top. GitHub's
+    # Intel Macs are no way out, and were tried as one: the Simulator there took a quarter of an
+    # hour to start, and the test below had not got the app open after 25 minutes more.
+    runs-on: macos-latest
+    timeout-minutes: 45
     # A newer push makes the check of an older one pointless.
     concurrency:
       group: iphone-simulator-${{ github.ref }}
       cancel-in-progress: true
-    steps: &simulator_steps
+    steps:
       - uses: actions/checkout@v7
 
       # The newest released Xcode on this Mac, picked by hand, the same way as in the signing
@@ -334,51 +333,6 @@ jobs:
           retention-days: 30
           if-no-files-found: ignore
 
-  # A job that never got a Mac ends as "cancelled". So does one that a newer push took the place
-  # of, and one that ran out of time. Only the first kind is worth another Mac, and only while
-  # its commit is still the newest on the branch.
-  no-mac:
-    name: Was no Mac free?
-    needs: simulator
-    if: ${{ !cancelled() && needs.simulator.result == 'cancelled' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      actions: read
-      contents: read
-    outputs:
-      intel: ${{ steps.why.outputs.intel }}
-    steps:
-      - id: why
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          jobs="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100"
-          mac=$(gh api "$jobs" --jq '[.jobs[] | select(.name == "Build and try in the iOS Simulator")][0]
-            | if . == null then "?" else "mac=" + (.runner_name // "") end') || mac='?'
-          newest=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha) || newest='?'
-          echo "The cancelled job: $mac. Newest commit on $GITHUB_REF_NAME: $newest. This run: $GITHUB_SHA."
-          if [ "$mac" != 'mac=' ]; then
-            echo "The job had a Mac, or GitHub did not say: not started again."
-          elif [ "$newest" != "$GITHUB_SHA" ]; then
-            echo "This is no longer the newest commit: not started again."
-          else
-            echo "::warning::No Apple-silicon Mac was free. The check goes to one of GitHub's Intel Macs."
-            echo "intel=true" >> "$GITHUB_OUTPUT"
-          fi
-
-  # The same steps on an Intel Mac, which is slower and so gets more time.
-  simulator-intel:
-    name: Build and try in the iOS Simulator (Intel Mac)
-    needs: no-mac
-    if: ${{ !cancelled() && needs.no-mac.outputs.intel == 'true' }}
-    runs-on: macos-26-intel
-    timeout-minutes: 75
-    concurrency:
-      group: iphone-simulator-intel-${{ github.ref }}
-      cancel-in-progress: true
-    steps: *simulator_steps
-
   # Secrets cannot be read in a job's `if`, so "are they all there?" becomes an output.
   signing-check:
     name: TestFlight secrets present?
@@ -411,18 +365,17 @@ jobs:
   # NOT YET RUN FOR REAL: this job needs a paid Apple developer account, which the build check
   # does not have. It follows Apple's documented flow, but expect to adjust it at the first run.
   #
-  # A push to main uploads only a build that passed the simulator job, on either kind of Mac.
-  # "Run workflow" uploads whatever that job says (it is the way to get a build out when no Mac
-  # was free for the check), but waits for it to end. An upload under way is never cancelled by
-  # a newer push.
+  # A push to main uploads only a build that passed the simulator job. "Run workflow" uploads
+  # whatever that job says (it is the way to get a build out when no Mac was free for the
+  # check), but waits for it to end. An upload under way is never cancelled by a newer push.
   testflight:
     name: Signed build to TestFlight
-    needs: [signing-check, simulator, simulator-intel]
+    needs: [signing-check, simulator]
     if: >-
       always() &&
       needs.signing-check.outputs.enabled == 'true' &&
       ((github.event_name == 'push' && github.ref == 'refs/heads/main' &&
-        (needs.simulator.result == 'success' || needs.simulator-intel.result == 'success')) ||
+        needs.simulator.result == 'success') ||
        (github.event_name == 'workflow_dispatch' && inputs.testflight))
     runs-on: macos-latest
     timeout-minutes: 90
