@@ -78,6 +78,12 @@ const SEAL_SIMPLIFY_CM = 30;
 const SEAL_INSET_CM = 80;
 /** Loops spanning more than this (integer units, 1.5 degrees) are merged without sealing. */
 const SEAL_MAX_SPAN = 15_000_000;
+/**
+ * The columns of coarse blocks that hold the ground next to the 180° meridian: the last one west
+ * of the line and the first one east of it (which is stored from -180 up).
+ */
+const LAST_CELL = Math.floor((HALF_TURN - 1) / (TILE << COARSE));
+const FIRST_CELL = Math.floor(-HALF_TURN / (TILE << COARSE));
 
 export interface TerritoryInput {
   activityId: string;
@@ -242,15 +248,21 @@ export class TerritoryBuilder {
     }
     const polygons: MultiPolygon = [];
     for (const island of this.islands()) {
+      // Ground on both sides of the 180° meridian is stored a whole turn apart (see `merge`).
+      // It is put together again here, the part beyond the line written on past 180 as the
+      // loops over it are: one block comes out as one shape, with no edge along the line.
+      const turned = liesAcrossLine(island);
+      const westOf = (node: Node) =>
+        node.bx * (TILE << node.level) + (turned && node.bx < 0 ? TURN : 0);
       // Each island is stitched in its own small coordinates, however far apart islands are.
       const first = island[0]!;
-      const ox = first.bx * (TILE << first.level);
+      const ox = westOf(first);
       const oy = first.by * (TILE << first.level);
       const clipper = new Clipper64();
       clipper.preserveCollinear = false;
       for (const node of island) {
         const size = TILE << node.level;
-        const dx = node.bx * size - ox;
+        const dx = westOf(node) - ox;
         const dy = node.by * size - oy;
         clipper.addSubject(node.paths ? shift(node.paths, dx, dy) : [square(dx, dy, size)]);
       }
@@ -287,7 +299,7 @@ export class TerritoryBuilder {
    * that run on past 180, while a loop wholly beyond the line arrives with longitudes from -180
    * up. Stored as they come, the ground they share would be held twice, a world apart. So a shape
    * is cut at the line, and what lies beyond it is stored where that ground is always written.
-   * (The two halves of a block across the line then count as two regions; its area is right.)
+   * (`snapshot` puts the two halves of a block across the line together again.)
    */
   private merge(piece: Paths64, cx: number, cy: number): void {
     if (!piece.length) return;
@@ -505,16 +517,27 @@ export class TerritoryBuilder {
 
     const loopsCm = toCm(loops);
     let local = loopsCm;
-    const near = this.collect(
-      {
-        left: Math.floor(b.left - reach / kx) + cx,
-        top: Math.floor(b.top - reach / ky) + cy,
-        right: Math.ceil(b.right + reach / kx) + cx,
-        bottom: Math.ceil(b.bottom + reach / ky) + cy,
-      },
-      cx,
-      cy,
-    );
+    const around: Rect64 = {
+      left: Math.floor(b.left - reach / kx) + cx,
+      top: Math.floor(b.top - reach / ky) + cy,
+      right: Math.ceil(b.right + reach / kx) + cx,
+      bottom: Math.ceil(b.bottom + reach / ky) + cy,
+    };
+    const near = this.collect(around, cx, cy);
+    // Ground beyond the 180° meridian is stored under its other spelling (see `merge`), a whole
+    // turn away from where these loops would look for it. Fetch it from there, into this frame.
+    for (const turn of [
+      around.right > HALF_TURN ? TURN : 0,
+      around.left < -HALF_TURN ? -TURN : 0,
+    ]) {
+      if (!turn) continue;
+      const beyond = this.collect(
+        { ...around, left: around.left - turn, right: around.right - turn },
+        cx - turn,
+        cy,
+      );
+      for (const path of beyond) near.push(path);
+    }
     if (near.length) {
       // The new loops plus the territory within reach of them. (The same pass stitches tile seams.)
       const joined: Paths64 = [];
@@ -546,7 +569,8 @@ export class TerritoryBuilder {
 
   /**
    * Groups of nodes that can possibly touch one another: blocks of 2^COARSE tiles that are
-   * occupied and adjacent (corners included) belong to the same island.
+   * occupied and adjacent (corners included) belong to the same island. The last block before
+   * the 180° meridian and the first one beyond it are adjacent too.
    */
   private islands(): Node[][] {
     const parent = new Map<string, string>();
@@ -590,6 +614,11 @@ export class TerritoryBuilder {
           if (parent.has(other)) parent.set(find(other), find(k));
         }
       }
+      if (x !== LAST_CELL) continue;
+      for (let j = -1; j <= 1; j++) {
+        const other = `${FIRST_CELL},${y + j}`;
+        if (parent.has(other)) parent.set(find(other), find(k));
+      }
     }
     const groups = new Map<string, Node[]>();
     for (const node of this.nodes.values()) {
@@ -613,6 +642,26 @@ export class TerritoryBuilder {
 }
 
 // ------------------------------------------------------------------------------------- helpers
+
+/** The columns of coarse blocks a node lies in: the first, and how many. */
+function columnsOf(node: Node): [first: number, count: number] {
+  if (node.level <= COARSE) return [Math.floor(node.bx / 2 ** (COARSE - node.level)), 1];
+  const span = 2 ** (node.level - COARSE);
+  return [node.bx * span, span];
+}
+
+/** True for an island with ground next to the 180° meridian on both sides of it. */
+function liesAcrossLine(island: readonly Node[]): boolean {
+  let west = false;
+  let east = false;
+  for (const node of island) {
+    const [first, count] = columnsOf(node);
+    if (first <= LAST_CELL && LAST_CELL < first + count) west = true;
+    if (first <= FIRST_CELL && FIRST_CELL < first + count) east = true;
+    if (west && east) return true;
+  }
+  return false;
+}
 
 /**
  * A multipolygon as clean integer paths around a nearby origin: outer rings counter-clockwise,

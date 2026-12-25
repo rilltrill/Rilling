@@ -21,6 +21,32 @@ export interface CleanedTrack {
   avgSpeedMps: number | null;
   /** The fastest speed that was kept up for about a minute, as the crow flies, or null. */
   peakSpeedMps: number | null;
+  /**
+   * The speed it went at while it was going: for half of the time it was on the move it went
+   * faster than this, for half slower, taken ten seconds at a time. Standing at a crossing and
+   * slowing down for it pull the average down, a rider's more than a runner's, and leave this
+   * where it is. Null without usable timestamps, and for a recording that stood about for
+   * longer than it moved.
+   */
+  cruiseSpeedMps: number | null;
+  /**
+   * True when it kept a speed up for longer than any runner does (see BEYOND_RUNNING): that
+   * much of it was not done on foot, whatever the source calls it.
+   */
+  beyondRunning: boolean;
+  /**
+   * The longest it was on the move in one go without ever going faster than a runner might
+   * (RUNNER_MPS), in seconds: the run in a recording that also holds a drive. A ride is that
+   * slow where it stops and sets off again, for seconds at a time. Where the positions are too
+   * far apart in time to tell, a stretch counts if it could have been run. Null without usable
+   * timestamps.
+   */
+  onFootS: number | null;
+  /**
+   * Metres of the recording that were cut out as driven: the lift home with the watch still on.
+   * Not part of `distanceM`. 0 when nothing was cut.
+   */
+  drivenM: number;
 }
 
 export interface CleanOptions {
@@ -98,8 +124,35 @@ const SUSTAINED_S = 45;
 
 /** Slower than this is standing about (GPS shimmer included), not moving. */
 const CRAWL_MPS = 0.5;
+/** The speed a recording went at is read off stretches of this many seconds (see `speedProfile`). */
+const PROFILE_WINDOW_S = 10;
+/** ...leaving out those in which it got nowhere, as the crow flies: slower than this, m/s. */
+const GOING_MPS = 1;
+/**
+ * Up to this speed a stretch may have been run by anybody who runs: 2:47 per kilometre. Faster
+ * than that, it is not counted as time on foot for certain (it may still have been).
+ */
+const RUNNER_MPS = 6;
+/**
+ * What no runner does: a speed in m/s, and the seconds spent at it or faster in one recording.
+ * In a race the world's best hold 6 m/s (2:47 per kilometre) for about an hour, 6.25 for half an
+ * hour, 6.5 for 18 minutes, 6.75 for 9, 7 for 5 and 8 m/s for a minute and a half. In a session
+ * of repeats with rests they add up to more: some 40 minutes at 6, 30 at 6.25, 20 at 6.5, 12 at
+ * 6.75, 9 at 7 and 5 at 8 m/s. Each line leaves room above that. Anybody else is nowhere near.
+ */
+const BEYOND_RUNNING: readonly (readonly [mps: number, seconds: number])[] = [
+  [6, 90 * 60],
+  [6.25, 50 * 60],
+  [6.5, 30 * 60],
+  [6.75, 20 * 60],
+  [7, 12 * 60],
+  [7.5, 10 * 60],
+  [8, 8 * 60],
+  [9, 5 * 60],
+  [10, 3 * 60],
+];
 
-function onFoot(sport: Sport | undefined): boolean {
+export function onFoot(sport: Sport | undefined): boolean {
   return sport === 'run' || sport === 'trail-run' || sport === 'walk' || sport === 'hike';
 }
 
@@ -279,6 +332,12 @@ export function cleanTrack(
   markLifts(samples, options.reportedDistanceM);
   const foot = onFoot(sport);
   const pace = foot ? movingPace(samples) : null;
+  // What this recording could cover between two samples, as the crow flies: well above its own
+  // pace on foot, and for anything else whatever a vehicle keeps up.
+  const reachMps =
+    pace !== null
+      ? Math.max(LIFT_FLOOR_MPS, LIFT_PACE_FACTOR * pace)
+      : maxPlausibleSpeed(sport, MAX_MOVING_GAP_S + 1);
 
   const isJump = (a: Sample, b: Sample): boolean => {
     const d = haversineM(a.p, b.p);
@@ -337,10 +396,15 @@ export function cleanTrack(
     }
   }
   flush();
-  pieces = settle(pieces, isJump);
+  pieces = settle(pieces, isJump, reachMps);
 
   const speeds = pieces.map(windowSpeeds);
-  if (foot) pieces = cutDriven(pieces, speeds);
+  let drivenM = 0;
+  if (foot) {
+    const whole = wayM(pieces);
+    pieces = cutDriven(pieces, speeds);
+    drivenM = Math.max(0, whole - wayM(pieces));
+  }
   let peak = 0;
   for (const sustained of speeds) {
     if (sustained) for (const v of sustained) if (v > peak) peak = v;
@@ -383,6 +447,7 @@ export function cleanTrack(
   for (const s of segments) pointCount += s.length;
   const durationS = sawTime && movingS > 0 ? movingS : null;
   const avgSpeedMps = paceS >= 60 && paceM > 0 ? paceM / paceS : null;
+  const profile = speedProfile(pieces);
 
   return {
     segments,
@@ -393,6 +458,110 @@ export function cleanTrack(
     bbox: bboxOfPoints(segments),
     avgSpeedMps,
     peakSpeedMps: peak > 0 ? peak : null,
+    cruiseSpeedMps: profile.cruiseMps,
+    beyondRunning: profile.beyondRunning,
+    onFootS: profile.onFootS,
+    drivenM,
+  };
+}
+
+/** The way along all the pieces, from sample to sample, in metres. */
+function wayM(pieces: readonly Sample[][]): number {
+  let sum = 0;
+  for (const piece of pieces) {
+    for (let i = 1; i < piece.length; i++) sum += haversineM(piece[i - 1]!.p, piece[i]!.p);
+  }
+  return sum;
+}
+
+/**
+ * How fast a recording went, read off every PROFILE_WINDOW_S of it along the route (so a bend
+ * or a lap of a track counts very nearly in full): the speed it was above for half of the time it
+ * was going, whether any speed was kept up for longer than a runner could, and the longest it
+ * went in one go at no more than a runner's speed.
+ */
+function speedProfile(pieces: readonly Sample[][]): {
+  cruiseMps: number | null;
+  beyondRunning: boolean;
+  onFootS: number | null;
+} {
+  const BIN = 0.05;
+  const secondsAt = new Float64Array(Math.ceil(25 / BIN) + 1);
+  const secondsFrom = BEYOND_RUNNING.map(() => 0);
+  let watched = 0;
+  let going = 0;
+  let onFootS = 0;
+  let timed = false;
+  for (const piece of pieces) {
+    const n = piece.length;
+    if (n < 2 || !Number.isFinite(piece[0]!.t) || !Number.isFinite(piece[n - 1]!.t)) continue;
+    timed = true;
+    let j = 0;
+    let half = 0;
+    /** Time on the move since this piece began or last went faster than a runner. */
+    let calm = 0;
+    for (let i = 0; i < n - 1; i++) {
+      if (j < i) j = i;
+      while (j < n - 1 && piece[j]!.t - piece[i]!.t < PROFILE_WINDOW_S) j++;
+      const dt = piece[j]!.t - piece[i]!.t;
+      if (dt > 2 * PROFILE_WINDOW_S) {
+        // A hole: a pause, or a log with more than twenty seconds between its positions. How
+        // fast it went in there cannot be read. That it may have been on foot can: it got
+        // somewhere, and no faster than a runner as the crow flies.
+        if (j === i + 1) {
+          const crow = haversineM(piece[i]!.p, piece[j]!.p) / dt;
+          if (crow >= RUNNER_MPS) calm = 0;
+          else if (crow >= GOING_MPS) {
+            calm += dt;
+            if (calm > onFootS) onFootS = calm;
+          }
+        }
+        continue;
+      }
+      if (dt < PROFILE_WINDOW_S) continue;
+      // Measured in two strides, by way of the sample halfway: from sample to sample every
+      // shimmer of the position would add to the way, and make a noisy recording a fast one.
+      if (half < i) half = i;
+      while (half < j && piece[half]!.t - piece[i]!.t < dt / 2) half++;
+      const way = haversineM(piece[i]!.p, piece[half]!.p) + haversineM(piece[half]!.p, piece[j]!.p);
+      const speed = way / dt;
+      if (speed >= RUNNER_MPS) calm = 0;
+      // The stretch stands for the time until the next one begins.
+      const lasts = piece[i + 1]!.t - piece[i]!.t;
+      if (!(lasts > 0)) continue;
+      watched += lasts;
+      // Standing still, the position shimmers and adds up to a walk along the route: whether
+      // anyone got anywhere is told as the crow flies.
+      if (haversineM(piece[i]!.p, piece[j]!.p) < GOING_MPS * dt) continue;
+      secondsAt[Math.min(secondsAt.length - 1, Math.floor(speed / BIN))]! += lasts;
+      going += lasts;
+      BEYOND_RUNNING.forEach(([mps], k) => {
+        if (speed >= mps) secondsFrom[k]! += lasts;
+      });
+      if (speed < RUNNER_MPS) {
+        calm += lasts;
+        if (calm > onFootS) onFootS = calm;
+      }
+    }
+  }
+  let cruiseMps: number | null = null;
+  // Somebody who stands for longer than they move is not on the way somewhere: repeats on a
+  // track, with rests. The speed of the repeats says little about what the recording was.
+  if (going >= 60 && going >= watched / 2) {
+    let below = 0;
+    for (let b = 0; b < secondsAt.length; b++) {
+      const here = secondsAt[b]!;
+      if (below + here >= going / 2) {
+        cruiseMps = (b + (here > 0 ? (going / 2 - below) / here : 0)) * BIN;
+        break;
+      }
+      below += here;
+    }
+  }
+  return {
+    cruiseMps,
+    beyondRunning: BEYOND_RUNNING.some(([, limit], k) => secondsFrom[k]! >= limit),
+    onFootS: timed ? onFootS : null,
   };
 }
 
@@ -403,14 +572,18 @@ export function cleanTrack(
  * then returns: the piece in between is a stray, recognisable because the track on either side of
  * it fits together again, and it is thrown away. Or it drifts off smoothly and then snaps back in
  * one step: nothing is thrown away, the two sides are simply joined. A recording may also start
- * or end on a wrong fix; there is nothing to fit that against, so only a short piece that is a
- * small fraction of the whole, and that the rest of the track never comes near, is called a stray
- * there. What is left split is what a jump really means: the device was carried somewhere else.
+ * or end on a wrong fix; there is nothing beyond it to fit that against, so a short piece there
+ * that is a small fraction of the whole is called a stray unless something speaks for it: the
+ * track next to it plainly went wrong, or the runner could have run from one to the other and the
+ * piece brings the recording back towards its other end. What is left split is what a jump really
+ * means: the device was carried somewhere else.
  */
-function settle(pieces: Sample[][], isJump: (a: Sample, b: Sample) => boolean): Sample[][] {
+function settle(
+  pieces: Sample[][],
+  isJump: (a: Sample, b: Sample) => boolean,
+  reachMps: number,
+): Sample[][] {
   if (pieces.length < 2) return pieces;
-  // (Untimed pieces have no span, compare false below, and are never strays.)
-  const spanOf = (piece: Sample[]) => piece[piece.length - 1]!.t - piece[0]!.t;
   const endOf = (piece: Sample[]) => piece[piece.length - 1]!;
   const append = <T>(to: T[], items: readonly T[]) => {
     for (const item of items) to.push(item);
@@ -448,13 +621,23 @@ function settle(pieces: Sample[][], isJump: (a: Sample, b: Sample) => boolean): 
   //    after drifting off or standing still while the runner ran on. Nothing is taken out; the
   //    two sides are joined.
   //    Both come before the edges are judged, so that the true first or last minute of a run is
-  //    not taken for a stray because the receiver wandered off just before or after it.
+  //    not taken for a stray because the receiver wandered off just before or after it. But a
+  //    short piece at the very start or end is as likely a wrong fix as the truth, and is not
+  //    joined on trust: see `believed` and `mend`.
+  const doubtful = doubtfulEnds(kept, reachMps);
   const out: Sample[][] = [];
   for (const piece of kept) {
     const before = out[out.length - 1];
-    if (before && mend(before, piece)) continue;
-    if (before && isCorrection(endOf(before), piece[0]!)) append(before, piece);
-    else out.push(piece);
+    if (before && mend(before, piece, doubtful)) continue;
+    if (
+      before &&
+      isCorrection(endOf(before), piece[0]!) &&
+      believed(before, piece, doubtful, reachMps)
+    ) {
+      append(before, piece);
+    } else {
+      out.push(piece);
+    }
   }
 
   // 4. A wrong fix at the very start or end. It can arrive in steps (a stale position, then a
@@ -463,12 +646,9 @@ function settle(pieces: Sample[][], isJump: (a: Sample, b: Sample) => boolean): 
   //    on the map; keeping a wrong fix that moved along with the runner would cost the loop.)
   let longest = 0;
   for (const piece of out) longest = Math.max(longest, spanOf(piece) || 0);
-  const stray = (piece: Sample[], budget: number) => {
-    const span = spanOf(piece);
-    return longest > 0 && span <= budget && span * EDGE_STRAY_RATIO <= longest;
-  };
+  const stray = (piece: Sample[], budget: number) => edgeStray(piece, budget, longest);
   let budget = MAX_STRAY_S;
-  while (out.length > 1 && stray(out[0]!, budget) && !anchored(out[0]!, out[1]!, true)) {
+  while (out.length > 1 && stray(out[0]!, budget) && !anchored(out[0]!, out[1]!, true, reachMps)) {
     budget -= spanOf(out[0]!);
     out.shift();
   }
@@ -476,7 +656,7 @@ function settle(pieces: Sample[][], isJump: (a: Sample, b: Sample) => boolean): 
   while (
     out.length > 1 &&
     stray(lastOf(out), budget) &&
-    !anchored(lastOf(out), out[out.length - 2]!, false)
+    !anchored(lastOf(out), out[out.length - 2]!, false, reachMps)
   ) {
     budget -= spanOf(lastOf(out));
     out.pop();
@@ -486,6 +666,107 @@ function settle(pieces: Sample[][], isJump: (a: Sample, b: Sample) => boolean): 
 
 function lastOf<T>(list: T[]): T {
   return list[list.length - 1]!;
+}
+
+/** How long a piece lasted, seconds. (Untimed pieces have none, compare false, and are never strays.) */
+function spanOf(piece: readonly Sample[]): number {
+  return piece[piece.length - 1]!.t - piece[0]!.t;
+}
+
+/** Short enough, and a small enough part of the recording, to be a wrong fix at one of its ends. */
+function edgeStray(piece: readonly Sample[], budget: number, longest: number): boolean {
+  const span = spanOf(piece);
+  return longest > 0 && span <= budget && span * EDGE_STRAY_RATIO <= longest;
+}
+
+/**
+ * The pieces at the start and at the end of a recording that the rule for its edges (step 4 of
+ * `settle`) would throw away if nothing were joined to them, each with the other end of the
+ * recording to judge it by: where the route ends without the doubtful pieces there, for a piece at
+ * the start, and where it begins, for a piece at the end.
+ */
+function doubtfulEnds(pieces: readonly Sample[][], reachMps: number): DoubtfulEnds {
+  const leading = new Map<Sample[], Sample>();
+  const trailing = new Map<Sample[], Sample>();
+  let longest = 0;
+  for (const piece of pieces) longest = Math.max(longest, spanOf(piece) || 0);
+  // The part between the pieces short enough to be in doubt. (The longest piece never is.)
+  let first = 0;
+  let last = pieces.length - 1;
+  for (let budget = MAX_STRAY_S; first < last; first++) {
+    if (!edgeStray(pieces[first]!, budget, longest)) break;
+    budget -= spanOf(pieces[first]!);
+  }
+  for (let budget = MAX_STRAY_S; last > first; last--) {
+    if (!edgeStray(pieces[last]!, budget, longest)) break;
+    budget -= spanOf(pieces[last]!);
+  }
+  const begins = pieces[first]![0]!;
+  const ends = lastOf(pieces[last]!);
+  for (let i = 0; i < first && !anchored(pieces[i]!, pieces[i + 1]!, true, reachMps); i++) {
+    leading.set(pieces[i]!, ends);
+  }
+  for (let i = pieces.length - 1; i > last; i--) {
+    if (anchored(pieces[i]!, pieces[i - 1]!, false, reachMps)) break;
+    trailing.set(pieces[i]!, begins);
+  }
+  return { leading, trailing };
+}
+
+interface DoubtfulEnds {
+  leading: Map<Sample[], Sample>;
+  trailing: Map<Sample[], Sample>;
+}
+
+/**
+ * May `next` be joined onto `before` as a correction of the receiver? Between two pieces in the
+ * middle of a recording, always. A doubtful piece at its very start or end is as likely a wrong
+ * fix, and joining one on moves the end of the route to a place the runner never was: the route
+ * then no longer ends where it began, and the loop is lost. So such a piece is joined only when
+ * both of these hold.
+ *
+ *  - The runner could have run from one piece to the other (see `ranOn`).
+ *  - It brings the two ends of the recording nearer together. A run mostly ends where it began; a
+ *    position that hung at the front door while the runner set off is where the run will end,
+ *    and a wrong fix has no reason to be.
+ */
+function believed(
+  before: Sample[],
+  next: Sample[],
+  doubtful: DoubtfulEnds,
+  reachMps: number,
+): boolean {
+  const ends = doubtful.leading.get(before);
+  const begins = doubtful.trailing.get(next);
+  if (ends === undefined && begins === undefined) return true;
+  if (!ranOn(before, next, reachMps)) return false;
+  if (ends !== undefined && !nearer(ends, before[0]!, next[0]!)) return false;
+  if (begins !== undefined && !nearer(begins, lastOf(next), lastOf(before))) return false;
+  return true;
+}
+
+/**
+ * Could the runner have got from `before` to the start of `next` on foot, although the two are a
+ * jump apart? Yes when the receiver may have lost them for the last stretch of `before`: it hung
+ * where it was or drew on in the wrong direction, and the runner ran on meanwhile. Then some
+ * sample of `before` is a place they could have left for the start of `next` in the time between,
+ * at `reachMps` as the crow flies. A wrong fix that sits a few hundred metres away for a few
+ * seconds does not pass: nobody gets there, or back from there, that fast.
+ *
+ * The stretch the receiver is taken to have been lost for is the shorter story here too: it may
+ * not outlast `next`.
+ */
+function ranOn(before: readonly Sample[], next: readonly Sample[], reachMps: number): boolean {
+  const end = before[before.length - 1]!;
+  const first = next[0]!;
+  const nextSpan = next[next.length - 1]!.t - first.t;
+  for (let k = before.length - 1; k >= 0; k--) {
+    const from = before[k]!;
+    const lost = end.t - from.t;
+    if (!(lost <= MAX_STRAY_S && lost <= nextSpan)) break;
+    if (haversineM(from.p, first.p) <= reachMps * (first.t - from.t)) return true;
+  }
+  return false;
 }
 
 /** True when a piece never left a circle one jump wide. */
@@ -505,22 +786,29 @@ function stoodStill(piece: readonly Sample[]): boolean {
 
 /**
  * Is the piece at the edge of a recording somewhere the runner really was? Yes when the track
- * next to it comes within ANCHOR_M of it close to where the two meet: the jump between them is
- * then the neighbour's end wandering off (a wrong fix on resuming after a break, say), not this
- * piece being in the wrong place.
+ * next to it was within ANCHOR_M of it close to where the two meet, and from there went off to
+ * the jump faster than the runner could have: the jump between them is then the neighbour's end
+ * wandering off (a wrong fix that slid away, say), not this piece being in the wrong place.
+ *
+ * A neighbour that ran there at its own pace proves nothing. The runner was at that spot a minute
+ * ago and has run on since; a fix that lands on it now is as wrong as one that lands anywhere
+ * else.
  */
 function anchored(
   edge: readonly Sample[],
   neighbour: readonly Sample[],
   edgeIsFirst: boolean,
+  reachMps: number,
 ): boolean {
-  const near = (a: Sample, b: Sample) => haversineM(a.p, b.p) <= ANCHOR_M;
   const inner = edgeIsFirst ? edge[edge.length - 1]! : edge[0]!;
+  const facing = edgeIsFirst ? neighbour[0]! : neighbour[neighbour.length - 1]!;
   const from = edgeIsFirst ? 0 : Math.max(0, neighbour.length - ANCHOR_SAMPLES);
   const to = edgeIsFirst ? Math.min(neighbour.length, ANCHOR_SAMPLES) : neighbour.length;
-  for (let k = from; k < to; k++) if (near(inner, neighbour[k]!)) return true;
-  const facing = edgeIsFirst ? neighbour[0]! : neighbour[neighbour.length - 1]!;
-  for (const s of edge) if (near(facing, s)) return true;
+  for (let k = from; k < to; k++) {
+    const s = neighbour[k]!;
+    if (haversineM(inner.p, s.p) > ANCHOR_M) continue;
+    if (haversineM(s.p, facing.p) > reachMps * Math.abs(facing.t - s.t)) return true;
+  }
   return false;
 }
 
@@ -532,29 +820,54 @@ function anchored(
  *
  * The stretch taken out has to be the shorter story: it must not outlast the piece on the other
  * side of the jump, or that piece (two samples of a wrong fix, say, that the route happens to
- * pass later) would be the likelier stray.
+ * pass later) would be the likelier stray. When that piece is a doubtful one at the very start or
+ * end, with no track beyond it to bear it out, shorter is not enough: a wrong fix that sits for
+ * a minute where the runner was half a minute ago would pass. The stretch taken out must then be
+ * shorter by as much as an edge stray is (EDGE_STRAY_RATIO), or keeping the piece must bring the
+ * two ends of the recording nearer together (see `believed`).
  */
-function mend(before: Sample[], next: Sample[]): boolean {
+function mend(before: Sample[], next: Sample[], doubtful: DoubtfulEnds): boolean {
   const end = before[before.length - 1]!;
   const first = next[0]!;
   const nextSpan = next[next.length - 1]!.t - first.t;
+  const begins = doubtful.trailing.get(next);
   for (let k = before.length - 2; k >= 0 && before.length - 1 - k <= ANCHOR_SAMPLES; k--) {
     const tailSpan = end.t - before[k + 1]!.t;
     if (!(tailSpan <= MAX_STRAY_S && tailSpan <= nextSpan)) break;
     if (haversineM(before[k]!.p, first.p) > ANCHOR_M) continue;
+    if (
+      begins !== undefined &&
+      tailSpan * EDGE_STRAY_RATIO > nextSpan &&
+      !nearer(begins, lastOf(next), end)
+    ) {
+      break;
+    }
     before.length = k + 1;
     for (const s of next) before.push(s);
     return true;
   }
   const beforeSpan = end.t - before[0]!.t;
+  const ends = doubtful.leading.get(before);
   for (let k = 1; k < next.length && k <= ANCHOR_SAMPLES; k++) {
     const headSpan = next[k - 1]!.t - first.t;
     if (!(headSpan <= MAX_STRAY_S && headSpan <= beforeSpan)) break;
     if (haversineM(end.p, next[k]!.p) > ANCHOR_M) continue;
+    if (
+      ends !== undefined &&
+      headSpan * EDGE_STRAY_RATIO > beforeSpan &&
+      !nearer(ends, before[0]!, first)
+    ) {
+      break;
+    }
     for (let i = k; i < next.length; i++) before.push(next[i]!);
     return true;
   }
   return false;
+}
+
+/** Is `a` nearer to `to` than `b` is? */
+function nearer(to: Sample, a: Sample, b: Sample): boolean {
+  return haversineM(to.p, a.p) < haversineM(to.p, b.p);
 }
 
 function isCorrection(a: Sample, b: Sample): boolean {
@@ -678,17 +991,25 @@ function simplifyForStorage(points: LngLat[]): LngLat[] {
  * minute decides where it is known: no runner holds 8.5 m/s for a minute, most rides do somewhere.
  * Without that, only a pace nobody runs for twenty minutes (about 3:00 per kilometre) is taken for a
  * ride, as is anything faster than 6.5 m/s however short.
+ *
+ * A fast runner is steady; a ride through town stands at every other crossing and takes a while
+ * to get going again, which makes its average a runner's. So where the speed between the stops
+ * is known (`cruiseSpeedMps`), it is what these lines are held against: a recording that goes
+ * 22 km/h whenever it goes is a ride, whatever its stops make of the average. A runner who does
+ * 5.4 m/s goes 5.4 m/s, and is still a runner.
  */
 export function guessSport(
   avgSpeedMps: number | null,
   durationS: number | null = null,
   peakSpeedMps: number | null = null,
+  cruiseSpeedMps: number | null = null,
 ): Sport {
   if (avgSpeedMps === null) return 'run';
   if (avgSpeedMps < 1.7) return 'walk';
-  if (avgSpeedMps >= 6.5) return 'ride';
+  const going = Math.max(avgSpeedMps, cruiseSpeedMps ?? 0);
+  if (going >= 6.5) return 'ride';
   // (Below 15 km/h a fast minute is more likely a lift in a car during a run than a ride.)
-  if (avgSpeedMps >= 4.2 && peakSpeedMps !== null && peakSpeedMps >= 8.5) return 'ride';
-  if (avgSpeedMps >= 5.5 && durationS !== null && durationS >= 20 * 60) return 'ride';
+  if (going >= 4.2 && peakSpeedMps !== null && peakSpeedMps >= 8.5) return 'ride';
+  if (going >= 5.5 && durationS !== null && durationS >= 20 * 60) return 'ride';
   return 'run';
 }

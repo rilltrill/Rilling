@@ -92,6 +92,13 @@ export interface Activity {
    * newer copy replaces this one.
    */
   cleaner?: number;
+  /**
+   * Metres of the recording that the cleaner cut out as driven (not part of `distanceM`). With
+   * it, a copy of the same run that nothing could be cut from is still recognised: the two are
+   * the same length as recorded. Absent when nothing was cut, and on runs stored before this was
+   * kept.
+   */
+  drivenM?: number;
   externalUrl?: string;
   /**
    * Set (epoch ms) only for records fetched through the Strava API. Strava's API terms allow such
@@ -116,7 +123,14 @@ export type ActivityLite = Pick<
   | 'trackDetail'
   | 'importedAt'
   | 'cleaner'
->;
+  | 'drivenM'
+> & {
+  /**
+   * The route itself (`track`), carried only by a run nobody recorded a start for. Such a run has
+   * no time to be recognised by, so it is recognised by its line: see `isSameRun`.
+   */
+  line?: readonly string[];
+};
 
 /** Tunable rules for what counts as a loop. See `src/core/geo/loops.ts` for the algorithm. */
 export interface LoopParams {
@@ -165,12 +179,24 @@ export interface ActivityLoops {
   /** With `passed`: how far it is from finish to start along the route itself, metres. */
   wayRoundM?: number;
   /**
-   * Shorter lines drawn instead of the finish-to-start line: from the finish (or the start) to
-   * the nearest ground the route covers at another time. See `Join` in `geo/loops.ts`.
+   * Shorter lines drawn instead of the finish-to-start line: from the finish (or the start)
+   * straight on, the way that end was travelling, to the first ground the route covers at another
+   * time. Never from an end that already lies on such ground. See `Join` in `geo/loops.ts`.
    */
   joins?: { end: 'finish' | 'start'; line: [LngLat, LngLat]; lengthM: number }[];
   /** The largest area the route does go round that the smallest-loop setting threw out, m². */
   tooSmallM2?: number;
+  /**
+   * What closing the run by hand (a straight line from finish to start) is worth, in m². While
+   * the ends are left apart (`unjoined` is set): how much more ground the run would enclose with
+   * that line than it does now. On a run that is closed by hand: how much of its ground is there
+   * because of the line, compared with what the run would enclose left to itself. 0 in both
+   * cases when the line makes no difference worth the name: none at all, less than the smallest
+   * patch that could count as ground on its own (about 530 m² with a 25 m gap), or a line that
+   * only runs back along the route. Absent in every other case (the ends meet or touch, or the
+   * line between them was drawn without being asked for).
+   */
+  byHandM2?: number;
 }
 
 /** Per-activity contribution to the overall territory. */

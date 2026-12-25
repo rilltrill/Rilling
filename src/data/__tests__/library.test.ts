@@ -504,6 +504,21 @@ describe('a run the user deleted', () => {
       expect(store.getState().activities[0]!.cleaner).toBeUndefined();
     });
 
+    it('remembers how much of a recording was cut out as driven', async () => {
+      await fromFile([recorded('14000000001', 0)]);
+      const [run] = store.getState().activities;
+      await actions.deleteEverything();
+      // A twin of the run is told by this figure (see isSameRun): a restored run keeps it.
+      await actions.restoreBackup(backup({ activities: [{ ...run!, drivenM: 2950 }] }));
+      expect(store.getState().activities[0]!.drivenM).toBe(2950);
+      // Nonsense in the field is dropped, not stored.
+      for (const drivenM of ['far', -5, Infinity, null]) {
+        await actions.deleteEverything();
+        await actions.restoreBackup(backup({ activities: [{ ...run!, drivenM }] }));
+        expect(store.getState().activities[0]!.drivenM).toBeUndefined();
+      }
+    });
+
     it('carries the deletion to the device it is restored on', async () => {
       await actions.restoreBackup(
         backup({

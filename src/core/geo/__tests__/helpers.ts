@@ -25,6 +25,42 @@ export function densify(pts: XY[], step = 5): XY[] {
   return out;
 }
 
+/**
+ * One position a second of something that goes along `route` at `cruise` m/s and stands for
+ * `stopS` seconds every `legM` metres. While it stands the position shimmers by a metre or two,
+ * as a receiver's does, and it gains `gain` m/s every second when it sets off again.
+ */
+export function stopAndGo(
+  route: XY[],
+  cruise: number,
+  legM: number,
+  stopS: number,
+  gain = 1,
+): XY[] {
+  const line = densify(route, 1);
+  const end = line.length - 1;
+  const out: XY[] = [line[0]!];
+  let at = 0;
+  let sinceStop = 0;
+  let v = 0;
+  while (at < end) {
+    v = Math.min(cruise, v + gain);
+    at = Math.min(end, at + v);
+    sinceStop += v;
+    const [x0, y0] = line[Math.floor(at)]!;
+    const [x1, y1] = line[Math.min(end, Math.floor(at) + 1)]!;
+    const x = x0 + (x1 - x0) * (at % 1);
+    const y = y0 + (y1 - y0) * (at % 1);
+    out.push([x, y]);
+    if (sinceStop >= legM && at < end) {
+      for (let k = 1; k <= stopS; k++) out.push([x + (k % 2), y + ((k * 7) % 3) - 1]);
+      sinceStop = 0;
+      v = 0;
+    }
+  }
+  return out;
+}
+
 /** Correlated noise resembling GPS drift (a mean-reverting random walk), `sigma` in metres. */
 export function jitter(pts: XY[], sigma: number, seed = 1): XY[] {
   const r = rng(seed);

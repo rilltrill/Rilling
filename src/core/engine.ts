@@ -6,7 +6,7 @@ import type {
   SourceKind,
   Sport,
 } from './types';
-import { cleanTrack, guessSport, type CleanedTrack } from './geo/clean';
+import { cleanTrack, guessSport, onFoot, type CleanedTrack } from './geo/clean';
 import { findLoops } from './geo/loops';
 import { encodePolyline } from './geo/polyline';
 import { CLEANER_VERSION, TRACK_PRECISION, decodeTrack, hashString, loopCacheKey } from './keys';
@@ -39,12 +39,17 @@ export function ingestActivity(
     }
   }
   let relabelled = false;
-  if (!cleaned.segments.length && parsed.sport !== undefined && parsed.sport !== 'ride') {
-    // The source says it was on foot, and every stretch of it went at the speed of traffic: a
-    // ride (or a drive) recorded under the wrong label. Dropping it would leave the user
-    // wondering where it went; it is filed as a ride instead, marked as a guess to be corrected.
+  if (parsed.sport !== undefined && parsed.sport !== 'ride' && doubted(parsed.sport, cleaned)) {
+    // The source says it was on foot, and the recording went at the speed of traffic: a ride (or
+    // a drive) recorded under the wrong label. Dropping it would leave the user wondering where
+    // it went, and keeping it as a run would let a ride claim ground; it is filed as a ride
+    // instead, whole, marked as a guess to be corrected.
     const asRide = cleanTrack(parsed.segments, detail, 'ride', hint);
-    if (asRide.segments.length && guessFrom(parsed, asRide) === 'ride') {
+    if (
+      asRide.segments.length &&
+      guessFrom(parsed, asRide) === 'ride' &&
+      notOnFoot(cleaned, asRide)
+    ) {
       cleaned = asRide;
       guessed = 'ride';
       relabelled = true;
@@ -89,8 +94,49 @@ export function ingestActivity(
     bbox: cleaned.bbox,
     importedAt: now,
     cleaner: CLEANER_VERSION,
+    ...(cleaned.drivenM >= 1 ? { drivenM: Math.round(cleaned.drivenM) } : {}),
     ...(parsed.externalUrl ? { externalUrl: parsed.externalUrl } : {}),
   };
+}
+
+/**
+ * A recording holds a run (or a walk) when it was on the move for this many seconds in one go
+ * without ever going faster than a runner might. A ride is that slow where it stops and sets off
+ * again, for up to half a minute at a time.
+ */
+const ON_FOOT_MIN_S = 60;
+
+/**
+ * Whether there is any reason to look again at a recording whose source says what it was. For a
+ * label that is not on foot there is one only when nothing of it could be kept. On foot, a label
+ * is taken at its word as long as there is a run in what is kept: see `notOnFoot`.
+ */
+function doubted(stated: Sport, kept: CleanedTrack): boolean {
+  if (!kept.segments.length) return true;
+  return onFoot(stated) && kept.onFootS !== null && kept.onFootS < ON_FOOT_MIN_S;
+}
+
+/**
+ * Whether a recording labelled as on foot was plainly not: `kept` is what reading it as on foot
+ * left of it, `asRide` the whole of it. The label stands whenever a runner could have made the
+ * recording, the fastest there are included. It is overruled only when both of these hold:
+ *
+ *  - There is no run in it: nothing is left, or what is left was never on the move for a minute
+ *    in one go at a runner's speed. A run with a drive home has its run, and stays one.
+ *  - It was not done on foot: more than half of the way was cut out as driven, or some speed was
+ *    kept up for longer than anyone runs it (see BEYOND_RUNNING in the cleaner: half an hour at
+ *    2:34 per kilometre or faster, for one).
+ *
+ * So a ride at a speed some runner could hold for as long stays what the label says, as does a
+ * ride that crawled somewhere for a minute, and a session of sprints however fast its repeats.
+ * What is given up: a run of less than a minute with a longer drive in the same recording is
+ * filed as a ride, and so is one faster than 2:47 per kilometre from the first step to the last
+ * with a drive in the same recording.
+ */
+function notOnFoot(kept: CleanedTrack, asRide: CleanedTrack): boolean {
+  if (!kept.segments.length) return true;
+  if (kept.onFootS === null || kept.onFootS >= ON_FOOT_MIN_S) return false;
+  return asRide.beyondRunning || kept.distanceM < asRide.distanceM / 2;
 }
 
 /**
@@ -103,7 +149,12 @@ function guessFrom(parsed: ParsedActivity, cleaned: CleanedTrack): Sport {
     durationS && durationS >= 60 && parsed.distanceM && parsed.distanceM > 0
       ? parsed.distanceM / durationS
       : null;
-  return guessSport(cleaned.avgSpeedMps ?? stated, durationS ?? null, cleaned.peakSpeedMps);
+  return guessSport(
+    cleaned.avgSpeedMps ?? stated,
+    durationS ?? null,
+    cleaned.peakSpeedMps,
+    cleaned.cruiseSpeedMps,
+  );
 }
 
 const SPORT_NOUN: Record<Sport, string> = {
@@ -147,6 +198,7 @@ export function computeLoops(activity: Activity, params: LoopParams): ActivityLo
       ...(found.wayRoundM !== undefined ? { wayRoundM: found.wayRoundM } : {}),
       ...(found.joins ? { joins: found.joins } : {}),
       ...(found.tooSmallM2 ? { tooSmallM2: found.tooSmallM2 } : {}),
+      ...(found.byHandM2 !== undefined ? { byHandM2: found.byHandM2 } : {}),
     };
   } catch (err) {
     console.warn(`Loop detection failed for ${activity.id}`, err);

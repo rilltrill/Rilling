@@ -10,7 +10,7 @@ import {
   mergeDecision,
   toLite,
 } from '../engine';
-import { NYC, densify, place, rect, type XY } from '../geo/__tests__/helpers';
+import { NYC, densify, place, rect, stopAndGo, type XY } from '../geo/__tests__/helpers';
 import type { Activity, LngLat, ParsedActivity, RawSegment } from '../types';
 import { DEFAULT_LOOP_PARAMS } from '../types';
 
@@ -161,6 +161,143 @@ describe('ingestActivity', () => {
     expect(ingestActivity({ segments: [], sport: 'run' }, 'file', NOW)).toBeNull();
   });
 
+  it('takes a ride through town for a ride, and a fast steady runner for a runner', () => {
+    // No sport in the file. 14 km at 22 km/h between the stops, half a minute at a light every
+    // 600 m: with the stops the average is a quick runner's.
+    const town = ingestActivity(
+      { segments: [raw(stopAndGo(rect(4000, 3000), 6.1, 600, 30))] },
+      'file',
+      NOW,
+    )!;
+    expect(town.sport).toBe('ride');
+    expect(town.sportGuessed).toBe(true);
+    expect(town.track.length).toBe(1);
+    // 10 km in 30:52 and a half marathon in 70 minutes go no faster than their average.
+    const ten = ingestActivity({ segments: [raw(densify(rect(3000, 2000), 5.4))] }, 'file', NOW)!;
+    expect(ten.sport).toBe('run');
+    expect(computeLoops(ten, DEFAULT_LOOP_PARAMS).areaM2 / 6_000_000).toBeCloseTo(1, 1);
+    const half = ingestActivity({ segments: [raw(densify(rect(6000, 4550), 5.02))] }, 'file', NOW)!;
+    expect(half.sport).toBe('run');
+    // A runner who waits at the lights is a runner: 4 m/s between the stops.
+    const waits = ingestActivity(
+      { segments: [raw(stopAndGo(rect(3000, 2000), 4, 600, 30))] },
+      'file',
+      NOW,
+    )!;
+    expect(waits.sport).toBe('run');
+  });
+
+  it('files a "run" as a ride when no runner could have made the recording', () => {
+    const typed = (pts: XY[]) =>
+      ingestActivity({ segments: [raw(pts)], sport: 'run' }, 'file', NOW)!;
+    // 20 km in 50 minutes on an e-bike, the watch set to "Run": never fast enough for long
+    // enough to be cut out as driven, and nobody runs 2:29 per kilometre for 50 minutes.
+    const steady = typed(densify(rect(6000, 4000), 6.7));
+    expect(steady.sport).toBe('ride');
+    expect(steady.sportGuessed).toBe(true);
+    expect(steady.track.length).toBe(1);
+    expect(steady.distanceM / 20_000).toBeCloseTo(1, 1);
+    // The same through town, a stop every 900 m.
+    expect(typed(stopAndGo(rect(6000, 4000), 6.7, 900, 20)).sport).toBe('ride');
+    // 34 km/h with a stop every kilometre. Read as a run, all that is left of it are the places
+    // it stood at; it is a ride, in one piece.
+    const fast = typed(stopAndGo(rect(6000, 4000), 9.4, 1000, 25, 2));
+    expect(fast.sport).toBe('ride');
+    expect(fast.sportGuessed).toBe(true);
+    expect(fast.track.length).toBe(1);
+    expect(fast.distanceM / 20_000).toBeCloseTo(1, 1);
+    // 30 km/h in legs of 400 m: too short for any of it to be cut out. Still not a run.
+    expect(typed(stopAndGo(rect(6000, 4000), 8.3, 400, 20, 2)).sport).toBe('ride');
+  });
+
+  it('never files a run as a ride when its source calls it a run, however fast it is', () => {
+    const typed = (pts: XY[]) =>
+      ingestActivity({ segments: [raw(pts)], sport: 'run' }, 'file', NOW)!;
+    const stays = (pts: XY[], label: string) => {
+      const a = typed(pts);
+      expect(a.sport, label).toBe('run');
+      expect(a.sportGuessed, label).toBe(false);
+      return a;
+    };
+    // The fastest there are: 10 km at 6.35 m/s, a half marathon at 6.1, a marathon at 5.8.
+    stays(densify(rect(3000, 2000), 6.35), '10 km');
+    stays(densify(rect(6000, 4550), 6.1), 'half marathon');
+    stays(densify(rect(12000, 9100), 5.8), 'marathon');
+    // Repeats: twelve times 400 m in 57 s, and ten times a kilometre in 2:45, with rests.
+    stays(stopAndGo(densify(rect(1500, 900), 400).slice(0, 13), 7, 400, 90, 4), '400 m repeats');
+    stays(stopAndGo(densify(rect(3000, 2000), 1000), 6.05, 1000, 75, 4), '1000 m repeats');
+    // Sprints: ten times 200 m in 21 s.
+    const there: XY[] = Array.from({ length: 11 }, (_, i): XY => [i % 2 ? 200 : 0, 0]);
+    stays(stopAndGo(there, 9.5, 200, 120, 5), 'sprints');
+    // A run of twenty minutes, then home by car through town with the watch still on. The
+    // lights are 500 m apart, so none of the drive is fast for long enough to be cut out; the
+    // recording as a whole is far beyond running. The run is in it, and it stays a run.
+    const run = densify(
+      [
+        [0, 0],
+        [3600, 0],
+      ],
+      3,
+    );
+    const drive = stopAndGo(
+      [
+        [3600, 0],
+        [3600, 9000],
+      ],
+      13,
+      500,
+      20,
+      3,
+    );
+    stays([...run, ...drive], 'run and drive');
+    // Round one block in three and a half minutes, then the same drive.
+    const block = densify(rect(300, 200), 4.8);
+    const short = stays([...block, ...drive.map(([x, y]): XY => [x - 3600, y])], 'block and drive');
+    expect(computeLoops(short, DEFAULT_LOOP_PARAMS).areaM2).toBeGreaterThan(50_000);
+    // And with a drive that is cut out, the run is what is left.
+    const motorway = densify(
+      [
+        [3600, 0],
+        [3600, 30_000],
+      ],
+      25,
+    );
+    const cut = stays([...run, ...motorway], 'run and motorway');
+    expect(cut.distanceM).toBeLessThan(4000);
+    // The same from a watch that saves a position every half minute: how fast anything went in
+    // between cannot be read, and what could have been run counts as run.
+    const sparse = ingestActivity(
+      {
+        segments: [
+          raw(
+            [...run, ...motorway].filter((_, i) => i % 30 === 0),
+            NYC,
+            1_700_000_000,
+            30,
+          ),
+        ],
+        sport: 'run',
+      },
+      'file',
+      NOW,
+    )!;
+    expect(sparse.sport).toBe('run');
+    expect(sparse.sportGuessed).toBe(false);
+  });
+
+  it('gives a ride at a speed some runner could hold the benefit of the doubt', () => {
+    // 22 km/h between the stops for 40 minutes, recorded as a run. Nothing in the recording
+    // rules out a runner of the very first rank doing repeats, so the label stands. (Without a
+    // label the same recording is taken for a ride: see above.)
+    const a = ingestActivity(
+      { segments: [raw(stopAndGo(rect(4000, 3000), 6.1, 600, 30))], sport: 'run' },
+      'file',
+      NOW,
+    )!;
+    expect(a.sport).toBe('run');
+    expect(a.sportGuessed).toBe(false);
+  });
+
   it('uses the distance the source reports to tell a lift from a straight road', () => {
     // What a synced run looks like: a line without times. 2 km east, a lift 6 km north during a
     // pause, then home. The source says 8.3 km were run; the line is 14.3 km long.
@@ -232,6 +369,52 @@ describe('computeLoops', () => {
     expect(loopCacheKey(a, { ...DEFAULT_LOOP_PARAMS, minAreaM2: 1 })).not.toBe(k);
     // same route at a different time: same geometry, same key
     expect(loopCacheKey(b, DEFAULT_LOOP_PARAMS)).toBe(k);
+  });
+
+  it('keeps what closing by hand is worth with the result', () => {
+    // Three sides of a 400 x 300 m block: the ends are 400 m apart and stay apart.
+    const open: XY[] = [
+      [0, 0],
+      [0, 300],
+      [400, 300],
+      [400, 0],
+    ];
+    const a = ingestActivity({ segments: [raw(densify(open, 3))] }, 'file', NOW)!;
+    const asItIs = computeLoops(a, DEFAULT_LOOP_PARAMS);
+    expect(asItIs.unjoined).toBe('far');
+    expect(asItIs.areaM2).toBe(0);
+    expect(asItIs.byHandM2! / 120000).toBeCloseTo(1, 1);
+    const byHand = computeLoops({ ...a, forceClose: true }, DEFAULT_LOOP_PARAMS);
+    expect(byHand.areaM2 / 120000).toBeCloseTo(1, 1);
+    expect(byHand.byHandM2! / byHand.areaM2).toBeCloseTo(1, 2);
+    // A closed run has no such figure.
+    const closed = computeLoops(ingestActivity(parsed(), 'file', NOW)!, DEFAULT_LOOP_PARAMS);
+    expect(closed.byHandM2).toBeUndefined();
+  });
+
+  it('keeps the loop of a run whose recording begins or ends on a wrong position', () => {
+    // 4 km round a block, stopping 80 m short of the start: near enough to count. A position
+    // 300 m away for the first eight seconds, or for the last eight, is not part of the route.
+    // Joined on, it would put the two ends 250 m or more apart and the loop would be gone.
+    const lap = densify(
+      [
+        [0, 0],
+        [1200, 0],
+        [1200, 800],
+        [0, 800],
+        [0, 80],
+      ],
+      3,
+    );
+    const away = Array.from({ length: 8 }, (_, i): XY => [-212 + (i % 3), -212 + (i % 2)]);
+    const areaOf = (pts: XY[]) => {
+      const a = ingestActivity({ segments: [raw(pts)], sport: 'run' }, 'file', NOW)!;
+      return computeLoops(a, DEFAULT_LOOP_PARAMS).areaM2;
+    };
+    const clean = areaOf(lap);
+    expect(clean / 960_000).toBeCloseTo(1, 2);
+    expect(areaOf([...away, ...lap]) / clean).toBeCloseTo(1, 2);
+    expect(areaOf([...lap, ...away]) / clean).toBeCloseTo(1, 2);
   });
 
   it('never throws, even on a corrupt stored track', () => {
@@ -332,10 +515,62 @@ describe('duplicates', () => {
     expect(before.distanceM).toBeGreaterThan(2 * today.distanceM);
     expect(before.id).not.toBe(today.id);
     expect(isSameRun(toLite(before), toLite(today))).toBe(true);
-    // ...but a second apart, such a difference means two recordings.
-    expect(isSameRun(toLite(before), { ...toLite(today), startTime: today.startTime + 1000 })).toBe(
-      false,
+    // ...but a second apart, such a difference means two recordings, unless it is known to be
+    // a drive that was cut out of one of them (see the next test).
+    const unknown = { ...toLite(today), startTime: today.startTime + 1000 };
+    delete unknown.drivenM;
+    expect(isSameRun(toLite(before), unknown)).toBe(false);
+  });
+
+  it('knows a copy with its drive cut out from the copy nothing could be cut from', () => {
+    // A run round a block and 3 km home by car, the watch still on. The file has the drive cut
+    // out. The line Strava hands out for the same run has no times: the drive stays in it. Its
+    // start is the moment the watch was started, a second or more before the first position.
+    const drive = densify(
+      [
+        [0, 0],
+        [0, -3000],
+      ],
+      15,
     );
+    const route = densify(rect(400, 300), 3).concat(drive.slice(1));
+    const file = ingestActivity({ segments: [raw(route)], sport: 'run' }, 'file', NOW)!;
+    expect(file.distanceM).toBeLessThan(1500);
+    expect(file.drivenM! / 3000).toBeCloseTo(1, 1);
+    const ll = place(route, NYC);
+    const summary = (secondsBefore: number) =>
+      ingestActivity(
+        {
+          segments: [{ lat: ll.map((p) => p[1]), lng: ll.map((p) => p[0]) }],
+          startTime: 1_700_000_000_000 - secondsBefore * 1000,
+          sport: 'run',
+          sourceId: '77',
+          detail: 'summary',
+        },
+        'strava',
+        NOW,
+      )!;
+    for (const secondsBefore of [1, 2, 30]) {
+      const strava = summary(secondsBefore);
+      expect(strava.drivenM).toBeUndefined();
+      expect(strava.distanceM / (file.distanceM + file.drivenM!)).toBeCloseTo(1, 1);
+      expect(isSameRun(toLite(strava), toLite(file))).toBe(true);
+      // The file is the better copy whichever arrives first.
+      expect(mergeDecision(toLite(file), [toLite(strava)])).toEqual({
+        action: 'replace',
+        existingId: strava.id,
+      });
+      expect(mergeDecision(toLite(strava), [toLite(file)]).action).toBe('skip');
+    }
+    // A recording that really was that much shorter is another recording: a second watch that
+    // gave up after the first lap, say. Nothing was cut out of it.
+    const lap = ingestActivity(
+      { segments: [raw(densify(rect(400, 300), 3), NYC, 1_700_000_002)], sport: 'run' },
+      'file',
+      NOW,
+    )!;
+    expect(lap.drivenM).toBeUndefined();
+    expect(isSameRun(toLite(summary(0)), toLite(lap))).toBe(false);
   });
 });
 
@@ -437,6 +672,100 @@ describe('routes without a recorded start time', () => {
     const recorded = ingestActivity(parsed({ sport: 'run' }), 'file', NOW)!;
     expect(mergeDecision(toLite(recorded), [toLite(a)])).toEqual({ action: 'add' });
     expect(mergeDecision(toLite(a), [toLite(recorded)])).toEqual({ action: 'add' });
+  });
+
+  describe('round the same blocks', () => {
+    // A grid of 100 m blocks. Every route below is 1600 m long and reaches the same four edges.
+    const blocks = (corners: [number, number][], step = 3): ParsedActivity => {
+      const { lat, lng } = raw(
+        densify(
+          corners.map(([i, j]): XY => [i * 100, j * 100]),
+          step,
+        ),
+      );
+      return { segments: [{ lat, lng }] };
+    };
+    const square: [number, number][] = [
+      [0, 0],
+      [4, 0],
+      [4, 4],
+      [0, 4],
+      [0, 0],
+    ];
+    // The same outer blocks with each corner block left out.
+    const cross: [number, number][] = [
+      [1, 0],
+      [3, 0],
+      [3, 1],
+      [4, 1],
+      [4, 3],
+      [3, 3],
+      [3, 4],
+      [1, 4],
+      [1, 3],
+      [0, 3],
+      [0, 1],
+      [1, 1],
+      [1, 0],
+    ];
+    // One corner block left out.
+    const notched: [number, number][] = [
+      [0, 0],
+      [4, 0],
+      [4, 3],
+      [3, 3],
+      [3, 4],
+      [0, 4],
+      [0, 0],
+    ];
+    const route = (corners: [number, number][], step?: number) =>
+      ingestActivity(blocks(corners, step), 'file', NOW)!;
+
+    it('keeps apart routes that differ only in the corners they take', () => {
+      const whole = route(square);
+      for (const other of [route(cross), route(notched)]) {
+        expect(other.distanceM).toBeCloseTo(whole.distanceM, 0);
+        other.bbox.forEach((edge, i) => expect(edge).toBeCloseTo(whole.bbox[i]!, 5));
+        expect(isSameRun(toLite(whole), toLite(other))).toBe(false);
+        // Whichever comes first, the other is added: neither is dropped as already here.
+        expect(mergeDecision(toLite(whole), [toLite(other)])).toEqual({ action: 'add' });
+        expect(mergeDecision(toLite(other), [toLite(whole)])).toEqual({ action: 'add' });
+        // And a stored one from an older cleaner is not replaced by a route it is not.
+        const { cleaner: _, ...stored } = toLite(other);
+        expect(mergeDecision(toLite(whole), [stored])).toEqual({ action: 'add' });
+      }
+    });
+
+    it('knows the same line drawn the other way round or from another corner', () => {
+      const whole = route(square);
+      const reversed = route(square.slice().reverse());
+      const fromAnotherCorner = route([...square.slice(2), ...square.slice(1, 3)]);
+      // The same line with points every 40 m instead of every 3 m.
+      const sparse = route(square, 40);
+      for (const again of [reversed, fromAnotherCorner, sparse]) {
+        expect(isSameRun(toLite(whole), toLite(again))).toBe(true);
+        expect(mergeDecision(toLite(again), [toLite(whole)])).toEqual({
+          action: 'skip',
+          existingId: whole.id,
+        });
+      }
+    });
+
+    it('does not take a route for one of which only the box and the length are known', () => {
+      // All that is kept of a run the user deleted. The line is not: no twin can be told.
+      const whole = route(square);
+      const { line: _, ...boxOnly } = toLite(route(cross));
+      expect(boxOnly.startApprox).toBe(true);
+      expect(mergeDecision(toLite(whole), [boxOnly])).toEqual({ action: 'add' });
+      const { line: __, ...sameBoxOnly } = toLite(whole);
+      expect(isSameRun(toLite(whole), sameBoxOnly)).toBe(false);
+    });
+
+    it('carries the line of an undated route only', () => {
+      const whole = route(square);
+      expect(toLite(whole).line).toBe(whole.track);
+      expect('line' in toLite(ingestActivity(parsed(), 'file', NOW)!)).toBe(false);
+    });
   });
 
   it('does not flag recorded runs, nor runs whose source states the start', () => {

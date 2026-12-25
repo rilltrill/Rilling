@@ -295,13 +295,22 @@ describe('territory at the 180° meridian', () => {
     for (const c of t.contributions.slice(1)) expect(c.gainedM2).toBeLessThan(900);
   });
 
-  it('stores every point within ±180, and frames the ground rather than the globe', () => {
+  it('gives a block across the line back in one piece, and frames the ground rather than the globe', () => {
     const t = buildTerritory([input('a', 1, at(500, 300, -300, 0))]);
     expect(t.areaM2 / 150000).toBeCloseTo(1, 1);
-    for (const polygon of t.polygons) {
-      for (const ring of polygon) {
-        for (const [lng] of ring) expect(Math.abs(lng)).toBeLessThanOrEqual(180);
-      }
+    // One block, one shape, written on past 180 as the loop over it is: cut in two at the line,
+    // it would be drawn with an outline down its middle and counted as two patches.
+    expect(t.regionCount).toBe(1);
+    expect(t.polygons.length).toBe(1);
+    const outline = t.polygons[0]![0]!;
+    const lngs = outline.map((p) => p[0]);
+    expect(Math.min(...lngs)).toBeGreaterThan(179.99);
+    expect(Math.max(...lngs)).toBeGreaterThan(180.001);
+    expect(Math.max(...lngs)).toBeLessThan(180.01);
+    for (let i = 1; i < outline.length; i++) {
+      expect(outline[i - 1]![0] === 180 && outline[i]![0] === 180, 'an edge on the line').toBe(
+        false,
+      );
     }
     expect(multiPolygonAreaM2(t.polygons) / t.areaM2).toBeCloseTo(1, 3);
     // The box runs across the line: 500 m wide, not 360 degrees.
@@ -315,15 +324,93 @@ describe('territory at the 180° meridian', () => {
     expect(oneSide.bbox![2]).toBeLessThan(-179.99);
   });
 
+  it('closes a street on the line as it would anywhere else, whichever side was run first', () => {
+    // The same loops a quarter of the way round the world, where no line runs between them.
+    const elsewhere = (mp: MultiPolygon): MultiPolygon =>
+      mp.map((polygon) =>
+        polygon.map((ring) =>
+          ring.map(([lng, lat]): LngLat => [(lng < 0 ? lng + 360 : lng) - 90, lat]),
+        ),
+      );
+    const sealed = (list: MultiPolygon[]) =>
+      buildTerritory(
+        list.map((polygons, i) => input(`run${i}`, i, polygons)),
+        undefined,
+        25,
+      );
+    // Two blocks with 12 m of street between them, the street on the line.
+    const west = at(300, 300, -306, 0);
+    const east = at(300, 300, 6, 0);
+    // A block that lies across the line, and one east of it on the far pavement of its east side.
+    const across = at(500, 300, -300, 0);
+    const beyond = at(300, 300, 208, 0);
+    for (const list of [
+      [west, east],
+      [east, west],
+      [beyond, across],
+      [across, beyond],
+    ]) {
+      const here = sealed(list);
+      const there = sealed(list.map(elsewhere));
+      expect(there.regionCount).toBe(1);
+      // The street: 12 m x 300 m in the first pair, 8 m x 300 m in the second.
+      expect(here.areaM2).toBeGreaterThan(
+        buildTerritory(list.map((p, i) => input(`run${i}`, i, p))).areaM2 + 2000,
+      );
+      expect(Math.abs(here.areaM2 - there.areaM2)).toBeLessThan(5);
+      expect(
+        Math.abs(here.contributions[1]!.gainedM2 - there.contributions[1]!.gainedM2),
+      ).toBeLessThan(5);
+    }
+  });
+
+  it('counts the patches there are on the ground', () => {
+    // A block across the line, one east of it that overlaps it, and one apart to the west.
+    const across = at(500, 300, -300, 0);
+    const east = at(300, 300, 50, 100);
+    const apart = at(300, 300, -700, -50);
+    const t = buildTerritory([input('a', 1, across), input('b', 2, east), input('c', 3, apart)]);
+    expect(t.regionCount).toBe(2);
+    expect(t.areaM2 / 300000).toBeCloseTo(1, 1);
+    expect(multiPolygonAreaM2(t.polygons) / t.areaM2).toBeCloseTo(1, 3);
+    // Two blocks that face each other across the line without touching stay two, and are
+    // written the same way round, so the box around them is the ground's.
+    const facing = buildTerritory([
+      input('w', 1, at(300, 300, -350, 0)),
+      input('e', 2, at(300, 300, 50, 0)),
+    ]);
+    expect(facing.regionCount).toBe(2);
+    for (const polygon of facing.polygons) {
+      for (const [lng] of polygon[0]!) expect(lng).toBeGreaterThan(179.99);
+    }
+    expect(facing.bbox![2] - facing.bbox![0]).toBeLessThan(0.01);
+  });
+
   it('is the same after it has been stored and resumed', () => {
     const across = at(500, 300, -300, 0);
     const east = at(300, 300, 50, 100);
     const first = buildTerritory([input('a', 1, across)]);
     const resumed = TerritoryBuilder.resume(first, { activityId: 'a', startTime: 1 });
+    // What was stored comes back as it was, shape for shape.
+    expect(resumed.snapshot().polygons).toEqual(first.polygons);
     resumed.add(input('b', 2, east));
     const whole = buildTerritory([input('a', 1, across), input('b', 2, east)]);
     expect(resumed.snapshot().areaM2 / whole.areaM2).toBeCloseTo(1, 5);
     expect(resumed.snapshot().contributions[1]!.gainedM2 / 60000).toBeCloseTo(1, 1);
+    expect(resumed.snapshot().regionCount).toBe(1);
+    // A territory stored by an earlier version holds the two halves apart, each ending at the
+    // line. Resumed, it is the same ground in one piece.
+    const ring = first.polygons[0]![0]!;
+    const halves: MultiPolygon = [
+      [ring.map((p): LngLat => [Math.min(p[0], 180), p[1]])],
+      [ring.map((p): LngLat => [Math.max(p[0], 180) - 360, p[1]])],
+    ];
+    const old = TerritoryBuilder.resume(
+      { ...first, polygons: halves, regionCount: 2 },
+      { activityId: 'a', startTime: 1 },
+    ).snapshot();
+    expect(old.regionCount).toBe(1);
+    expect(old.areaM2 / first.areaM2).toBeCloseTo(1, 3);
   });
 
   it('leaves ground far from the line exactly as it was', () => {
