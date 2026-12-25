@@ -216,6 +216,20 @@ async function openApp(): Promise<void> {
  */
 const pending = new Set<ReturnType<typeof setTimeout>>();
 
+/**
+ * The channel on which tabs tell each other that they stored something, reaching nobody. Every
+ * app a test starts stays in this one thread, also after the test has started the next: the
+ * real channel would carry what the current app says to all of those. One of them, woken that
+ * way, reads its storage again, and if it had not used its engine yet it starts one then, which
+ * here means taking the current app's stand-in worker away from it. Tests about two tabs put
+ * their own channel in.
+ */
+class NoOtherTabs {
+  onmessage: (() => void) | null = null;
+  postMessage(): void {}
+  close(): void {}
+}
+
 beforeEach(async () => {
   const realSetTimeout = globalThis.setTimeout;
   const tracked = (...args: Parameters<typeof setTimeout>) => {
@@ -224,6 +238,7 @@ beforeEach(async () => {
     return timer;
   };
   vi.stubGlobal('setTimeout', Object.assign(tracked, realSetTimeout));
+  vi.stubGlobal('BroadcastChannel', NoOtherTabs);
   vi.stubGlobal('indexedDB', new IDBFactory());
   vi.stubGlobal('localStorage', new MemoryStorage());
   vi.stubGlobal('navigator', { language: 'en-GB', onLine: true, userAgent: 'test' });
@@ -823,6 +838,24 @@ describe('a start at which storage could not be opened', () => {
     expect(await actions.retrySaving()).toBe(true);
     await actions.territorySettled();
   }
+
+  it('takes down a banner about new ground when the runs turn out to be stored already', async () => {
+    await fromFile(three());
+    await openAppBlind();
+    // The page is empty, so the user adds the files again: new ground, as far as the page knows.
+    await fromFile(three());
+    expect(store.getState().gain).toMatchObject({ runs: 3 });
+    await storageBack();
+    expect(ids()).toHaveLength(3);
+    expect(store.getState().gain).toBeNull();
+  });
+
+  it('leaves the banner when nothing was stored', async () => {
+    await openAppBlind();
+    await fromFile(three());
+    await storageBack();
+    expect(store.getState().gain).toMatchObject({ runs: 3 });
+  });
 
   describe('and a run that was deleted before', () => {
     it('is not brought back by the sync that ran while the page knew nothing of it', async () => {
