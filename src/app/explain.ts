@@ -393,7 +393,10 @@ function endsOf(activity: Activity): string {
  *
  * A route that came without its start or its finish is not the whole route, so a quarter of it
  * explains nothing: of such a route only the distance is given as a reason, where that is the
- * reason. (What is missing, and what to do about it, is said by `sourceNote`.)
+ * reason. (What is missing, and what to do about it, is said by `sourceNote`.) Its own reason,
+ * `hidden`, is three in the loop finder (the run itself ended far from where it began, an end
+ * was cut on a street run twice, the missing part is much longer than a line between the ends):
+ * the card says the one thing that is true of each, that what was left out may lead elsewhere.
  */
 function apartText(activity: Activity, loops: ActivityLoops, settings: Settings): string {
   const u = settings.units;
@@ -410,7 +413,10 @@ function apartText(activity: Activity, loops: ActivityLoops, settings: Settings)
     const [apart, limit] = pair;
     return `${ends}, ${apart === limit ? `just over ${apart}` : apart} apart, were not joined: the limit is ${limit}.`;
   }
-  if (activity.hiddenEnds) return `${ends}, ${shortLengthText(gap, u)} apart, were not joined.`;
+  if (activity.hiddenEnds) {
+    const why = loops.unjoined === 'hidden' ? ': what Strava left out may lead elsewhere' : '';
+    return `${ends}, ${shortLengthText(gap, u)} apart, were not joined${why}.`;
+  }
   return `${ends}, ${shortLengthText(gap, u)} apart, were not joined: that is more than a quarter of ${
     loops.unjoined === 'long' ? 'the whole route' : 'the way between them along the route'
   }.`;

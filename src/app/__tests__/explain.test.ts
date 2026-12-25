@@ -1542,10 +1542,20 @@ describe('a run that came from Strava without its start or its finish', () => {
         `The route’s ends, 150 m apart, were not joined.${offer}`,
       );
     }
+    // Near enough, but what is known of the part left out speaks against a line between them.
+    expect(told(METRIC, { count: 0, endGapM: 150, unjoined: 'hidden', byHandM2: 9000 })).toEqual(
+      expect.objectContaining({
+        detail: `The route’s ends, 150 m apart, were not joined: what Strava left out may lead elsewhere.${offer}`,
+        canForceClose: true,
+      }),
+    );
     // Nothing to do with the ends.
     expect(told(METRIC, { count: 0, endGapM: 300, unjoined: 'far', byHandM2: 0 }).detail).toMatch(
       NOTHING_ROUND,
     );
+    expect(
+      told(METRIC, { count: 0, endGapM: 150, unjoined: 'hidden', byHandM2: 0 }).detail,
+    ).toMatch(NOTHING_ROUND);
     expect(
       told(METRIC, { count: 0, endGapM: 300, byHandM2: 0 }, { forceClose: true }).detail,
     ).toMatch(/^Even with its ends joined, the route never goes all the way round /);
@@ -2307,6 +2317,46 @@ describe('checked against the real loop finder', () => {
       expect(verdict.detail).toBe(
         'One loop around 0.12 km², all of it new ground. The 120 m between the route’s ends was joined with a straight line (drawn on the map). Strava’s preview lacks the finish; your Strava export has it.',
       );
+    });
+
+    it('a lap without its last 120 m is left open when the run itself ended far from its start', () => {
+      // The same line as above. This time Strava reports that the run began and stopped 600 m
+      // apart: the 120 m between the ends of the line is not where the runner closed anything.
+      const lap = [pt(0, 0), pt(400, 0), pt(400, 300), pt(0, 300), pt(0, 120)];
+      const run = imported('lap', lap, {
+        patch: {
+          trackDetail: 'summary',
+          hiddenEnds: 'finish',
+          hiddenPart: { endsApartM: 600, wandersM: 0 },
+        },
+      });
+      const open = replay([run], METRIC);
+      expect(open.loops.unjoined).toBe('hidden');
+      expect(open.loops.polygons).toHaveLength(0);
+      expect(open.verdict.canForceClose).toBe(true);
+      expect(open.verdict.detail).toBe(
+        'The route’s ends, 120 m apart, were not joined: what Strava left out may lead elsewhere. If you did go all the way round, you can close it by hand. Strava’s preview lacks the finish; your Strava export has it.',
+      );
+      // The user knows better: pressed, the run has the loop the whole line would have had.
+      const closed = replay([{ ...run, forceClose: true }], METRIC);
+      expect(closed.verdict.detail).toBe(
+        'One loop around 0.12 km², all of it new ground. You closed this one by hand: the 120 m between the route’s ends was joined with a straight line (drawn on the map). Strava’s preview lacks the finish; your Strava export has it.',
+      );
+    });
+
+    it('a park lap far from home that seems to stop short of its street gets no line without its finish', () => {
+      // Whole, the finish is joined to the street it stops 60 m short of, a kilometre from the
+      // start. Without its finish nothing says the runner stopped there.
+      const lap = [pt(0, 0), pt(900, 0), pt(900, 200), pt(1150, 200), pt(1150, 0), pt(960, 0)];
+      const whole = replay([imported('park', lap)], METRIC);
+      expect(whole.loops.joins).toHaveLength(1);
+      const cut = replay(
+        [imported('park', lap, { patch: { trackDetail: 'summary', hiddenEnds: 'finish' } })],
+        METRIC,
+      );
+      expect(cut.loops.joins).toBeUndefined();
+      expect(cut.loops.polygons).toHaveLength(0);
+      expect(cut.verdict.detail).not.toMatch(/You stopped/);
     });
 
     it('a way from A to B without its finish is told where the whole route is, with no offer', () => {
