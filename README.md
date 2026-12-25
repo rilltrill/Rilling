@@ -23,7 +23,10 @@ workouts straight from Apple Health.
   the street and back is no part of the way round either. What can be joined when that line is
   not drawn, wherever you finished, is the last stretch straight on to a street you had already
   covered, when you stopped a little short of it (up to half the distance above, 100 m) and that
-  stretch is a small part of the loop it closes. Never a line sideways to the next street.
+  stretch is a small part of the loop it closes. Where finish and start are too far apart for a
+  line between them, you must also have been running straight at that street for at least twice
+  as far as you stopped short of it: a few steps into a side street do not claim the block behind
+  it. Never a line sideways to the next street.
 - **Recordings are tidied first.** Positions the GPS made up (a jump across town, a fix that hangs
   where you were ten minutes ago) are dropped, and a stretch of a run covered by car or train is
   cut out, so that neither can close a loop for you.

@@ -128,7 +128,9 @@ export type Unjoined = 'far' | 'long' | 'passed';
  *
  * Never drawn from an end that already lies on ground the route covers at another time (it has
  * not stopped short of anything), never sideways, never to close a ring of streets that were
- * only run there and back, and never on a route that came without its start or its finish.
+ * only run there and back, and never on a route that came without its start or its finish. With
+ * `far` or `long`, only from an end that had been running straight at that ground for at least
+ * twice the length of the line.
  */
 export interface Join {
   end: 'finish' | 'start';
@@ -594,6 +596,38 @@ class RouteGraph {
   }
 
   /**
+   * True when an end had been running straight at the point (`tx`, `ty`) for at least `span`:
+   * from the first sample that far back, through the end and on to the point, the route keeps
+   * to one line. It may stray from it by as much as a heading may (`HEADING_SLACK` of the span),
+   * or by the width a street is allowed to either side where that is more.
+   */
+  ranStraightAt(end: End, tx: number, ty: number, span: number): boolean {
+    const { at, step, pieceEnd } = this.from(end);
+    const ex = this.sx[at]!;
+    const ey = this.sy[at]!;
+    let back = -1;
+    for (let i = at + step; i !== pieceEnd + step; i += step) {
+      if (Math.hypot(this.sx[i]! - ex, this.sy[i]! - ey) >= span) {
+        back = i;
+        break;
+      }
+    }
+    if (back < 0) return false;
+    const length = Math.hypot(ex - this.sx[back]!, ey - this.sy[back]!);
+    const ux = (ex - this.sx[back]!) / length;
+    const uy = (ey - this.sy[back]!) / length;
+    const slack = Math.max(HEADING_SLACK * span, AHEAD_HALF_WIDTH_M * SCALE);
+    for (let i = at + step; i !== back; i += step) {
+      const dx = this.sx[i]! - ex;
+      const dy = this.sy[i]! - ey;
+      if (Math.abs(dx * uy - dy * ux) > slack || dx * ux + dy * uy > slack) return false;
+    }
+    const dx = tx - ex;
+    const dy = ty - ey;
+    return Math.abs(dx * uy - dy * ux) <= slack && dx * ux + dy * uy > 0;
+  }
+
+  /**
    * The first of the route straight on from an end: the sample that lies ahead in direction
    * `dir`, further than the reach and nearer than `within`, no more than a street's width to
    * either side. -1 when there is nothing there.
@@ -701,6 +735,14 @@ type Line64 = [{ x: number; y: number }, { x: number; y: number }];
 /** How long a join to ground covered at another time may be, as a share of the finish setting. */
 const JOIN_SHARE = 0.5;
 /**
+ * A join from an end that is not near the other end needs a run-up: the route must have been
+ * running straight at the place joined for this many times the length of the join, and for no
+ * less than a heading is read off. (A lap of a park that stops 60 m short of the street has come
+ * 100 m and more along its last side. Twenty metres into a drive that points at a street 90 m
+ * further on is not a lap that stopped short.)
+ */
+const RUN_UP = 2;
+/**
  * A way round at least this share of the route's own length is the route itself: nothing on it
  * leads back any sooner.
  */
@@ -756,6 +798,12 @@ interface Closing {
  *   - Such a line has less going for it than one between the two ends, so it may be half as long
  *     at most (JOIN_SHARE of the finish setting, so none at all with the setting off), and never
  *     longer than the line that was refused.
+ *   - Where the two ends are too far apart for a line between them, or that line would be too
+ *     much of the whole route, nothing says that the runner came home, and a few metres that
+ *     happen to point at a street are not a loop stopped short: a run from A to B that ends 20 m
+ *     into a drive, with a street it ran earlier 90 m beyond. The end must then have been running
+ *     straight at the place it is joined to for twice the length of the line (`RUN_UP`), as one
+ *     has who stops on the last side of a park. Less than that is left to closing by hand.
  *
  * Both ends are judged on the route as it was run, and the shorter line is drawn first, so the
  * same route run the other way round gets the same lines.
@@ -858,12 +906,16 @@ function closeEnds(
       { ...from },
       { x: Math.round(graph.sx[to]!), y: Math.round(graph.sy[to]!) },
     ];
+    const length = Math.hypot(line[1].x - from.x, line[1].y - from.y);
+    // Far from the other end, a few metres that happen to point at a street are not enough.
+    const runUp = Math.max(RUN_UP * length, HEADING_SPANS_M[0]! * SCALE);
+    if (refused && !graph.ranStraightAt(end, line[1].x, line[1].y, runUp)) return null;
     return {
       end,
       line,
       place: graph.sPlace[to]!,
       own: end === 'finish' ? graph.finish : graph.start,
-      length: Math.hypot(line[1].x - from.x, line[1].y - from.y),
+      length,
     };
   };
   type Ahead = NonNullable<ReturnType<typeof ahead>>;

@@ -582,13 +582,19 @@ describe('findLoops: start/finish forgiveness', () => {
         expect(res.joins, `${finishSnapM}`).toBeUndefined();
         expect(res.unjoined, `${finishSnapM}`).toBe('far');
       }
-      // With the setting at 100 m the two ends are still too far apart for a line between them,
-      // but the 40 m to the street are within half the setting.
-      const { area, res } = total([densify(run(45))], { ...P, finishSnapM: 100 });
+      // With the setting at 100 m the two ends are too far apart for a line between them, and
+      // the 40 m to the street are within half the setting. But this is no longer a runner who
+      // came home: the 50 m run towards the street are not enough to go by.
+      const short = total([densify(run(45))], { ...P, finishSnapM: 100 });
+      expect(short.res.unjoined).toBe('far');
+      expect(short.area).toBe(0);
+      expect(short.res.joins).toBeUndefined();
+      // Round a block 200 m deep the finish has come 155 m straight at the street.
+      const { area, res } = total([densify(run(45, 200))], { ...P, finishSnapM: 100 });
       expect(res.unjoined).toBe('far');
       expect(res.bridge).toBeNull();
       expect(res.joins?.map((j) => j.end)).toEqual(['finish']);
-      expect(area / (250 * 92.5)).toBeCloseTo(1, 1);
+      expect(area / (250 * 197.5)).toBeCloseTo(1, 1);
     });
 
     it('does not join an end to its own approach, or across a street corner', () => {
@@ -844,8 +850,8 @@ describe('findLoops: start/finish forgiveness', () => {
     const rules: LoopParams = { gapM: 25, finishSnapM: 200, minAreaM2: 1000 };
 
     it('joins the finish to the street, however far away the start is', () => {
-      for (const street of [400, 900]) {
-        for (const short of [30, 60, 90]) {
+      for (const street of [400, 900, 4000]) {
+        for (const short of [30, 60, 80]) {
           const label = `${street} m of street, ${short} m short`;
           const { area, res } = total([densify(run(street, short))], rules);
           expect(res.unjoined, label).toBe('far');
@@ -881,6 +887,59 @@ describe('findLoops: start/finish forgiveness', () => {
       expect(off.area).toBe(0);
       expect(off.res.joins).toBeUndefined();
       expect(off.res.byHandM2! / 50000).toBeCloseTo(1, 2);
+    });
+
+    it('joins nothing where the run towards the street is under twice what is missing', () => {
+      // 90 m short, after 160 m along the last side of the park: left to closing by hand.
+      for (const street of [400, 4000]) {
+        for (const route of [densify(run(street, 90)), densify(run(street, 90)).reverse()]) {
+          const { area, res } = total([route], rules);
+          expect(area, `${street}`).toBe(0);
+          expect(res.joins, `${street}`).toBeUndefined();
+          expect(res.unjoined, `${street}`).toBe('far');
+          expect(res.byHandM2! / 50000, `${street}`).toBeCloseTo(1, 2);
+        }
+      }
+    });
+
+    it('joins nothing for a run from A to B that ends a few metres into a dead end', () => {
+      // 1.4 km east along a street, 110 m and less north, 300 m back west along the next street,
+      // then `into` metres down a drive that points at the first street, which is `beyond`
+      // metres further on. Start and finish are 1.1 km apart. The block behind the drive was
+      // not gone round: one side of it is missing but for those few metres.
+      const deadEnd = (into: number, beyond: number): XY[] => [
+        [-800, 0],
+        [600, 0],
+        [600, into + beyond],
+        [300, into + beyond],
+        [300, beyond],
+      ];
+      for (const [into, beyond] of [
+        [20, 30],
+        [20, 60],
+        [20, 90],
+        [40, 30],
+        [40, 60],
+        [40, 99],
+        [80, 60],
+        [80, 99],
+      ] as const) {
+        const clean = densify(deadEnd(into, beyond));
+        for (const route of [clean, clean.slice().reverse(), jitter(clean, 3, 5)]) {
+          const { area, res } = total([route], rules);
+          const label = `${into} m in, ${beyond} m beyond`;
+          expect(area, label).toBe(0);
+          expect(res.joins, label).toBeUndefined();
+          expect(res.unjoined, label).toBe('far');
+        }
+      }
+      // The line is drawn between a street corner and a place 30 m short of the next street,
+      // 80 m on: most of that side was run.
+      const most = total([densify(deadEnd(80, 30))], rules);
+      expect(most.res.joins?.map((j) => j.end)).toEqual(['finish']);
+      expect(most.area / (300 * 110)).toBeCloseTo(1, 1);
+      // And a runner who came home is still given the 40 m after 50 (see above): finish and
+      // start are then near each other, which is something to go by.
     });
 
     it('joins nothing on a route that came without its start or its finish', () => {
