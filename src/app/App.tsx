@@ -1,6 +1,5 @@
 import { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import { cancelJob, closePanel, importFiles, selectRun } from '../data/actions';
-import { reloadToNewest } from '../data/offline';
 import { getState, useApp } from '../data/store';
 import { AddPanel } from './AddPanel';
 import { chartColor, inkOn } from './color';
@@ -9,6 +8,7 @@ import { ErrorBoundary } from './ErrorBoundary';
 import { GainBanner } from './GainBanner';
 import { IconClose } from './icons';
 import { MapControls } from './MapControls';
+import { ReloadButton } from './ReloadButton';
 import { RunCard } from './RunCard';
 import { RunsPanel } from './RunsPanel';
 import { SettingsPanel } from './SettingsPanel';
@@ -75,26 +75,15 @@ function MapUnavailable({ onShown }: { onShown: () => void }) {
  * it to the middle of the empty map.)
  */
 function MapFailedNotice() {
-  // Reload asks the server for a newer version first, which can take seconds on a bad connection
-  // (the usual reason for being here). Until the page is replaced the button says so, as the one
-  // on the crash screen does, and cannot start a second round.
-  const [looking, setLooking] = useState(false);
   return (
-    <div className="map-failed glass" role="alert">
-      <p>
+    <div className="map-failed glass">
+      {/* Only the message is an alert. The button is not part of it: an alert is read out again,
+          all of it, whenever anything in it changes. */}
+      <p role="alert">
         <strong>The map could not be loaded.</strong> Your runs and statistics still work. Check
         your connection, then reload.
       </p>
-      <button
-        className="btn small"
-        disabled={looking}
-        onClick={() => {
-          setLooking(true);
-          void reloadToNewest();
-        }}
-      >
-        {looking ? 'Looking for a newer version…' : 'Reload'}
-      </button>
+      <ReloadButton className="btn small" />
     </div>
   );
 }
@@ -110,6 +99,7 @@ export function App() {
   const empty = useApp((s) => s.activities.length === 0);
   const color = useApp((s) => s.settings.color);
   const stranded = useApp((s) => s.strava.strandedCode);
+  const busy = useApp((s) => s.job !== null);
   const [dropping, setDropping] = useState(false);
   const [mapFailed, setMapFailed] = useState(false);
   const noteMapFailed = useCallback(() => setMapFailed(true), []);
@@ -171,8 +161,12 @@ export function App() {
   // does not: it stops below them, so the run it describes can be seen above it.
   const covered = welcome || (panel !== 'none' && !selectedId);
 
+  // What is open, whether the progress bar is up and whether there is a map at all: the style
+  // sheet lays the screen out by these.
+  const state = `${covered ? ' sheet-open' : ''}${selectedId ? ' card-open' : ''}${busy ? ' job-up' : ''}${mapFailed ? ' map-out' : ''}`;
+
   return (
-    <main className={`app${covered ? ' sheet-open' : ''}${selectedId ? ' card-open' : ''}`}>
+    <main className={`app${state}`}>
       <ErrorBoundary fallback={() => <MapUnavailable onShown={noteMapFailed} />}>
         <Suspense fallback={<div className="map map-loading" />}>
           <MapView />

@@ -1,4 +1,4 @@
-import { expect, type Locator, type Page } from '@playwright/test';
+import { expect, type Locator, type Page, type Route } from '@playwright/test';
 
 /** Metres per degree of latitude; good enough for laying out test routes. */
 const M_PER_DEG = 111_320;
@@ -159,3 +159,58 @@ export async function territoryHa(page: Page): Promise<number> {
 }
 
 export const subline = (page: Page): Locator => page.locator('.statcard-sub');
+
+/**
+ * Connect the app to a stand-in for strava.com whose list of activities is not answered until
+ * `answer` is called: the progress bar of the first sync, with its Stop button, stays up for as
+ * long as a test needs it. Comes back with that bar showing.
+ */
+export async function connectSlowStrava(page: Page): Promise<{ answer: () => void }> {
+  const cors = { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*' };
+  let answer = (): void => undefined;
+  const held = new Promise<void>((resolve) => {
+    answer = resolve;
+  });
+  await page.route('https://www.strava.com/oauth/authorize**', async (route: Route) => {
+    const asked = new URL(route.request().url()).searchParams;
+    const back = new URL(asked.get('redirect_uri')!);
+    back.searchParams.set('map', 'blank');
+    back.searchParams.set('state', asked.get('state')!);
+    back.searchParams.set('code', 'c0de'.repeat(10));
+    back.searchParams.set('scope', 'read,activity:read_all');
+    await route.fulfill({ status: 302, headers: { location: back.href } });
+  });
+  await page.route('https://www.strava.com/oauth/token', (route: Route) =>
+    route.fulfill({
+      contentType: 'application/json',
+      headers: cors,
+      body: JSON.stringify({
+        token_type: 'Bearer',
+        access_token: 'access-1',
+        refresh_token: 'refresh-1',
+        expires_at: Math.floor(Date.now() / 1000) + 21_600,
+        expires_in: 21_600,
+        athlete: { id: 1, firstname: 'Robin', lastname: 'Example' },
+      }),
+    }),
+  );
+  await page.route('https://www.strava.com/api/v3/athlete/activities**', async (route: Route) => {
+    if (route.request().method() === 'OPTIONS') {
+      return route.fulfill({ status: 204, headers: cors });
+    }
+    await held;
+    // The sync may have been stopped by then, and nobody is waiting for the answer.
+    await route
+      .fulfill({ contentType: 'application/json', headers: cors, body: '[]' })
+      .catch(() => undefined);
+  });
+  await openSection(page, 'Add runs');
+  await page.getByRole('button', { name: 'Set up Strava' }).click();
+  await page.getByLabel('Client ID').fill('123456');
+  await page.getByLabel('Client Secret').fill('0123456789abcdef0123456789abcdef01234567');
+  await page.getByRole('button', { name: 'Connect with Strava' }).click();
+  await expect(page.locator('.jobbar').getByRole('button', { name: 'Stop' })).toBeVisible({
+    timeout: 20_000,
+  });
+  return { answer };
+}

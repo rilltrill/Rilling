@@ -1,5 +1,13 @@
 import { expect, test, type Page } from '@playwright/test';
-import { importFiles, isPhoneLayout, openApp, openSection, settled, subline } from './helpers';
+import {
+  connectSlowStrava,
+  importFiles,
+  isPhoneLayout,
+  openApp,
+  openSection,
+  settled,
+  subline,
+} from './helpers';
 
 /*
  * What can be seen of a selected run: the run itself next to its card, on small and odd screens
@@ -209,6 +217,16 @@ for (const size of [
   { width: 390, height: 664 },
   { width: 390, height: 844 },
   { width: 320, height: 568 },
+  // Too low for a card below all the map buttons (a small phone inside a browser's own bars):
+  // the run has the strip beside the two buttons that stay, some 100 px high. On a phone 320 px
+  // wide the headline once took all but 45 px of that strip, and the run was drawn under its card.
+  { width: 320, height: 480, low: true },
+  { width: 320, height: 441, low: true },
+  { width: 360, height: 460, low: true },
+  // Lower still, but too narrow for a card beside the map (half of a split screen): the card
+  // stays across the screen, with the run above it.
+  { width: 412, height: 420, low: true },
+  { width: 360, height: 400, low: true },
 ]) {
   test(`on a ${size.width}x${size.height} phone a long thin run is shown above its card, whichever way it lies`, async ({
     page,
@@ -229,10 +247,45 @@ for (const size of [
       expect(seen.run.right, name).toBeLessThan(size.width);
       expect(seen.run.top, name).toBeGreaterThan(0);
       const long = Math.max(seen.run.right - seen.run.left, seen.run.bottom - seen.run.top);
-      expect(long, name).toBeGreaterThan(100);
+      // In the low strip a run that lies north to south has some 80 px to itself.
+      expect(long, name).toBeGreaterThan(size.low ? 60 : 100);
     }
   });
 }
+
+test('on a low phone a run is in view above its card while a progress bar is up, and when the bar has gone', async ({
+  page,
+}) => {
+  test.skip(!isPhoneLayout(page), 'This is about the phone layout');
+  await page.setViewportSize({ width: 360, height: 460 });
+  await openApp(page);
+  await importFiles(page, [CANAL, RIVER]);
+  await expect(subline(page)).toHaveText('2 loops from 2 runs', { timeout: 30_000 });
+  await settled(page);
+  // A sync with Strava that does not end. With a card open its bar stands where the headline
+  // stood, beside the two map buttons: in the strip the run would have had.
+  const strava = await connectSlowStrava(page);
+  // Messages drop in over the top of the screen for a few seconds: let them go first.
+  const messages = page.locator('.toast');
+
+  for (const name of ['Canal', 'River north']) {
+    await openRun(page, name);
+    await expect(page.locator('.statcard')).toBeHidden();
+    await expect(messages).toHaveCount(0, { timeout: 15_000 });
+    const seen = await runInView(page, `${name} with the bar up`);
+    expect(seen.run.bottom, name).toBeLessThan(seen.card.top);
+  }
+
+  // The bar goes: the card takes its room back, and the run moves to the strip that is free now.
+  const withBar = (await page.locator('.runcard').boundingBox())!;
+  await page.locator('.jobbar').getByRole('button', { name: 'Stop' }).click();
+  await expect(page.locator('.jobbar')).toHaveCount(0);
+  await expect(messages).toHaveCount(0, { timeout: 15_000 });
+  const seen = await runInView(page, 'the bar gone');
+  expect(seen.card.top).toBeLessThan(withBar.y - 30);
+  expect(seen.run.bottom).toBeLessThan(seen.card.top);
+  strava.answer();
+});
 
 // ------------------------------------------------------------------ the screen changes shape
 
@@ -269,10 +322,17 @@ for (const size of [
 }
 
 for (const size of [
+  // The narrowest low windows in which the card stands beside the map. (Across the screen it
+  // was a strip there, with some 60 px for all it says.)
+  { width: 440, height: 380 },
+  { width: 479, height: 360 },
   { width: 568, height: 320 },
+  { width: 640, height: 360 },
   { width: 667, height: 375 },
+  // A larger phone: wide enough on its side for the column of a computer screen, and as low.
+  { width: 844, height: 390 },
 ]) {
-  test(`on a small phone held sideways (${size.width}x${size.height}) a run's card can be read, with the run beside it`, async ({
+  test(`on a phone held sideways (${size.width}x${size.height}) a run's card can be read, with the run beside it`, async ({
     page,
   }) => {
     test.skip(!isPhoneLayout(page), 'This is about a phone');
@@ -290,7 +350,9 @@ for (const size of [
       expect(box.y).toBeGreaterThanOrEqual(body.y);
       expect(box.y + box.height).toBeLessThanOrEqual(body.y + body.height + 0.5);
     }
-    // The card's own buttons are not under the map's.
+    // The card's own buttons are not under the map's. (The message about the demo lies over the
+    // top of the screen for a few seconds: it has to go first.)
+    await expect(page.locator('.toast')).toHaveCount(0, { timeout: 15_000 });
     const close = (await card.getByRole('button', { name: 'Close', exact: true }).boundingBox())!;
     const hit = await page.evaluate(
       ([x, y]) =>
@@ -301,6 +363,51 @@ for (const size of [
     // And the run is on the map beside the card, big enough to make out.
     expect(seen.run.left).toBeGreaterThan(seen.card.right);
     expect(seen.run.bottom - seen.run.top).toBeGreaterThan(100);
+  });
+}
+
+// ------------------------------------------------------------------ a phone with a notch
+
+for (const phone of [
+  // Held sideways: the notch at one end of the screen, the same margin at the other end.
+  { width: 844, height: 390, insets: { top: 0, left: 47, right: 47, bottom: 21 } },
+  // Upright and low (the upper half of a split screen): the notch above.
+  { width: 390, height: 500, insets: { top: 47, left: 0, right: 0, bottom: 34 } },
+]) {
+  test(`on a ${phone.width}x${phone.height} phone with a notch a run is shown clear of the notch, next to its card`, async ({
+    page,
+  }) => {
+    test.skip(!isPhoneLayout(page), 'This is about a phone');
+    await page.setViewportSize({ width: phone.width, height: phone.height });
+    // The browser is told of the notch and the home bar as a phone reports them.
+    const { insets } = phone;
+    const browser = await page.context().newCDPSession(page);
+    await browser.send('Emulation.setSafeAreaInsetsOverride', { insets });
+    await openApp(page);
+    // The page keeps clear of them.
+    const dock = (await page.locator('.dock').boundingBox())!;
+    expect(dock.x).toBeGreaterThanOrEqual(insets.left);
+    expect(dock.y + dock.height).toBeLessThanOrEqual(phone.height - insets.bottom);
+    await importFiles(page, [CANAL, RIVER]);
+    await expect(subline(page)).toHaveText('2 loops from 2 runs', { timeout: 30_000 });
+    await settled(page);
+
+    for (const name of ['Canal', 'River north']) {
+      await openRun(page, name);
+      // The headline has given way to the card here. (The map once took the edge of the safe
+      // part of the screen from the headline: without it, a run that lies north to south was
+      // drawn in the margin beside the card on a phone held sideways, where the notch is.)
+      await expect(page.locator('.statcard')).toBeHidden();
+      const seen = await runInView(page, name);
+      const where = `${name}: run ${JSON.stringify(seen.run)}, card ${JSON.stringify(seen.card)}`;
+      expect(seen.run.left, where).toBeGreaterThanOrEqual(insets.left);
+      expect(seen.run.right, where).toBeLessThanOrEqual(phone.width - insets.right);
+      expect(seen.run.top, where).toBeGreaterThanOrEqual(insets.top);
+      expect(seen.run.bottom, where).toBeLessThanOrEqual(phone.height - insets.bottom);
+      // Beside the card on a phone held sideways, above it on one held upright.
+      if (phone.width > phone.height) expect(seen.run.left, where).toBeGreaterThan(seen.card.right);
+      else expect(seen.run.bottom, where).toBeLessThan(seen.card.top);
+    }
   });
 }
 
@@ -489,5 +596,192 @@ for (const size of [
     expect(line.gaps, where).toBeGreaterThanOrEqual(1);
     // The longer the line, the more of them.
     if (line.length > 30) expect(line.dashes, where).toBeGreaterThanOrEqual(3);
+  });
+}
+
+// ------------------------------------------------------------------ a closing line too short to see
+
+/**
+ * A long run, 24 km round a block of 8 km by 4, that stopped 25 m short of its start. Fitted on
+ * a screen, the line that closes it is one to three pixels long and lies under the two dots.
+ */
+const NEARLY_ROUND = shapeFile(
+  'Nearly round',
+  [
+    [0, 0],
+    [8000, 0],
+    [8000, 4000],
+    [0, 4000],
+    [0, 25],
+  ],
+  '2026-05-03T07:00:00Z',
+);
+
+/** The same way round, a little further north, all the way back to the start. */
+const ALL_ROUND = shapeFile(
+  'All the way round',
+  [
+    [0, 6000],
+    [8000, 6000],
+    [8000, 10000],
+    [0, 10000],
+    [0, 6000],
+  ],
+  '2026-05-04T07:00:00Z',
+);
+
+/**
+ * What is drawn round the start of the selected run, on a circle `radius` pixels from it: how
+ * many light dashes and how many dark gaps, and how long the closing line is on screen.
+ */
+async function roundTheStart(page: Page, radius: number) {
+  const at = await page.evaluate(() => {
+    interface MapLike {
+      getSource(id: string): {
+        serialize(): {
+          data: {
+            features: {
+              properties: { kind: string };
+              geometry: { type: string; coordinates: unknown };
+            }[];
+          };
+        };
+      };
+      project(at: [number, number]): { x: number; y: number };
+    }
+    const map = (window as unknown as { __rillingMap: MapLike }).__rillingMap;
+    const features = map.getSource('rl-selected').serialize().data.features;
+    const place = (kind: string) => {
+      const dot = features.find((f) => f.properties.kind === kind);
+      return dot ? map.project(dot.geometry.coordinates as [number, number]) : null;
+    };
+    const start = place('start');
+    const finish = place('finish');
+    if (!start || !finish) return null;
+    return {
+      start: { x: start.x, y: start.y },
+      lngLat: features.find((f) => f.properties.kind === 'start')!.geometry.coordinates as [
+        number,
+        number,
+      ],
+      apart: Math.hypot(finish.x - start.x, finish.y - start.y),
+      closed: features.some((f) => f.properties.kind === 'bridge'),
+    };
+  });
+  if (!at) return null;
+  const reach = Math.ceil(radius) + 3;
+  const clip = {
+    x: Math.floor(at.start.x) - reach,
+    y: Math.floor(at.start.y) - reach,
+    width: 2 * reach + 1,
+    height: 2 * reach + 1,
+  };
+  const picture = (await page.screenshot({ clip })).toString('base64');
+  // Round the circle in steps of a quarter pixel.
+  const steps = Math.round(2 * Math.PI * radius * 4);
+  const brightness = await page.evaluate(
+    async ([png, clip, start, radius, steps]) => {
+      const image = new Image();
+      image.src = `data:image/png;base64,${png}`;
+      await image.decode();
+      const canvas = document.createElement('canvas');
+      canvas.width = image.width;
+      canvas.height = image.height;
+      const ctx = canvas.getContext('2d')!;
+      ctx.drawImage(image, 0, 0);
+      const perPx = image.width / clip.width;
+      const levels: number[] = [];
+      for (let i = 0; i < steps; i++) {
+        const turn = (i / steps) * 2 * Math.PI;
+        const [r, g, b] = ctx.getImageData(
+          Math.round((start.x + radius * Math.cos(turn) - clip.x) * perPx),
+          Math.round((start.y + radius * Math.sin(turn) - clip.y) * perPx),
+          1,
+          1,
+        ).data;
+        levels.push(0.2126 * r! + 0.7152 * g! + 0.0722 * b!);
+      }
+      return levels;
+    },
+    [picture, clip, at.start, radius, steps] as const,
+  );
+  // One letter a step: # light, . dark, + in between. The map is the dark one here: what is
+  // drawn of the run is white, what lies around it nearly black.
+  let drawn = brightness.map((level) => (level > 180 ? '#' : level < 75 ? '.' : '+')).join('');
+  // Begin in a gap, so that a dash across the place where the circle begins counts once.
+  const gap = drawn.indexOf('.');
+  if (gap > 0) drawn = drawn.slice(gap) + drawn.slice(0, gap);
+  return {
+    ...at,
+    drawn,
+    // A dash is what is light between two gaps, however soft its ends are drawn.
+    dashes: drawn.split(/\.+/).filter((part) => part.includes('#')).length,
+    gaps: drawn.match(/\.+/g)?.length ?? 0,
+  };
+}
+
+for (const size of [
+  { width: 390, height: 844 },
+  { width: 1280, height: 720 },
+]) {
+  test(`at ${size.width}x${size.height} a closing line too short to be seen has a ring of dashes round the start instead`, async ({
+    page,
+  }) => {
+    test.skip(isPhoneLayout(page) !== size.width < 700, 'Another test covers this layout');
+    await page.setViewportSize(size);
+    await openApp(page);
+    await importFiles(page, [NEARLY_ROUND, ALL_ROUND]);
+    await expect(subline(page)).toHaveText('2 loops from 2 runs', { timeout: 30_000 });
+    await settled(page);
+    await expect(page.locator('.toast')).toHaveCount(0, { timeout: 15_000 });
+
+    await openRun(page, 'Nearly round');
+    await expect(page.locator('.runcard .verdict')).toContainText('(dashed on the map)');
+    await runInView(page, 'the run that stopped short');
+    await page.waitForTimeout(600);
+    // The ring passes half-way between the dots and the edge of its band: 13.5 px from the start.
+    const ring = (await roundTheStart(page, 13.5))!;
+    const where = `closing line ${ring.apart.toFixed(1)} px: ${ring.drawn}`;
+    // The case this is about: the line cannot be seen, the dots lie on it.
+    expect(ring.closed, where).toBe(true);
+    expect(ring.apart, where).toBeLessThan(3.6);
+    // Fourteen dashes and fourteen gaps go round. Without the ring only the route crosses this
+    // circle, on its way out and on its way back.
+    expect(ring.dashes, where).toBeGreaterThanOrEqual(12);
+    expect(ring.gaps, where).toBeGreaterThanOrEqual(12);
+    expect(ring.dashes, where).toBeLessThanOrEqual(15);
+
+    // Zoomed in to where the line is 8 px long, it shows dashes of its own between the dots, and
+    // the ring has gone.
+    await page.evaluate(
+      ([around, by]) => {
+        interface MapLike {
+          getZoom(): number;
+          zoomTo(zoom: number, options: { around: [number, number]; duration: number }): void;
+        }
+        const map = (window as unknown as { __rillingMap: MapLike }).__rillingMap;
+        map.zoomTo(map.getZoom() + by, { around, duration: 0 });
+      },
+      [ring.lngLat, Math.log2(8 / ring.apart)] as const,
+    );
+    await page.waitForTimeout(900);
+    const closer = (await roundTheStart(page, 13.5))!;
+    expect(closer.apart).toBeGreaterThan(7.5);
+    expect(closer.dashes, `zoomed in: ${closer.drawn}`).toBeLessThanOrEqual(3);
+    const line = (await closingLine(page))!;
+    const seen = `${line.length.toFixed(1)} px: ${line.drawn}`;
+    expect(line.clear, seen).toBeGreaterThanOrEqual(line.length - 1.5);
+    expect(line.contrast, seen).toBeGreaterThan(80);
+    expect(line.dashes, seen).toBeGreaterThanOrEqual(1);
+    expect(line.gaps + line.dashes, seen).toBeGreaterThanOrEqual(2);
+
+    // A run that came all the way back to its start has no ring: the two are told apart.
+    await openRun(page, 'All the way round');
+    await expect(page.locator('.runcard .verdict')).not.toContainText('dashed');
+    await runInView(page, 'the run that came all the way round');
+    await page.waitForTimeout(600);
+    const none = (await roundTheStart(page, 13.5))!;
+    expect(none.closed).toBe(false);
+    expect(none.dashes, `no closing line: ${none.drawn}`).toBeLessThanOrEqual(3);
   });
 }

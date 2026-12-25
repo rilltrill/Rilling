@@ -68,7 +68,8 @@ button {
   touch-action: manipulation;
 }
 
-button:disabled {
+button:disabled,
+button[aria-disabled='true'] {
   cursor: default;
   opacity: 0.45;
 }
@@ -149,6 +150,27 @@ code {
 
 .map-failed .btn {
   flex: none;
+}
+
+/* Without a map its buttons do nothing. They are left out: on a phone the message lies across the
+   screen, and with a banner below it on a low screen its Reload button lay under one of them. */
+.map-out .mapctl {
+  display: none;
+}
+
+/* On a phone the button goes below the message where there is no room for both side by side.
+   While it waits it says "Looking for a newer version…", and beside that the message was a
+   column one word wide. */
+@media (max-width: 699px) {
+  .map-failed {
+    flex-wrap: wrap;
+  }
+  .map-failed p {
+    flex: 1 1 13em;
+  }
+  .map-failed .btn {
+    margin-left: auto;
+  }
 }
 
 /* With room beside the column it stands in the middle of the empty map instead. The column's
@@ -317,6 +339,14 @@ code {
   background: var(--surface);
   border: 1px solid var(--line);
   font-size: 13px;
+}
+
+/* On a phone the map buttons stand beside it. Like the headline it stops short of them: at full
+   width its Stop button lay under one of them on a narrow phone. */
+@media (max-width: 699px) {
+  .jobbar {
+    width: min(100% - 58px, 340px);
+  }
 }
 
 .jobbar-text {
@@ -556,32 +586,81 @@ code {
   }
 }
 
-/* A phone held sideways has no room for a card below all the buttons: there the lower ones step
-   aside for a card as they do for a sheet, and the card stops below the two that stay. */
+/* A low screen (a phone held sideways, a small phone inside a browser's own bars) has no room for
+   a card below all the buttons: there the lower ones step aside for a card as they do for a
+   sheet, and the card stops below the two that stay. The strip of map beside those two is then
+   all the map there is for the run, and the headline lies in it: on a phone 320 px wide it left
+   45 px, too little to draw a run in, and the run ended up under its own card. So the headline
+   gives way to an open card as well. */
 @media (max-width: 699px) and (max-height: 520px) {
   .card-open {
     --mapctl-h: 90px;
   }
   .card-open .mapctl-layers,
-  .card-open .zoom-buttons {
+  .card-open .zoom-buttons,
+  .card-open .statcard {
+    display: none;
+  }
+  /* A progress bar stands where the headline stood for as long as it is up, in the run's strip.
+     The card then stops lower by the height of the bar, and the run is shown under the bar. */
+  .card-open.job-up {
+    --mapctl-h: 158px;
+  }
+}
+
+/* A small phone held sideways is too low even so for the dock with a run's card above it, or with
+   the headline and a sheet: some 60 px were left for everything the card or the sheet says. There
+   the headline gives way to a sheet too, and whatever is open stands beside the map rather than
+   across it, as high as the screen allows; the map, and the run a card is about, are seen beside
+   it. It is as wide as a phone held upright, and leaves at least 100 px of map.
+   Only where the screen is wide enough for both, which a phone on its side is: from 440 px, where
+   card and sheet come out 306 px wide. A run's three tiles are whole from 300 px, the card's
+   width on the narrowest phone held upright; the six colours in Settings need 346 px for one row,
+   and stand in two rows below that (`.swatches`, which names these numbers too). A low window
+   narrower than 440 px (half of a split screen) keeps the card across it: beside the map it was
+   some 200 px wide there, and the labels of its tiles were cut short. (The rule once began at
+   480 px. In a window just narrower and 320 px high, the card across the screen was a strip
+   132 px high with its tiles out of sight, and a sheet under the headline one of 131 px.) */
+@media (min-width: 440px) and (max-width: 699px) and (max-height: 440px) {
+  .sheet-open .statcard {
+    display: none;
+  }
+  .sheet-open .column-body,
+  .card-open .column-body {
+    width: min(100% - 114px, 360px);
+    max-height: none;
+  }
+  .sheet-open .column-body > .sheet,
+  .card-open .column-body > .sheet {
+    max-height: 100%;
+  }
+}
+
+/* A larger phone held sideways is wide enough for the side column, and as low: under the headline
+   a sheet or a card had 190 px of a screen 390 px high. There too the headline gives way to
+   whatever is open. */
+@media (min-width: 700px) and (max-height: 440px) {
+  .sheet-open .statcard,
+  .card-open .statcard {
     display: none;
   }
 }
 
-/* A small phone held sideways is too low for the headline, a run's card and the dock one above
-   the other: some 60 px were left for everything the card says. There the headline gives way to
-   an open card, and the card stands beside the map rather than across it, so that the run it is
-   about still has map to be seen on. */
-@media (max-width: 699px) and (max-height: 440px) {
-  .card-open .statcard {
+/* On a low screen the banner about new ground took most of what was left for an open sheet or
+   card (the sheet came out 26 px high on a screen of 320). It gives way to them and is back when
+   they are closed: its seconds do not run meanwhile (GainBanner.tsx, which names this condition
+   too).
+   Up to 440 px high that goes for any screen: it is the low layout, in which the headline gives
+   way as well. From there to 520 px it goes for touch screens only, which is a small phone held
+   upright. In a window that high on a computer the banner stays, above the panel: the panel is
+   left open there for as long as the user likes, also when runs have just been added through it,
+   and the banner would not be seen until it was closed. */
+@media (max-height: 440px),
+  (max-height: 520px) and (hover: none),
+  (max-height: 520px) and (pointer: coarse) {
+  .sheet-open .gain,
+  .card-open .gain {
     display: none;
-  }
-  .card-open .column-body {
-    width: min(66%, 360px);
-    max-height: none;
-  }
-  .card-open .column-body > .sheet {
-    max-height: 100%;
   }
 }
 
@@ -691,7 +770,7 @@ code {
   transition: filter 0.12s;
 }
 
-.btn:hover:not(:disabled) {
+.btn:hover:not(:disabled):not([aria-disabled='true']) {
   filter: brightness(1.15);
 }
 
@@ -969,6 +1048,21 @@ details.more[open] > summary {
   .runcard-title h2 {
     -webkit-line-clamp: 2;
     line-clamp: 2;
+  }
+}
+
+/* A low window too narrow for the card to stand beside the map (half of a split screen) has some
+   130 px for the card across it, below the map buttons. There the name keeps to one line and the
+   head is set closer, so that the three tiles are in view under it: with a name of two lines 40 px
+   were left, and the tiles were out of sight. The rest is read by scrolling. */
+@media (max-width: 439px) and (max-height: 380px) {
+  .runcard .sheet-head {
+    padding-top: 8px;
+    padding-bottom: 4px;
+  }
+  .runcard-title h2 {
+    -webkit-line-clamp: 1;
+    line-clamp: 1;
   }
 }
 
@@ -1493,9 +1587,11 @@ details.more[open] > summary {
   gap: 8px;
 }
 
-/* Six in a row do not fit beside their label on the narrowest phones (the sixth hung out of the
-   sheet at 320 px): there they stand in two rows of three. */
-@media (max-width: 365px) {
+/* Six in a row do not fit beside their label in a sheet under 346 px wide (the sixth hung out of
+   the sheet): there they stand in two rows of three. That is on the narrowest phones, and in a
+   low window under 480 px wide, where the sheet stands beside the map (the rule for that, with
+   the same numbers, is under "map buttons" above). */
+@media (max-width: 365px), (min-width: 440px) and (max-width: 479px) and (max-height: 440px) {
   .swatches {
     display: grid;
     grid-template-columns: repeat(3, 30px);
