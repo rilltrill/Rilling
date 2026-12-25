@@ -6,6 +6,7 @@ import {
   mergeDecision,
   toLite,
 } from '../core/keys';
+import { cutAtAntimeridian } from '../core/geo/antimeridian';
 import type {
   Activity,
   ActivityContribution,
@@ -2664,7 +2665,7 @@ export async function exportGeoJSON(): Promise<void> {
         loops: s.territory.loopCount,
         runs: s.territory.contributions.length,
       },
-      geometry: { type: 'MultiPolygon', coordinates: s.territory.polygons },
+      geometry: { type: 'MultiPolygon', coordinates: cutAtAntimeridian(s.territory.polygons) },
     });
   }
   let synced = 0;
@@ -2687,7 +2688,7 @@ export async function exportGeoJSON(): Promise<void> {
         areaM2: Math.round(loops.areaM2),
         gainedM2: Math.round(contribution.gainedM2),
       },
-      geometry: { type: 'MultiPolygon', coordinates: loops.polygons },
+      geometry: { type: 'MultiPolygon', coordinates: cutAtAntimeridian(loops.polygons) },
     });
   }
   const how = await download(

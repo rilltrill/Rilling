@@ -3,7 +3,8 @@ import { IDBFactory } from 'fake-indexeddb';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { gainRunsText } from '../../app/runsList';
 import { loopCacheKey } from '../../core/keys';
-import type { Activity, ParsedActivity } from '../../core/types';
+import { multiPolygonAreaM2 } from '../../core/geo/measure';
+import type { Activity, MultiPolygon, ParsedActivity } from '../../core/types';
 
 // On a busy machine a test here can take many times longer than usual, so the limit on how long
 // a test may run is a generous one. A test that hangs still fails, only later.
@@ -724,6 +725,87 @@ describe('a file saved from the app', () => {
       vi.doUnmock('../download');
     }
     expect(names).toEqual([`rilling-backup-${day}.json`, `rilling-territory-${day}.geojson`]);
+  });
+
+  it('lists ground across the 180° line with every longitude within ±180', async () => {
+    // A run round a block on Taveuni, where the line goes through the middle of the island, and
+    // one in Munich. In the app the block across the line is one shape that runs on past 180.
+    const side = 400;
+    const corners: [number, number][] = [
+      [-16.8, 179.998],
+      [-16.8, 179.998 + side / 106_570],
+      [-16.8 + side / 111_320, 179.998 + side / 106_570],
+      [-16.8 + side / 111_320, 179.998],
+      [-16.8, 179.998],
+    ];
+    const lat: number[] = [];
+    const lng: number[] = [];
+    for (let c = 0; c + 1 < corners.length; c++) {
+      const [aLat, aLng] = corners[c]!;
+      const [bLat, bLng] = corners[c + 1]!;
+      for (let i = 0; i <= 30; i++) {
+        const east = aLng + ((bLng - aLng) * i) / 30;
+        lat.push(aLat + ((bLat - aLat) * i) / 30);
+        lng.push(east > 180 ? east - 360 : east);
+      }
+    }
+    const taveuni: ParsedActivity = {
+      sourceId: 'taveuni',
+      name: 'Run across the line',
+      sport: 'run',
+      startTime: T0 + DAY,
+      segments: [{ lat, lng, time: lat.map((_, i) => T0 + DAY + i * 4000) }],
+      detail: 'full',
+    };
+    let text = '';
+    vi.doMock('../download', () => ({
+      download: (_name: string, body: string) => {
+        text = body;
+        return Promise.resolve('downloaded');
+      },
+    }));
+    try {
+      await openApp();
+      await fromFile([recorded('14000000001', 0), taveuni], 'file');
+      await actions.exportGeoJSON();
+    } finally {
+      vi.doUnmock('../download');
+    }
+    const state = store.getState();
+    const past = (polygons: number[][][][]) =>
+      polygons.flat(2).filter((p) => Math.abs(p[0]!) > 180).length;
+    // What the app holds is as it was: one shape for the block, out past 180.
+    expect(state.territory.polygons).toHaveLength(2);
+    expect(past(state.territory.polygons)).toBeGreaterThan(0);
+
+    type Feature = {
+      properties: { kind: string; name?: string; areaM2: number };
+      geometry: { type: string; coordinates: number[][][][] };
+    };
+    const features = (JSON.parse(text) as { features: Feature[] }).features;
+    expect(features.map((f) => f.properties.kind)).toEqual(['territory', 'loops', 'loops']);
+    for (const f of features) expect(past(f.geometry.coordinates)).toBe(0);
+    // The territory: Munich and the two halves of the block, the same ground in all.
+    const [territory] = features as [Feature];
+    expect(territory.geometry.coordinates).toHaveLength(3);
+    expect(territory.properties.areaM2).toBe(area());
+    expect(multiPolygonAreaM2(territory.geometry.coordinates as MultiPolygon)).toBeCloseTo(
+      state.territory.areaM2,
+      0,
+    );
+    // The run in Munich is written exactly as it is held; the other in two parts.
+    const munich = features.find((f) => f.properties.name === 'Run 14000000001')!;
+    expect(JSON.stringify(munich.geometry.coordinates)).toBe(
+      JSON.stringify(state.loops.get('file:14000000001')!.polygons),
+    );
+    const across = features.find((f) => f.properties.name === 'Run across the line')!;
+    expect(state.loops.get('file:taveuni')!.polygons).toHaveLength(1);
+    expect(across.geometry.coordinates).toHaveLength(2);
+    expect(multiPolygonAreaM2(across.geometry.coordinates as MultiPolygon)).toBeCloseTo(
+      state.loops.get('file:taveuni')!.areaM2,
+      0,
+    );
+    expect(across.properties.areaM2).toBe(Math.round(state.loops.get('file:taveuni')!.areaM2));
   });
 });
 

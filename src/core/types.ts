@@ -141,8 +141,10 @@ export type ActivityLite = Pick<
   | 'drivenM'
 > & {
   /**
-   * The route itself (`track`), carried only by a run nobody recorded a start for. Such a run has
-   * no time to be recognised by, so it is recognised by its line: see `isSameRun`.
+   * The route itself (`track`), carried only by the runs that are recognised by their line (see
+   * `isSameRun`). A run nobody recorded a start for has no time to be recognised by. A copy with
+   * a drive cut out of it, and the preview of a route that nothing can be cut from, are two
+   * lengths of the same run, and are told from two runs by where they go.
    */
   line?: readonly string[];
 };

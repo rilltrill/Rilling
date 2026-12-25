@@ -106,6 +106,23 @@ const ANCHOR_SAMPLES = 150;
 const MAX_CORRECTION_M = 400;
 const MAX_CORRECTION_GAP_S = 15;
 /**
+ * A piece has to get this far, as the crow flies, before it can be said to have been going
+ * somewhere at a runner's speed (see `keptGoing`): a few times what a position shimmers by.
+ */
+const KEPT_GOING_M = 20;
+/**
+ * Which way a track was heading when it broke off is read over its last seconds: at least
+ * HEADING_MIN_S of them, and no more than HEADING_MAX_S.
+ */
+const HEADING_MIN_S = 10;
+const HEADING_MAX_S = 45;
+/**
+ * Two pieces that head less than this far apart are going the same way. A watch that draws
+ * straight on past a corner leaves the runner by more: at a shallower fork it would be a minute
+ * and more before the two were a jump apart.
+ */
+const SAME_WAY_DEG = 45;
+/**
  * On foot, a long way covered during a pause at well above the pace of the rest of the recording
  * is a lift (a tram with its waiting time is slower than a sprint, but not than this runner).
  */
@@ -729,6 +746,11 @@ interface DoubtfulEnds {
  *  - It brings the two ends of the recording nearer together. A run mostly ends where it began; a
  *    position that hung at the front door while the runner set off is where the run will end,
  *    and a wrong fix has no reason to be.
+ *
+ * The receiver is taken to have been lost for no longer than the doubtful piece lasts, with one
+ * exception, at the very end (see `foundAgain`): the watch drew straight on past the last corner
+ * for a minute and found the runner again a few seconds before they stopped. Those seconds are
+ * short, but a wrong fix does not run for home.
  */
 function believed(
   before: Sample[],
@@ -739,10 +761,114 @@ function believed(
   const ends = doubtful.leading.get(before);
   const begins = doubtful.trailing.get(next);
   if (ends === undefined && begins === undefined) return true;
-  if (!ranOn(before, next, reachMps)) return false;
   if (ends !== undefined && !nearer(ends, before[0]!, next[0]!)) return false;
   if (begins !== undefined && !nearer(begins, lastOf(next), lastOf(before))) return false;
-  return true;
+  // (A piece that is in doubt itself is nothing to find the runner again after.)
+  const found =
+    begins !== undefined && !doubtful.trailing.has(before) && foundAgain(before, next, reachMps);
+  return ranOn(before, next, reachMps, found);
+}
+
+/**
+ * Did the watch draw on in a wrong direction at the end of `before` and then find the runner
+ * again at `next`? Yes when `next` is somebody on their way at a runner's speed (see `keptGoing`)
+ * and `before` was on its way like that too when it broke off (see `drewOn`), to somewhere else:
+ * the two head more than SAME_WAY_DEG apart.
+ *
+ * A position that is out by the same distance for the last seconds of a run is the other thing
+ * that moves like a runner. It moves exactly as the runner does, so it sets off the way the track
+ * was heading before the jump, and it is not believed.
+ */
+function foundAgain(before: readonly Sample[], next: readonly Sample[], reachMps: number): boolean {
+  const way = keptGoing(next, reachMps);
+  if (way === null) return false;
+  const was = drewOn(before, reachMps);
+  if (was === null) return false;
+  // Which way `next` sets off, and which way it gets in the end.
+  const first = next[0]!;
+  for (const s of next) {
+    if (s.t > way.t) break;
+    if (s.t - first.t >= HEADING_MIN_S && haversineM(first.p, s.p) >= KEPT_GOING_M) {
+      if (sameWay(was, heading(first.p, s.p))) return false;
+      break;
+    }
+  }
+  return !sameWay(was, heading(first.p, way.p));
+}
+
+/**
+ * Which way a track was heading when it broke off, if it was on its way at a runner's speed
+ * then (the speeds of `keptGoing`): read over its last seconds, far enough back to have got
+ * somewhere. Null for a track that stood there at the end or crept along, and for one whose last
+ * seconds hold a jump that was joined up: neither is a watch drawing on.
+ */
+function drewOn(before: readonly Sample[], reachMps: number): [number, number] | null {
+  const end = before[before.length - 1]!;
+  for (let k = before.length - 2; k >= 0; k--) {
+    const s = before[k]!;
+    const span = end.t - s.t;
+    if (!(span <= HEADING_MAX_S)) return null;
+    const step = haversineM(s.p, before[k + 1]!.p);
+    if (step >= MIN_JUMP_M && step > reachMps * (before[k + 1]!.t - s.t)) return null;
+    const way = haversineM(s.p, end.p);
+    if (span >= HEADING_MIN_S && way >= KEPT_GOING_M) {
+      return way >= (reachMps / 2) * span && way <= reachMps * span ? heading(s.p, end.p) : null;
+    }
+  }
+  return null;
+}
+
+/** Do two headings (see `heading`) lie less than SAME_WAY_DEG apart? */
+function sameWay(a: readonly [number, number], b: readonly [number, number]): boolean {
+  const cos = (a[0] * b[0] + a[1] * b[1]) / (Math.hypot(a[0], a[1]) * Math.hypot(b[0], b[1]));
+  return cos > Math.cos((SAME_WAY_DEG * Math.PI) / 180);
+}
+
+/** The way from `a` to `b` as metres east and north: near enough over a few hundred metres. */
+function heading(a: LngLat, b: LngLat): [number, number] {
+  return [(b[0] - a[0]) * Math.cos((a[1] * Math.PI) / 180), b[1] - a[1]];
+}
+
+/**
+ * Is this piece somebody on their way at a runner's speed? As the crow flies it gets somewhere
+ * (KEPT_GOING_M) at between half of `reachMps` and all of it, which on foot is from three quarters
+ * of the pace of the recording to one and a half times it, and halfway through its time it is
+ * about halfway there. A fix that sits in a wrong place does none of that, one that slides away
+ * is slower, and one that sits in two places is nowhere near halfway at half time.
+ *
+ * A runner who has arrived stands there for some seconds before the recording is stopped, or
+ * walks the last few steps. So the end of the piece may be left out of this, for as long as it
+ * stays within KEPT_GOING_M of where the piece ends. Returns the last sample of the part that
+ * was on its way, or null.
+ */
+function keptGoing(piece: readonly Sample[], reachMps: number): Sample | null {
+  const end = piece[piece.length - 1]!;
+  let arrived = piece.length - 1;
+  while (arrived > 0 && haversineM(piece[arrived - 1]!.p, end.p) <= KEPT_GOING_M) arrived--;
+  for (let last = piece.length - 1; last >= arrived && last >= 1; last--) {
+    if (onItsWay(piece, last, reachMps)) return piece[last]!;
+  }
+  return null;
+}
+
+/** `keptGoing` for the samples of a piece up to and including `to`. */
+function onItsWay(piece: readonly Sample[], to: number, reachMps: number): boolean {
+  const first = piece[0]!;
+  const last = piece[to]!;
+  const span = last.t - first.t;
+  const way = haversineM(first.p, last.p);
+  if (!(span > 0) || way < KEPT_GOING_M) return false;
+  if (way < (reachMps / 2) * span || way > reachMps * span) return false;
+  let mid = 0;
+  while (piece[mid]!.t - first.t < span / 2) mid++;
+  const half = piece[mid]!;
+  const share = (half.t - first.t) / span;
+  // (Two samples, or a hole in the middle, show nothing of how it got there.)
+  if (share > 0.75) return false;
+  return (
+    Math.abs(haversineM(first.p, half.p) - share * way) <= way / 4 &&
+    Math.abs(haversineM(half.p, last.p) - (1 - share) * way) <= way / 4
+  );
 }
 
 /**
@@ -754,16 +880,21 @@ function believed(
  * seconds does not pass: nobody gets there, or back from there, that fast.
  *
  * The stretch the receiver is taken to have been lost for is the shorter story here too: it may
- * not outlast `next`.
+ * not outlast `next`, unless the caller has a reason to believe `next` anyway (`mayOutlast`).
  */
-function ranOn(before: readonly Sample[], next: readonly Sample[], reachMps: number): boolean {
+function ranOn(
+  before: readonly Sample[],
+  next: readonly Sample[],
+  reachMps: number,
+  mayOutlast = false,
+): boolean {
   const end = before[before.length - 1]!;
   const first = next[0]!;
   const nextSpan = next[next.length - 1]!.t - first.t;
   for (let k = before.length - 1; k >= 0; k--) {
     const from = before[k]!;
     const lost = end.t - from.t;
-    if (!(lost <= MAX_STRAY_S && lost <= nextSpan)) break;
+    if (!(lost <= MAX_STRAY_S && (mayOutlast || lost <= nextSpan))) break;
     if (haversineM(from.p, first.p) <= reachMps * (first.t - from.t)) return true;
   }
   return false;
