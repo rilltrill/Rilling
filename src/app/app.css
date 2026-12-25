@@ -132,20 +132,45 @@ code {
   background: var(--bg);
 }
 
+/* The map could not be loaded. Said in the column, above the cards, where nothing covers it. */
 .map-failed {
-  position: absolute;
-  inset: 0;
-  display: grid;
-  place-items: center;
-  align-content: center;
-  gap: 12px;
-  padding: 140px 28px;
-  text-align: center;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 10px 10px 16px;
+  border-radius: 14px;
+  font-size: 14px;
   color: var(--text-2);
 }
 
 .map-failed p {
-  max-width: 34ch;
+  flex: 1;
+}
+
+.map-failed .btn {
+  flex: none;
+}
+
+/* With room beside the column it stands in the middle of the empty map instead. The column's
+   width is the one set for it further down. */
+@media (min-width: 700px) {
+  .map-failed.glass {
+    position: fixed;
+    top: 50%;
+    left: calc(440px + (100vw - 440px) / 2);
+    transform: translate(-50%, -50%);
+    flex-direction: column;
+    gap: 12px;
+    width: max-content;
+    max-width: min(34ch, 100vw - 440px - 32px);
+    padding: 0;
+    text-align: center;
+    background: none;
+    border: 0;
+    box-shadow: none;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
 }
 
 .glass {

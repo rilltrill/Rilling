@@ -268,6 +268,45 @@ test('Reload on the "map could not be loaded" screen shows that it is at work', 
   }
 });
 
+test('on a first visit the "map could not be loaded" message is not under the welcome card', async ({
+  page,
+  baseURL,
+}) => {
+  const site = await mirror(baseURL!);
+  try {
+    // The file the map is in never arrives; nothing is stored yet, and there are no runs.
+    site.withoutMap = true;
+    await page.goto(`${site.url}?map=blank`);
+    const notice = page.locator('.map-failed');
+    await expect(notice.getByText('The map could not be loaded.')).toBeVisible();
+    // The welcome card is up, and so is everything else.
+    await expect(page.getByRole('button', { name: 'Try it with demo runs' })).toBeVisible();
+    await expect(subline(page)).toHaveText('Add runs to claim your first ground');
+
+    // The whole message is on the screen, and a tap in the middle of its button reaches the
+    // button: nothing lies over it.
+    const seen = await notice.evaluate((box) => {
+      const button = box.querySelector('button')!;
+      const b = button.getBoundingClientRect();
+      const top = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2);
+      const r = box.getBoundingClientRect();
+      const text = box.querySelector('p')!.getBoundingClientRect();
+      const under = document.elementFromPoint(text.left + 4, text.bottom - 3);
+      return {
+        buttonOnTop: top === button || button.contains(top),
+        textOnTop: under !== null && box.contains(under),
+        onScreen: r.top >= 0 && r.left >= 0 && r.bottom <= innerHeight && r.right <= innerWidth,
+      };
+    });
+    expect(seen).toEqual({ buttonOnTop: true, textOnTop: true, onScreen: true });
+
+    // It is said once.
+    await expect(page.getByText('The map could not be loaded.')).toHaveCount(1);
+  } finally {
+    await site.close();
+  }
+});
+
 test('the page forbids scripts from anywhere but the app itself', async ({ page }) => {
   await openApp(page);
   const policy = await page
