@@ -612,12 +612,16 @@ code {
    the headline and a sheet: some 60 px were left for everything the card or the sheet says. There
    the headline gives way to a sheet too, and whatever is open stands beside the map rather than
    across it, as high as the screen allows; the map, and the run a card is about, are seen beside
-   it. It is as wide as a phone held upright (never under 346 px, which the widest row in
-   Settings needs), and leaves at least 100 px of map.
-   Only where the screen is wide enough for both, which a phone on its side is. A low window that
-   is narrow as well (half of a split screen) keeps the card across it: beside the map it was some
-   200 px wide there, and the labels of its tiles were cut short. */
-@media (min-width: 480px) and (max-width: 699px) and (max-height: 440px) {
+   it. It is as wide as a phone held upright, and leaves at least 100 px of map.
+   Only where the screen is wide enough for both, which a phone on its side is: from 440 px, where
+   card and sheet come out 306 px wide. A run's three tiles are whole from 300 px, the card's
+   width on the narrowest phone held upright; the six colours in Settings need 346 px for one row,
+   and stand in two rows below that (`.swatches`, which names these numbers too). A low window
+   narrower than 440 px (half of a split screen) keeps the card across it: beside the map it was
+   some 200 px wide there, and the labels of its tiles were cut short. (The rule once began at
+   480 px. In a window just narrower and 320 px high, the card across the screen was a strip
+   132 px high with its tiles out of sight, and a sheet under the headline one of 131 px.) */
+@media (min-width: 440px) and (max-width: 699px) and (max-height: 440px) {
   .sheet-open .statcard {
     display: none;
   }
@@ -1560,9 +1564,11 @@ details.more[open] > summary {
   gap: 8px;
 }
 
-/* Six in a row do not fit beside their label on the narrowest phones (the sixth hung out of the
-   sheet at 320 px): there they stand in two rows of three. */
-@media (max-width: 365px) {
+/* Six in a row do not fit beside their label in a sheet under 346 px wide (the sixth hung out of
+   the sheet): there they stand in two rows of three. That is on the narrowest phones, and in a
+   low window under 480 px wide, where the sheet stands beside the map (the rule for that, with
+   the same numbers, is under "map buttons" above). */
+@media (max-width: 365px), (min-width: 440px) and (max-width: 479px) and (max-height: 440px) {
   .swatches {
     display: grid;
     grid-template-columns: repeat(3, 30px);

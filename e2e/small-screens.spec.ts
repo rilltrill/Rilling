@@ -119,6 +119,10 @@ for (const size of [
   // once stood beside the map, some 200 px wide, with its labels cut to "New g…" and "L…".)
   { width: 412, height: 420 },
   { width: 360, height: 400 },
+  // Lower still, and just wide enough for the card to stand beside the map, 306 px wide at the
+  // least. (Across the screen it was a strip there: 63 px for all it says, the tiles cut off.)
+  { width: 479, height: 320, beside: true },
+  { width: 440, height: 320, beside: true },
   DESK,
 ]) {
   test(`at ${size.width}x${size.height} the figures on a run's tiles fit their tiles, in miles as in km`, async ({
@@ -176,13 +180,38 @@ for (const size of [
         expect(tile.labelCut, what).toBe(false);
         if (i > 0) expect(tile.left, what).toBeGreaterThanOrEqual(tiles[i - 1]!.right);
       }
+
+      // The tiles are there to be read when the card opens, not only after scrolling. (Measured
+      // once the card has slid into place.)
+      await card.evaluate((el) => Promise.all(el.getAnimations().map((a) => a.finished)));
+      const body = await boxOf(card.locator('.sheet-body'));
+      const row = await boxOf(card.locator('.tiles'));
+      const where = `${units}: tiles ${row.top}..${row.bottom}, the card's body ${body.top}..${body.bottom}`;
+      expect(row.top, where).toBeGreaterThanOrEqual(body.top);
+      expect(row.bottom, where).toBeLessThanOrEqual(body.bottom + 0.5);
+      // And beside the map, where the card is as high as the screen allows, so is the beginning
+      // of what it says about the run.
+      if ('beside' in size) {
+        const verdict = await boxOf(card.locator('.verdict'));
+        expect(verdict.top + 22, `${units}: the verdict begins at ${verdict.top}`).toBeLessThan(
+          body.bottom,
+        );
+      }
     }
   });
 }
 
 // ------------------------------------------------------------------ the territory colours
 
-for (const size of [...PHONES, { width: 360, height: 640 }, DESK]) {
+for (const size of [
+  ...PHONES,
+  { width: 360, height: 640 },
+  // Low windows in which the sheet stands beside the map, at its narrowest and one pixel short
+  // of the width at which the six stand in one row again.
+  { width: 440, height: 320 },
+  { width: 479, height: 320 },
+  DESK,
+]) {
   test(`at ${size.width}x${size.height} all six territory colours can be seen and pressed`, async ({
     page,
   }) => {
@@ -223,9 +252,12 @@ for (const size of [...PHONES, { width: 360, height: 640 }, DESK]) {
 // ------------------------------------------------------------------ sheets on a phone held sideways
 
 for (const size of [
+  // The narrowest low window in which a sheet stands beside the map. (Under the headline, across
+  // the screen, it was 131 px high there.)
+  { width: 440, height: 320 },
   { width: 568, height: 320 },
   { width: 667, height: 375 },
-  // Wide enough for the side column of a computer, and as low as the other two.
+  // Wide enough for the side column of a computer, and as low as the others.
   { width: 844, height: 390 },
 ]) {
   test(`on a phone held sideways (${size.width}x${size.height}) every sheet can be read, also while the banner about new ground is up`, async ({

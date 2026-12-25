@@ -322,6 +322,10 @@ for (const size of [
 }
 
 for (const size of [
+  // The narrowest low windows in which the card stands beside the map. (Across the screen it
+  // was a strip there, with some 60 px for all it says.)
+  { width: 440, height: 380 },
+  { width: 479, height: 360 },
   { width: 568, height: 320 },
   { width: 640, height: 360 },
   { width: 667, height: 375 },
@@ -346,7 +350,9 @@ for (const size of [
       expect(box.y).toBeGreaterThanOrEqual(body.y);
       expect(box.y + box.height).toBeLessThanOrEqual(body.y + body.height + 0.5);
     }
-    // The card's own buttons are not under the map's.
+    // The card's own buttons are not under the map's. (The message about the demo lies over the
+    // top of the screen for a few seconds: it has to go first.)
+    await expect(page.locator('.toast')).toHaveCount(0, { timeout: 15_000 });
     const close = (await card.getByRole('button', { name: 'Close', exact: true }).boundingBox())!;
     const hit = await page.evaluate(
       ([x, y]) =>
