@@ -14,7 +14,7 @@ import {
   type PolyPath64,
 } from 'clipper2-ts';
 import { MAX_BRIDGE_FRACTION } from '../keys';
-import type { LngLat, LoopParams, MultiPolygon, Polygon, Ring } from '../types';
+import type { HiddenEnds, LngLat, LoopParams, MultiPolygon, Polygon, Ring } from '../types';
 import {
   bboxOfPoints,
   makeLocalProjection,
@@ -118,8 +118,8 @@ export type Unjoined = 'far' | 'long' | 'passed';
  * to a street already run. `line` runs from the end to the place on the route it reaches.
  *
  * Never drawn from an end that already lies on ground the route covers at another time (it has
- * not stopped short of anything), never sideways, and never to close a ring of streets that were
- * only run there and back.
+ * not stopped short of anything), never sideways, never to close a ring of streets that were
+ * only run there and back, and never on a route that came without its start or its finish.
  */
 export interface Join {
   end: 'finish' | 'start';
@@ -130,6 +130,12 @@ export interface Join {
 export interface LoopOptions {
   /** Join finish to start whatever the distance (the user says this run was a loop). */
   forceClose?: boolean;
+  /**
+   * The route came without its start, its finish or both (see `HiddenEnds`): where the line
+   * begins or stops is then not where the run did. Neither end of such a route is joined to a
+   * street it stops short of; see `closeEnds`.
+   */
+  hiddenEnds?: HiddenEnds;
 }
 
 const EMPTY: LoopGeometry = { polygons: [], areasM2: [], endGapM: 0, bridge: null };
@@ -676,6 +682,15 @@ interface Closing {
  * Both ends are judged on the route as it was run, and the shorter line is drawn first, so the
  * same route run the other way round gets the same lines.
  *
+ * A route that came without its start or its finish (`hidden`) gets no line to a street at
+ * either end. Where such a line begins or stops, the runner neither set out nor stopped: they
+ * were on their way, and what looks like stopping short of a street is only where the line was
+ * cut. Nor can the other end be judged, when only one is missing. That the two are near each
+ * other does not show that the runner came home, and the stretch that is missing lies just
+ * there: whether the end that is real stands on ground covered at another time, and which
+ * streets were run only once, cannot be told without it. The two ends of the line may still be
+ * joined to each other under the rule at the top: what is missing then lies between them.
+ *
  * Ends no further apart than the near-miss setting touch anyway. The line is still drawn between
  * them, because a straight edge is truer than the dent the ribbon would leave (and a very small
  * loop does not survive the dent).
@@ -687,6 +702,7 @@ function closeEnds(
   strip: number,
   snap: number,
   forceClose: boolean,
+  hidden: boolean,
 ): Closing {
   const start = paths[0]![0]!;
   const lastPath = paths[paths.length - 1]!;
@@ -736,6 +752,8 @@ function closeEnds(
     unjoined: 'passed',
     way: round,
   };
+  // An end that is not the run's own has not stopped short of anything (see above).
+  if (hidden) return closing;
   const within = Math.min(endGap, JOIN_SHARE * snap);
   /** Where a line from an end would go: straight on to the first of the route that lies ahead. */
   const ahead = (end: End, from: { x: number; y: number }) => {
@@ -947,8 +965,17 @@ export function findLoops(
   const d = gapM / 2;
   const w = Math.max(gapM, MIN_WIDTH_M) / 2 + 0.5;
   const whole = paths;
+  const hidden = options.hiddenEnds !== undefined;
   const ends = (forceClose: boolean) =>
-    closeEnds(whole, reachM * SCALE, gapM * SCALE, 2 * w * SCALE, snapM * SCALE, forceClose);
+    closeEnds(
+      whole,
+      reachM * SCALE,
+      gapM * SCALE,
+      2 * w * SCALE,
+      snapM * SCALE,
+      forceClose,
+      hidden,
+    );
   const closing = ends(!!options.forceClose);
   let points = 0;
   for (const path of paths) points += path.length;

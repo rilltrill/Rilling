@@ -61,6 +61,30 @@ export function stopAndGo(
   return out;
 }
 
+/**
+ * A route given in metres with `fromStart` metres cut off its beginning and `fromEnd` metres off
+ * its end, the way Strava leaves the first and the last stretch of a run out of its line.
+ */
+export function trimmed(route: XY[], fromStart: number, fromEnd = 0): XY[] {
+  const cut = (pts: XY[], metres: number): XY[] => {
+    const out = pts.slice();
+    let left = metres;
+    while (left > 0 && out.length > 1) {
+      const [x0, y0] = out[0]!;
+      const [x1, y1] = out[1]!;
+      const length = Math.hypot(x1 - x0, y1 - y0);
+      if (length > left) {
+        out[0] = [x0 + ((x1 - x0) * left) / length, y0 + ((y1 - y0) * left) / length];
+        break;
+      }
+      left -= length;
+      out.shift();
+    }
+    return out;
+  };
+  return cut(cut(route, fromStart).reverse(), fromEnd).reverse();
+}
+
 /** Correlated noise resembling GPS drift (a mean-reverting random walk), `sigma` in metres. */
 export function jitter(pts: XY[], sigma: number, seed = 1): XY[] {
   const r = rng(seed);

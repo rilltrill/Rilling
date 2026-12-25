@@ -186,7 +186,10 @@ function defaultName(sport: Sport, startTime: number): string {
 export function computeLoops(activity: Activity, params: LoopParams): ActivityLoops {
   const key = loopCacheKey(activity, params);
   try {
-    const found = findLoops(decodeTrack(activity), params, { forceClose: !!activity.forceClose });
+    const found = findLoops(decodeTrack(activity), params, {
+      forceClose: !!activity.forceClose,
+      ...(activity.hiddenEnds ? { hiddenEnds: activity.hiddenEnds } : {}),
+    });
     return {
       activityId: activity.id,
       key,
