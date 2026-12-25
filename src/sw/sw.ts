@@ -47,6 +47,15 @@ async function sha256(data: ArrayBuffer): Promise<string> {
   return Array.from(digest, (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
+/** The same answer (status, headers, contents) with no record of a redirect on the way to it. */
+function withoutDetour(response: Response, body: ArrayBuffer): Response {
+  return new Response(body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers,
+  });
+}
+
 sw.addEventListener('install', (event) => {
   event.waitUntil(
     (async () => {
@@ -63,10 +72,15 @@ sw.addEventListener('install', (event) => {
           // no longer exist: stored under this version it would open as an empty page, on every
           // launch, with no update on offer. So every file must be the one this version was built
           // with.
-          if ((await sha256(await response.clone().arrayBuffer())) !== expected) {
+          const body = await response.clone().arrayBuffer();
+          if ((await sha256(body)) !== expected) {
             throw new Error(`${file}: not the file this version was built with`);
           }
-          return { url, response };
+          // Some hosts answer index.html by sending the browser on to the folder's address. The
+          // file that arrives is the right one, but a browser will not open a page from an answer
+          // that came by such a detour: stored as it came, the app could not be opened again,
+          // with or without a connection. The same file in an answer of our own it accepts.
+          return { url, response: response.redirected ? withoutDetour(response, body) : response };
         }),
       );
       // Stored only once all of them are known to be right, so that a failed attempt leaves

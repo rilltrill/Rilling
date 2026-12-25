@@ -62,17 +62,39 @@ test("only the app's own files are kept for offline use", async ({ page }) => {
 /**
  * The site under test, passed on at a second local address where a test can stage a publishing
  * mishap: a new version of the worker, and a host that for a while still hands out another page
- * than the one that version was built with.
+ * than the one that version was built with. It can also be a host of another kind (one that
+ * answers index.html by sending the browser on to the folder's address), lose the file the map is
+ * in, or stop answering when asked for a new version.
  */
 async function mirror(baseURL: string) {
   const upstream = new URL(baseURL);
-  const site = { url: '', republished: false, stalePage: false, close: async () => {} };
+  const site = {
+    url: '',
+    republished: false,
+    stalePage: false,
+    redirectsPage: false,
+    withoutMap: false,
+    silentAboutVersions: false,
+    close: async () => {},
+  };
   const server = createServer((request, response) => {
     void (async () => {
       const path = new URL(request.url ?? '/', upstream.origin);
+      const file = path.pathname.slice(upstream.pathname.length) || 'index.html';
+      if (site.redirectsPage && path.pathname.endsWith('/index.html')) {
+        const folder = path.pathname.slice(0, -'index.html'.length);
+        response.writeHead(308, { location: folder + path.search }).end();
+        return;
+      }
+      // Never answered: a connection that has gone quiet.
+      if (site.silentAboutVersions && file === 'sw.js') return;
+      const mapFile = /^assets\/MapView-[^/]*\.js$/.test(file);
+      if (site.withoutMap && mapFile) {
+        response.writeHead(404, { 'content-type': 'text/html' }).end('<h1>404</h1>');
+        return;
+      }
       const reply = await fetch(path);
       let body = Buffer.from(await reply.arrayBuffer());
-      const file = path.pathname.slice(upstream.pathname.length) || 'index.html';
       if (file === 'sw.js' && site.republished) {
         body = Buffer.concat([body, Buffer.from('\n// published again\n')]);
       }
@@ -81,7 +103,9 @@ async function mirror(baseURL: string) {
       }
       response.writeHead(reply.status, {
         'content-type': reply.headers.get('content-type') ?? 'application/octet-stream',
-        'cache-control': 'max-age=600',
+        // The browser may reuse files for ten minutes, as on the real host. Not the map's file:
+        // a test that loses it must not find it again in the browser's own cache.
+        'cache-control': mapFile ? 'no-store' : 'max-age=600',
       });
       response.end(body);
     })().catch(() => {
@@ -90,7 +114,12 @@ async function mirror(baseURL: string) {
   });
   await new Promise<void>((resolve) => server.listen(0, 'localhost', resolve));
   site.url = `http://localhost:${(server.address() as AddressInfo).port}${upstream.pathname}`;
-  site.close = () => new Promise<void>((resolve) => server.close(() => resolve()));
+  site.close = () =>
+    new Promise<void>((resolve) => {
+      server.close(() => resolve());
+      // A request left unanswered would keep the server open for good.
+      server.closeAllConnections();
+    });
   return site;
 }
 
@@ -153,6 +182,87 @@ test('a new version is only taken once every file arrives as it was built', asyn
     site.stalePage = false;
     expect(await checkForUpdate(page)).toBe('installed');
     await expect(page.getByText('A new version of Rilling is ready.')).toBeVisible();
+  } finally {
+    await site.close();
+  }
+});
+
+test('on a host that sends index.html on to the folder address the app opens again from its stored copy', async ({
+  page,
+  baseURL,
+}) => {
+  const site = await mirror(baseURL!);
+  site.redirectsPage = true;
+  try {
+    await page.goto(`${site.url}?map=blank`);
+    await expect(subline(page)).toHaveText('Add runs to claim your first ground');
+    await untilOfflineReady(page);
+    // The page was fetched for the stored copy by way of that redirect. A browser refuses to open
+    // a page from an answer that came by such a detour, so it must not be stored as it came.
+    await page.reload();
+    await expect(subline(page)).toHaveText('Add runs to claim your first ground');
+    await page.goto(`${site.url}index.html?map=blank`);
+    await expect(subline(page)).toHaveText('Add runs to claim your first ground');
+    // And without a connection.
+    await page.context().setOffline(true);
+    await page.reload();
+    await expect(subline(page)).toHaveText('Add runs to claim your first ground');
+    await page.goto(`${site.url}?map=blank&anything=1`);
+    await expect(subline(page)).toHaveText('Add runs to claim your first ground');
+  } finally {
+    await page.context().setOffline(false);
+    await site.close();
+  }
+});
+
+test('Reload on the "map could not be loaded" screen shows that it is at work', async ({
+  page,
+  baseURL,
+}) => {
+  const site = await mirror(baseURL!);
+  try {
+    await page.goto(`${site.url}?map=blank`);
+    await expect(subline(page)).toHaveText('Add runs to claim your first ground');
+    await untilOfflineReady(page);
+    // Some runs, so that the map is what the screen is about (not the welcome card over it).
+    await page.getByRole('button', { name: 'Try it with demo runs' }).click();
+    await expect(subline(page)).toHaveText(/^\d+ loops from \d+ runs$/, { timeout: 30_000 });
+    await expect(page.locator('.jobbar')).toHaveCount(0, { timeout: 30_000 });
+    // The file the map is in is lost: gone from the copy on this device and from the host.
+    const dropped = await page.evaluate(async () => {
+      let count = 0;
+      for (const name of await caches.keys()) {
+        const cache = await caches.open(name);
+        for (const request of await cache.keys()) {
+          if (/\/assets\/MapView-[^/]*\.js$/.test(request.url) && (await cache.delete(request))) {
+            count++;
+          }
+        }
+      }
+      return count;
+    });
+    expect(dropped).toBe(1);
+    site.withoutMap = true;
+    await page.reload();
+    await expect(page.getByText('The map could not be loaded.')).toBeVisible();
+    // Everything else still works.
+    await expect(subline(page)).toHaveText(/^\d+ loops from \d+ runs$/);
+
+    // Reload first asks the host for a newer version, and the host says nothing for a while.
+    site.silentAboutVersions = true;
+    const reload = page.locator('.map-failed').getByRole('button');
+    await expect(reload).toHaveText('Reload');
+    await expect(reload).toBeEnabled();
+    const loadedAgain = page.waitForEvent('load', { timeout: 20_000 });
+    await reload.click();
+    // The press is seen to have done something, and cannot start a second round.
+    await expect(reload).toHaveText('Looking for a newer version…');
+    await expect(reload).toBeDisabled();
+    // When the wait is over the page is loaded afresh, and the button is ready again.
+    await loadedAgain;
+    await expect(page.getByText('The map could not be loaded.')).toBeVisible();
+    await expect(page.locator('.map-failed').getByRole('button')).toHaveText('Reload');
+    await expect(page.locator('.map-failed').getByRole('button')).toBeEnabled();
   } finally {
     await site.close();
   }

@@ -7,7 +7,7 @@ import { getState, toast, useApp } from '../data/store';
 import { onMapCommand } from './commands';
 import { MapController } from './controller';
 import { drawnLoops, loopsData, routesData, selectedData, territoryData, trackOf } from './geojson';
-import { paddingChanged, paddingFor, type Padding, type Rect } from './layout';
+import { paddingChanged, paddingFor, type Padding, type Rect, type Size } from './layout';
 import { runsAt } from './pick';
 
 /**
@@ -61,6 +61,22 @@ function paddingAround(app: HTMLElement, box: BBox): Padding {
   return paddingFor(size, bounds, obstacles, box);
 }
 
+/**
+ * What the map was last asked to show, and how: on a screen of which size, with what room left
+ * around it (null when the map could not do it), and, for a run that was picked by tapping the map
+ * and only slid into view, where the tap was.
+ */
+interface Shown {
+  what: string;
+  size: Size;
+  padding: Padding | null;
+  tap?: LngLat;
+}
+
+function sizeOf(app: HTMLElement): Size {
+  return { width: app.clientWidth, height: app.clientHeight };
+}
+
 /** The box around some of the user's runs (all of them unless `only` says which). */
 function runsBBox(only?: ReadonlySet<string>): BBox | null {
   let box: BBox | null = null;
@@ -84,8 +100,7 @@ export default function MapView() {
   const [failed, setFailed] = useState(false);
   /** Whether this map has been pointed at the user's ground yet. */
   const opened = useRef(false);
-  /** What the map was last asked to show, and the room that was left around it. */
-  const lastFit = useRef<{ what: string; padding: Padding } | null>(null);
+  const lastFit = useRef<Shown | null>(null);
   /** A run just picked by tapping the map, and where the tap was. */
   const tapped = useRef<{ id: string; point: LngLat } | null>(null);
   /** What the loops last handed to the map were made from (see the "how often" view below). */
@@ -105,8 +120,8 @@ export default function MapView() {
     const app = container.current?.closest<HTMLElement>('.app');
     if (!controller || !app) return;
     const padding = paddingAround(app, box);
-    controller.fit(box, padding, durationMs);
-    lastFit.current = { what, padding };
+    const done = controller.fit(box, padding, durationMs);
+    lastFit.current = { what, size: sizeOf(app), padding: done ? padding : null };
   };
 
   // Create the map once.
@@ -277,45 +292,57 @@ export default function MapView() {
     const controller = controllerRef.current;
     const app = container.current?.closest<HTMLElement>('.app');
     if (!selectedId || !controller || !app) return;
+    const what = `run:${selectedId}`;
     const runBox = (): BBox | null => {
       const activity = getState().activities.find((a) => a.id === selectedId);
       return activity ? bboxOfPoints(trackOf(activity)) : null;
     };
-
     // Picked by tapping the map: the user is looking at the run already, so the map moves only as
-    // far as it takes to bring the run out from under its card.
+    // far as it takes to bring the run out from under its card. When that took a fresh fit, the
+    // run is kept fitted from then on, like one picked from the list.
+    const reveal = (box: BBox, point: LngLat): void => {
+      const padding = paddingAround(app, box);
+      const fitted = controller.reveal(box, point, padding);
+      lastFit.current = { what, size: sizeOf(app), padding, ...(fitted ? {} : { tap: point }) };
+    };
+
     const tap = tapped.current;
     tapped.current = null;
     if (tap && tap.id === selectedId) {
       const box = runBox();
-      if (box) {
-        const padding = paddingAround(app, box);
-        const fitted = controller.reveal(box, tap.point, padding);
-        // Fitted afresh: from here on it is kept clear of the card like a run picked from the list.
-        lastFit.current = fitted ? { what: `run:${selectedId}`, padding } : null;
-      }
+      if (box) reveal(box, tap.point);
     }
 
-    const refit = (): void => {
-      const fit = lastFit.current;
-      // Only while the map still shows this run as it was fitted: once the user has moved the
+    const again = (): void => {
+      const shown = lastFit.current;
+      // Only while the map still shows this run as it was put there: once the user has moved the
       // map, it is theirs.
-      if (!fit || fit.what !== `run:${selectedId}` || !controller.fitStands()) return;
+      if (!shown || shown.what !== what || !controller.standsAsPlaced()) return;
       const box = runBox();
       if (!box) return;
       const padding = paddingAround(app, box);
-      if (!paddingChanged(padding, fit.padding)) return;
-      controller.fit(box, padding, 300);
-      lastFit.current = { what: fit.what, padding };
+      const size = sizeOf(app);
+      // The paddings are measured from the edges of the screen, so on a screen of another size
+      // the same numbers mean another place.
+      const same =
+        shown.padding !== null &&
+        !paddingChanged(padding, shown.padding) &&
+        size.width === shown.size.width &&
+        size.height === shown.size.height;
+      if (same) return;
+      if (shown.tap) reveal(box, shown.tap);
+      else fitTo(what, box, 300);
     };
     const card = app.querySelector<HTMLElement>('.runcard');
     const observer =
-      card && typeof ResizeObserver !== 'undefined' ? new ResizeObserver(refit) : null;
+      card && typeof ResizeObserver !== 'undefined' ? new ResizeObserver(again) : null;
     if (card) observer?.observe(card);
-    window.addEventListener('resize', refit);
+    // The map says when it has taken on a new size. (The window says so earlier, before the map
+    // knows; a fit made then went by the old size.)
+    controller.onResize = again;
     return () => {
       observer?.disconnect();
-      window.removeEventListener('resize', refit);
+      controller.onResize = () => undefined;
     };
   }, [selectedId]);
 
