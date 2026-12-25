@@ -306,6 +306,19 @@ function warnStorage(err: unknown, text: string): void {
 let catchingUp = false;
 /** Settled when the pass of `catchUp` that is under way, if any, has ended. */
 let passEnded: Promise<void> = Promise.resolve();
+/** What the pass under way is writing: off the books, and not yet known to be stored. */
+let settling: Pick<typeof unsaved, 'notes' | 'forgot'> | null = null;
+
+/**
+ * Whether this tab has itself dropped the "deleted" note about a run (the run was put back on
+ * purpose, or its source's deleted runs were forgotten) and storage may not know yet.
+ */
+function droppedHere(id: string): boolean {
+  const source = id.slice(0, id.indexOf(':'));
+  return [unsaved, settling].some(
+    (owed) => owed?.notes.get(id)?.back === true || owed?.forgot.has(source) === true,
+  );
+}
 
 /**
  * After a failed write the database lacks things the page shows, and would go on lacking them even
@@ -352,6 +365,7 @@ async function catchUp(): Promise<void> {
     unsaved.loops = new Set();
     unsaved.notes = new Map();
     unsaved.forgot = new Set();
+    settling = owed;
     const whole = owed.all || owed.cleared;
     try {
       if (whole) {
@@ -412,6 +426,8 @@ async function catchUp(): Promise<void> {
         forgot: [...owed.forgot],
       });
       throw err;
+    } finally {
+      settling = null;
     }
     if (
       !unsaved.all &&
@@ -884,8 +900,7 @@ function noteDecisions(changes: Readonly<Record<string, Decision | null>>, yield
         const next = { ...(stored && typeof stored === 'object' ? stored : {}) };
         for (const [id, d] of Object.entries(changes)) {
           // A note this tab dropped earlier and could not store yet counts with this one.
-          const back = d === null || unsaved.notes.get(id)?.back === true;
-          layNote(next, id, d, { yields: yielding, back });
+          layNote(next, id, d, { yields: yielding, back: d === null || droppedHere(id) });
         }
         return next;
       }),

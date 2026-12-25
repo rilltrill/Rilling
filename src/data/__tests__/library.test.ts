@@ -2003,6 +2003,24 @@ describe('two tabs open at once', () => {
     expect(Object.keys((await stored()).decisions)).toEqual(['strava:14000000002']);
   });
 
+  it('keeps a choice about a run that came back after Strava was disconnected, the forgetting unsaved', async () => {
+    await openTab();
+    await fromFile([recorded('14000000001', 0), recorded('14000000002', 2000, T0 + DAY)]);
+    await actions.removeActivities(['strava:14000000001']);
+    // Strava is disconnected and connected again, and the forgetting cannot be saved.
+    const storage = refusing('notes');
+    actions.forgetDeletedRuns('strava');
+    await vi.waitFor(() => expect(store.getState().storageError).not.toBeNull());
+    // The next sync brings the run back, and the user sets it aside. Storage still says
+    // "deleted" about it at that moment: a note this tab has dropped, not news from another.
+    await sync([listed('14000000001', 0), listed('14000000002', 2000, T0 + DAY)]);
+    expect(await actions.retrySaving()).toBe(false);
+    storage.full = false;
+    await actions.updateActivity('strava:14000000001', { excluded: true });
+    await vi.waitFor(() => expect(store.getState().storageError).toBeNull());
+    expect((await stored()).decisions).toEqual({ 'strava:14000000001': { excluded: true } });
+  });
+
   it('forgets every deleted run when Strava is disconnected, also one deleted in the other tab', async () => {
     const first = await openTab();
     await fromFile([recorded('14000000001', 0), recorded('14000000002', 2000, T0 + DAY)]);
