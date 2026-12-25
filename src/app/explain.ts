@@ -172,12 +172,19 @@ export function explainRun(
  * whenever the line adds ground. Beyond it the route has to look like a loop with a piece
  * missing, not like a way from A to B with a bend in it. The piece that is missing is the part of
  * the line that does not run back along the route: all of it for three sides of a block, the
- * last 140 m for a lap of a park at the end of a street that stops 140 m short of the street. The
- * ground the line would add must be at least two fifths of the square on that piece, which is
- * ground at least two fifths as deep, on average, as the piece is long. (Half as deep is what is
- * meant; the ground that counts is a few metres smaller all round than the block run round, and
- * a third side may stop a little short.) Three sides of a block twice as long as it is deep
- * pass; a river bend, an L, half a circle do not.
+ * last 140 m for a lap of a park at the end of a street that stops 140 m short of the street,
+ * however long the street. The ground the line would add must be at least two fifths of the
+ * square on that piece, which is ground at least two fifths as deep, on average, as the piece is
+ * long. (Half as deep is what is meant; the ground that counts is a few metres smaller all round
+ * than the block run round, and a third side may stop a little short.) Three sides of a block
+ * twice as long as it is deep pass; a river bend, an L, half a circle do not.
+ *
+ * One thing is taken off what the line adds first: the strip between the line and ground the run
+ * already has (`stripBeside`). A line that passes a lap of a park ten metres off moves the edge
+ * of that lap out to itself, which is more ground and no loop. Nothing is taken off for the
+ * part of the line that merely runs along the route: with no ground of the run beside it there
+ * is none to gain there, and a deduction by the metre refused the park lap for the length of the
+ * street it lies on.
  */
 function worthClosing(activity: Activity, loops: ActivityLoops, rules: LoopParams): boolean {
   if (activity.forceClose || !loops.unjoined || loops.bridge || loops.joins?.length) return false;
@@ -187,13 +194,12 @@ function worthClosing(activity: Activity, loops: ActivityLoops, rules: LoopParam
   const gap = loops.endGapM;
   if (adds >= OPEN_LOOP_SHARE * gap ** 2) return true;
   // Only now is the route itself looked at. "Along the route" is within half the narrowest width
-  // that counts: nothing between the line and the route can be ground there, so a strip of that
-  // width beside that part of the line is taken off what the line adds (a line at a slight angle
-  // to a street encloses a sliver, which is no loop).
+  // that counts: nothing between the line and the route can be ground there by itself.
   const near = Math.max(rules.gapM, 20) / 2;
   const along = gap * alongShare(activity, near);
   const piece = gap - along;
-  return along > 0 && piece > 0 && adds - along * near >= OPEN_LOOP_SHARE * piece ** 2;
+  if (!(along > 0 && piece > 0 && adds >= OPEN_LOOP_SHARE * piece ** 2)) return false;
+  return adds - stripBeside(activity, loops, rules.gapM) >= OPEN_LOOP_SHARE * piece ** 2;
 }
 
 /**
@@ -214,6 +220,31 @@ const ALONG_RUN = 2;
 const alongShares = new WeakMap<readonly string[], [nearM: number, share: number]>();
 
 /**
+ * The straight line from finish to start as a ruler: its length, and for any point how far along
+ * the line it lies (from the start) and how far to the side of it, in metres. Null for a track
+ * without two ends.
+ */
+function lineFrame(
+  segments: LngLat[][],
+): { length: number; place: (p: LngLat) => [along: number, aside: number] } | null {
+  const start = segments[0]?.[0];
+  const last = segments[segments.length - 1];
+  const finish = last?.[last.length - 1];
+  if (!start || !finish) return null;
+  const proj = makeLocalProjection(start);
+  const [fx, fy] = proj.toXY(finish);
+  const length = Math.hypot(fx, fy);
+  if (!(length > 0)) return null;
+  return {
+    length,
+    place: (p) => {
+      const [x, y] = proj.toXY(p);
+      return [(x * fx + y * fy) / length, (y * fx - x * fy) / length];
+    },
+  };
+}
+
+/**
  * The share of the straight line from finish to start that runs along the route: that has some
  * of the route within `nearM` beside it, for at least `ALONG_RUN` times that distance on end. (A
  * stretch of the route covers the piece of the line it lies beside, so a street that crosses the
@@ -226,21 +257,12 @@ function alongShare(activity: Pick<Activity, 'track'>, nearM: number): number {
   const known = alongShares.get(activity.track);
   if (known && known[0] === nearM) return known[1];
   const segments = unwrapLongitudes(decodeTrack(activity)).filter((s) => s.length > 0);
-  const start = segments[0]?.[0];
-  const last = segments[segments.length - 1];
-  const finish = last?.[last.length - 1];
+  const frame = lineFrame(segments);
   let share = 0;
-  if (start && finish) {
-    const proj = makeLocalProjection(start);
-    const [fx, fy] = proj.toXY(finish);
-    const length = Math.hypot(fx, fy);
-    // Where a point is: how far along the line (from the start) and how far to the side of it.
-    const place = (p: LngLat): [along: number, aside: number] => {
-      const [x, y] = proj.toXY(p);
-      return [(x * fx + y * fy) / length, (y * fx - x * fy) / length];
-    };
+  if (frame) {
+    const { length, place } = frame;
     const beside: [number, number][] = [];
-    for (const segment of length > 0 ? segments : []) {
+    for (const segment of segments) {
       let [t0, d0] = place(segment[0]!);
       for (let i = 1; i < segment.length; i++) {
         const [t1, d1] = place(segment[i]!);
@@ -279,10 +301,54 @@ function alongShare(activity: Pick<Activity, 'track'>, nearM: number): number {
       if (hi > reach) reach = hi;
     }
     count();
-    if (length > 0) share = Math.min(1, covered / length);
+    share = Math.min(1, covered / length);
   }
   alongShares.set(activity.track, [nearM, share]);
   return share;
+}
+
+/** See `stripBeside`: the line from finish to start is looked at in steps of this length, metres. */
+const STRIP_STEP_M = 2;
+
+/**
+ * How much ground a straight line from finish to start would add merely by passing ground the
+ * run already encloses: the strip between the line and the edge of that ground, wherever the two
+ * are within the near-miss distance of each other (the loop finder fills what lies between two
+ * parts of a route that near). It is the edge of a loop moving out to the line, and no sign of a
+ * loop with a piece missing. Nothing for a run without loops, and next to nothing where the
+ * line lies on the edge itself (a street along a block that was lapped). In m², taken a little
+ * on the generous side: the strip is measured to the nearest edge whichever side it is on.
+ */
+function stripBeside(
+  activity: Pick<Activity, 'track'>,
+  loops: ActivityLoops,
+  gapM: number,
+): number {
+  if (!loops.polygons.length) return 0;
+  const frame = lineFrame(unwrapLongitudes(decodeTrack(activity)).filter((s) => s.length > 0));
+  if (!frame) return 0;
+  const { length, place } = frame;
+  // For each step of the line, the nearest edge of the run's ground beside it.
+  const nearest = new Float64Array(Math.ceil(length / STRIP_STEP_M)).fill(Infinity);
+  for (const polygon of loops.polygons) {
+    for (const ring of polygon) {
+      let [t0, d0] = place(ring[0]!);
+      for (let i = 1; i < ring.length; i++) {
+        const [t1, d1] = place(ring[i]!);
+        const lo = Math.max(0, Math.ceil(Math.min(t0, t1) / STRIP_STEP_M - 0.5));
+        const hi = Math.min(nearest.length - 1, Math.floor(Math.max(t0, t1) / STRIP_STEP_M - 0.5));
+        for (let step = lo; step <= hi; step++) {
+          const t = (step + 0.5) * STRIP_STEP_M;
+          const aside = Math.abs(d0 + ((d1 - d0) * (t - t0)) / (t1 - t0));
+          if (aside < nearest[step]!) nearest[step] = aside;
+        }
+        [t0, d0] = [t1, d1];
+      }
+    }
+  }
+  let strip = 0;
+  for (const aside of nearest) if (aside <= gapM) strip += aside * STRIP_STEP_M;
+  return strip;
 }
 
 /**

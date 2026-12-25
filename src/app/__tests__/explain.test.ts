@@ -2476,6 +2476,93 @@ describe('checked against the real loop finder', () => {
       expect(joined.verdict.canForceClose).toBe(false);
     });
 
+    it('is made for that lap however long the street is', () => {
+      // The line from finish to start lies on the street for all of its length but the piece
+      // that is missing. Nothing is taken off what the line adds for each metre of street: at
+      // 12.5 m² a metre that was the whole park after 4 km.
+      const park = (street: number, short: number, wide = 250, deep = 200) => [
+        pt(0, 0),
+        pt(street, 0),
+        pt(street, deep),
+        pt(street + wide, deep),
+        pt(street + wide, 0),
+        pt(street + short, 0),
+      ];
+      const off: Settings = { ...METRIC, loopParams: { ...METRIC.loopParams, finishSnapM: 0 } };
+      const cases: [string, XY[], Settings, number][] = [
+        ['140 m short, 1.5 km of street', park(1500, 140), METRIC, 47_000],
+        ['140 m short, 4 km of street', park(4000, 140), METRIC, 47_000],
+        ['140 m short, 6 km of street', park(6000, 140), METRIC, 47_000],
+        // Within half the finish setting, but the 160 m run towards the street are less than
+        // twice the 90 m missing: the loop finder leaves that to the runner.
+        ['90 m short, 4 km of street', park(4000, 90), METRIC, 47_000],
+        ['90 m short of a 200 x 100 m park, 4 km', park(4000, 90, 200, 100), METRIC, 18_000],
+        ['60 m short of a 120 x 90 m park, 2.5 km', park(2500, 60, 120, 90), METRIC, 9_500],
+        ['30 m short, joining switched off, 4 km', park(4000, 30), off, 47_000],
+      ];
+      for (const [name, shape, settings, least] of cases) {
+        for (const route of [shape, shape.slice().reverse()]) {
+          const { open, closed, addedM2 } = pressed('park', route, settings);
+          expect(open.loops.polygons, name).toHaveLength(0);
+          expect(open.loops.unjoined, name).toBe('far');
+          expect(open.loops.joins, name).toBeUndefined();
+          expect(addedM2, name).toBeGreaterThan(least);
+          expect(open.verdict.canForceClose, name).toBe(true);
+          expect(open.verdict.detail, name).toMatch(
+            /^Start and finish[, ].* If you did go all the way round, you can close it by hand\.$/,
+          );
+          expect(closed.verdict.detail, name).toMatch(
+            /^One loop around \S+ ha, all of it new ground\./,
+          );
+        }
+      }
+      expect(pressed('park', park(4000, 140)).open.verdict.detail).toBe(
+        'Start and finish are 4.14 km apart, too far to be joined for you. If you did go all the way round, you can close it by hand.',
+      );
+    });
+
+    it('is not made for a road with a shallow bulge in it, however long the road', () => {
+      // A road from A to B that goes round three sides of a block on the way. Where the block
+      // is less than two fifths as deep as it is long, the line along the road adds a strip.
+      const detour = (before: number, deep: number, long: number, after: number) => [
+        pt(0, 0),
+        pt(before, 0),
+        pt(before, deep),
+        pt(before + long, deep),
+        pt(before + long, 0),
+        pt(before + long + after, 0),
+      ];
+      for (const [deep, long] of [
+        [40, 200],
+        [60, 200],
+        [60, 300],
+        [100, 300],
+      ] as const) {
+        for (const [before, after] of [
+          [60, 60],
+          [1000, 1000],
+          [300, 4000],
+        ] as const) {
+          const { open, addedM2 } = pressed('road', detour(before, deep, long, after));
+          const name = `${deep} x ${long} m after ${before} m`;
+          expect(open.loops.unjoined, name).toBe('far');
+          expect(addedM2, name).toBeGreaterThan(5000);
+          expect(open.verdict.canForceClose, name).toBe(false);
+          expect(open.verdict.detail, name).not.toMatch(/by hand/);
+        }
+      }
+      // Three sides of a block half as deep as it is long are a loop with a piece missing,
+      // with a road leading up to them as without one.
+      for (const [before, after] of [
+        [0, 0],
+        [60, 60],
+        [1000, 1000],
+      ] as const) {
+        const { open } = pressed('road', detour(before, 150, 300, after));
+        expect(open.verdict.canForceClose, `${before}`).toBe(true);
+      }
+    });
+
     it('is made for three sides of a block up to twice as long as it is deep', () => {
       // The long side is the one left out, so the line is as long as it can be for the ground.
       // The third side may stop a little short as well (429 x 203 m, 28 m short).
@@ -2567,6 +2654,21 @@ describe('checked against the real loop finder', () => {
         ],
         [pt(0, 0), pt(1000, 0), pt(1000, 60)],
         [pt(0, 215), pt(0, 0), pt(926, 0), pt(926, 6), pt(-31, 6)],
+        // The same road and park, ending 15 m to one side: the line home passes the park 13 m
+        // off and would move its edge out that far, 3,000 m² and more beside a piece of some
+        // 60 m that is not along the route. That strip is the park's, not a loop with a piece
+        // missing.
+        [
+          pt(0, 0),
+          pt(2983, 0),
+          pt(2983, 246),
+          pt(3263, 246),
+          pt(3263, 0),
+          pt(2983, 0),
+          pt(2983, -3),
+          pt(3368, -3),
+          pt(3613, -15.5),
+        ],
       ];
       for (const shape of shapes) {
         const { open, addedM2 } = pressed('ab', shape);
