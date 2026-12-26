@@ -1,0 +1,474 @@
+# The iPhone app (ios/), built on a Mac in the cloud: no Mac of your own needed.
+#
+#   simulator   every push that touches the app: builds it for the iOS Simulator, starts it there
+#               and has a UI test connect Apple Health and read workouts from it. Then builds
+#               the app for a real iPhone, unsigned, and keeps that file with the run.
+#   testflight  optional: a signed build, uploaded to TestFlight, from where it installs on your
+#               iPhone. Runs on pushes to main (once the simulator job has passed) and from
+#               "Run workflow", and only when the four secrets below exist. See "iPhone app" in
+#               the README.
+#
+# When no Mac is free, GitHub gives up after about 15 minutes and the run fails with "The job was
+# not acquired by Runner of type hosted even after multiple attempts". Nothing was built then:
+# "Re-run failed jobs" on the run's page tries again.
+#
+# A green simulator job can carry a warning. Both kinds are about the cloud Mac, not the app:
+# "running the UI test once more" (the Simulator did not start the app, or did not answer the
+# test, before anything was pressed), and "the first press of Connect Apple Health brought no
+# permission sheet" (the test pressed again, as a person would; the step "What the app logged"
+# then shows whether the first press reached Health). A run that fails after that failed in the
+# app.
+#
+# Secrets for TestFlight (Settings → Secrets and variables → Actions):
+#   APPLE_TEAM_ID                     the 10-character Team ID
+#   APP_STORE_CONNECT_API_KEY_ID      App Store Connect API key: its Key ID
+#   APP_STORE_CONNECT_API_ISSUER_ID   ...its Issuer ID
+#   APP_STORE_CONNECT_API_KEY_BASE64  ...the AuthKey_XXXX.p8 file, base64
+name: iPhone app
+
+on:
+  push:
+    # main, and the branches a Claude Code session works on: with no Mac at hand, this check is
+    # the only place where a change to the app is tried on an iPhone before it is merged.
+    branches: [main, 'claude/**']
+    paths:
+      - 'ios/**'
+      - 'native/**'
+      - 'src/**'
+      - 'public/**'
+      - 'index.html'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'capacitor.config.ts'
+      - 'vite.config.ts'
+      - '.github/workflows/iphone.yml'
+  workflow_dispatch:
+    inputs:
+      testflight:
+        description: Upload this build to TestFlight (needs the signing secrets)
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  # Also in capacitor.config.ts, the Xcode project and the UI test.
+  BUNDLE_ID: io.github.rilltrill.rilling
+
+jobs:
+  simulator:
+    name: Build and try in the iOS Simulator
+    # An Apple-silicon Mac. These are sometimes all taken; see the note at the top. GitHub's
+    # Intel Macs are no way out, and were tried as one: the Simulator there took a quarter of an
+    # hour to start, and the test below had not got the app open after 25 minutes more.
+    runs-on: macos-latest
+    timeout-minutes: 45
+    # A newer push makes the check of an older one pointless.
+    concurrency:
+      group: iphone-simulator-${{ github.ref }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@v7
+
+      # The newest released Xcode on this Mac, picked by hand, the same way as in the signing
+      # job below (which is why it is worth trying here first).
+      - name: Pick Xcode
+        run: |
+          newest=$(ls -d /Applications/Xcode_*.app | grep -viE 'beta|candidate|_rc' | sort -V | tail -n 1)
+          echo "Using $newest"
+          sudo xcode-select -s "$newest/Contents/Developer"
+          xcodebuild -version
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+
+      - run: npm ci
+
+      # Without the map: the Simulator on a cloud Mac has no graphics card, and the web view's
+      # drawing process crashes over and over when the map starts. Everything else is the app
+      # as it ships. (The TestFlight build below is built with the map; no run of this
+      # workflow ever starts that build, so the map inside the app is not covered here.)
+      - name: Build the web app
+        run: npx vite build
+        env:
+          VITE_NO_MAP: '1'
+
+      # Copies dist/ into the Xcode project and writes the list of native plugins.
+      - name: Copy it into the iOS project
+        run: npx cap sync ios
+
+      - name: Pick a simulator
+        run: |
+          xcodebuild -version
+          UDID=$(xcrun simctl list devices available --json | python3 -c '
+          import json, re, sys
+          found = []
+          for runtime, devices in json.load(sys.stdin)["devices"].items():
+              m = re.search(r"iOS-(\d+)-(\d+)", runtime)
+              if not m:
+                  continue
+              for d in devices:
+                  if d["name"].startswith("iPhone") and d.get("isAvailable", True):
+                      found.append(((int(m.group(1)), int(m.group(2))), d["name"], d["udid"]))
+          found.sort()
+          version, name, udid = found[-1]
+          print(f"{name} (iOS {version[0]}.{version[1]})", file=sys.stderr)
+          print(udid)')
+          echo "UDID=$UDID" >> "$GITHUB_ENV"
+
+      - name: Build (Debug, simulator)
+        run: |
+          xcodebuild \
+            -project ios/App/App.xcodeproj \
+            -scheme App \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination "id=$UDID" \
+            -derivedDataPath build \
+            CODE_SIGN_IDENTITY=- \
+            build > xcodebuild.log 2>&1 || { grep -nE 'error:|fatal' xcodebuild.log | head -80; tail -n 60 xcodebuild.log; exit 1; }
+          grep -E 'BUILD SUCCEEDED' xcodebuild.log
+          # What the compiler had to say about this project's own Swift code.
+          grep -E 'warning: ' xcodebuild.log | grep -E 'native/health|ios/App/App/' | sort -u | head -40 || true
+          # The Health permission must have made it into the build (a Simulator build carries it
+          # inside the program file).
+          APP=build/Build/Products/Debug-iphonesimulator/App.app
+          grep -rlaq 'com.apple.developer.healthkit' "$APP" \
+            && echo "Health entitlement: present" || echo "::warning::Health entitlement not found in the build"
+
+      - name: Start the Simulator and install the app
+        run: |
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b > /dev/null
+          xcrun simctl install "$UDID" build/Build/Products/Debug-iphonesimulator/App.app
+          echo "installed"
+          # Start it once and close it again. The first start of an app in a Simulator that has
+          # just booted can take longer than the UI test is willing to wait; this one changes
+          # nothing in the app (nothing is pressed) and leaves everything warm for the test.
+          xcrun simctl launch "$UDID" "$BUNDLE_ID" > /dev/null 2>&1 || echo "::warning::The warm-up start did not work"
+          sleep 30
+          xcrun simctl terminate "$UDID" "$BUNDLE_ID" > /dev/null 2>&1 || true
+          echo "warmed up"
+
+      # A UI test taps through the app like a person would. First the app as it ships: Connect
+      # Apple Health, Apple's permission sheet (reading only), and an empty Health. Then the
+      # same build is allowed to save three sample workouts to the Simulator's Health (debug
+      # builds for the Simulator only), and the test waits for territory from them.
+      - name: Connect Apple Health and read workouts (UI test)
+        timeout-minutes: 25
+        run: |
+          brew install xcodegen > /dev/null 2>&1 || brew install xcodegen
+          xcodegen --spec ios/SmokeTest/project.yml --project ios/SmokeTest > /dev/null
+          # The test asks for pictures by leaving notes in this folder; they are taken here,
+          # from outside the Simulator, so that a slow screenshot cannot fail the test.
+          rm -rf /tmp/rilling-smoke && mkdir -p /tmp/rilling-smoke
+          ( while true; do
+              for note in /tmp/rilling-smoke/want-*; do
+                [ -e "$note" ] || continue
+                xcrun simctl io "$UDID" screenshot "/tmp/rilling-smoke/${note##*/want-}.png" > /dev/null 2>&1 || true
+                rm -f "$note"
+              done
+              sleep 0.3
+            done ) &
+          photographer=$!
+          ui_test() {
+            xcodebuild test \
+              -project ios/SmokeTest/SmokeTest.xcodeproj \
+              -scheme SmokeTest \
+              -destination "id=$UDID" \
+              -derivedDataPath build-smoke \
+              CODE_SIGN_IDENTITY=- \
+              > smoke.log 2>&1
+          }
+          ui_test && passed=yes || passed=no
+          # A slow cloud Mac sometimes does not get the app started in time ("Failed to launch"),
+          # or its accessibility service, through which the test sees and taps the screen, does
+          # not answer (kAXErrorIPCTimeout) while the first page is still up. Either says nothing
+          # about the app, and nothing has been decided in it yet (Apple's permission sheet has
+          # not been answered), so the test is run once more. Any later failure counts as it is.
+          again=
+          if [ "$passed" = no ]; then
+            if grep -q 'Failed to launch' smoke.log && ! grep -q 'SMOKE: the page is up' smoke.log; then
+              again='The Simulator did not start the app in time'
+            elif grep -q 'kAXErrorIPCTimeout' smoke.log && ! grep -q 'SMOKE: the permission sheet is up' smoke.log; then
+              again='The accessibility service of the Simulator did not answer the test'
+            fi
+          fi
+          if [ -n "$again" ]; then
+            echo "::warning::$again; running the UI test once more"
+            cp smoke.log smoke-first-try.log
+            xcrun simctl terminate "$UDID" "$BUNDLE_ID" > /dev/null 2>&1 || true
+            sleep 20
+            ui_test && passed=yes || passed=no
+          fi
+          kill "$photographer" 2> /dev/null || true
+          grep -E 'SMOKE:|Test Case|error:|XCTAssert|failed|TEST SUCCEEDED|TEST FAILED' smoke.log | cut -c1-600 | head -60
+          # A pass has to show what it did: territory from workouts that came out of Health.
+          if [ "$passed" = yes ] && ! grep -q 'SMOKE: territory drawn from workouts read out of Apple Health' smoke.log; then
+            echo "::error::The UI test ended without reaching the territory from Apple Health"
+            passed=no
+          fi
+          # A first press that brought no sheet is not hidden by the second: it is said here.
+          if grep -q 'SMOKE: (the first press of Connect Apple Health brought no sheet' smoke.log; then
+            echo "::warning::The first press of Connect Apple Health brought no permission sheet within 30 s; the test pressed once more"
+          fi
+          # The look at the Apple Health card under Add runs is an extra: said, not required.
+          grep -q 'SMOKE: the card counts 3 workouts, 2 with a route' smoke.log \
+            || echo "::warning::The UI test did not see the workout count on the Apple Health card"
+          if [ "$passed" = no ]; then
+            echo "----- the end of the test log -----"
+            tail -n 700 smoke.log | cut -c1-220
+            sleep 20
+            exit 1
+          fi
+
+      # The build artifacts cannot be opened from everywhere, the log can: small pictures of the
+      # running app (taken by the UI test as it goes), as text.
+      - name: Pictures of the running app
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p pictures
+          cp /tmp/rilling-smoke/*.png pictures/ 2> /dev/null || true
+          xcrun simctl io "$UDID" screenshot pictures/9-at-the-end.png > /dev/null 2>&1 || true
+          for png in pictures/*.png; do
+            [ -f "$png" ] || continue
+            # A picture that cannot be read (an empty file from a screenshot that failed) is
+            # left out; pictures never fail the job.
+            sips -Z 1100 -s format jpeg -s formatOptions 45 "$png" --out "${png%.png}.jpg" > /dev/null 2>&1 || continue
+            echo "-----BEGIN PICTURE $(basename "${png%.png}")-----"
+            base64 -i "${png%.png}.jpg" | fold -w 2000
+            echo
+            echo "-----END PICTURE-----"
+          done
+          # The log is written a line at a time, slowly; give it time to catch up.
+          sleep 15
+
+      - name: What the app logged
+        if: ${{ !cancelled() }}
+        run: |
+          # Each time the app asked Health for permission, over the whole test (one line each): a
+          # press of Connect that reached the app shows here, also when no sheet came of it.
+          echo "----- permission requests -----"
+          xcrun simctl spawn "$UDID" log show --last 20m --style compact \
+            --predicate 'process == "App" AND subsystem CONTAINS[c] "healthkit" AND category == "auth"' \
+            2> /dev/null | grep -E 'Requesting|Finished|rror|enied' | cut -c1-200 | head -n 30 || true
+          echo "----- what the page itself logged -----"
+          xcrun simctl spawn "$UDID" log show --last 20m --style compact \
+            --predicate 'process == "App" AND (eventMessage CONTAINS "[rilling]" OR eventMessage CONTAINS "[error]")' \
+            2> /dev/null | cut -c1-300 | head -n 30 || true
+          echo "----- the end of the Health log -----"
+          xcrun simctl spawn "$UDID" log show --last 20m --style compact \
+            --predicate 'process == "App" AND (subsystem CONTAINS[c] "healthkit" OR eventMessage CONTAINS[c] "healthkit")' \
+            2> /dev/null | cut -c1-300 | tail -n 60 || true
+          sleep 5
+
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: iphone-simulator
+          path: |
+            xcodebuild.log
+            smoke.log
+            smoke-first-try.log
+            pictures/*.png
+          retention-days: 7
+          if-no-files-found: ignore
+
+      # The app as it would go onto a real iPhone (with the map), built without an Apple
+      # account: it carries a local signature only, so an iPhone will not open it as it is.
+      # It shows that the build for a real device works, and it is the file that sideloading
+      # tools sign with your own Apple ID (see "The iPhone app" in the README).
+      - name: Build for a real iPhone (not signed)
+        if: ${{ !cancelled() }}
+        run: |
+          npx vite build > /dev/null
+          npx cap sync ios > /dev/null
+          ARCHIVE="$RUNNER_TEMP/Rilling-unsigned.xcarchive"
+          archive() {
+            xcodebuild archive \
+              -project ios/App/App.xcodeproj \
+              -scheme App \
+              -configuration Release \
+              -destination 'generic/platform=iOS' \
+              -archivePath "$ARCHIVE" \
+              CODE_SIGN_IDENTITY=- \
+              AD_HOC_CODE_SIGNING_ALLOWED=YES \
+              "$@" > device.log 2>&1
+          }
+          # As the project is set up (automatic signing, no team); if Xcode insists on a team
+          # for that, with signing set to manual.
+          if archive; then
+            echo "archived with the project's signing settings"
+          else
+            grep -nE 'error:' device.log | cut -c1-300 | head -20
+            echo "::warning::The device build needed CODE_SIGN_STYLE=Manual"
+            rm -rf "$ARCHIVE"
+            archive CODE_SIGN_STYLE=Manual || { grep -nE 'error:|fatal' device.log | cut -c1-300 | head -60; tail -n 40 device.log | cut -c1-300; exit 1; }
+          fi
+          grep -E 'ARCHIVE SUCCEEDED' device.log
+          APP="$ARCHIVE/Products/Applications/App.app"
+          # The permissions the build carries; Apple Health must be among them.
+          codesign -d --entitlements - "$APP" 2> /dev/null | tee entitlements.txt | head -30
+          grep -q 'com.apple.developer.healthkit' entitlements.txt \
+            && echo "Health entitlement: present in the device build" \
+            || echo "::warning::Health entitlement not found in the device build"
+          test -f "$APP/PrivacyInfo.xcprivacy" && echo "privacy manifest: in the app" \
+            || echo "::warning::PrivacyInfo.xcprivacy is not in the app"
+          mkdir -p ipa/Payload
+          cp -R "$APP" ipa/Payload/
+          (cd ipa && zip -qry ../Rilling-unsigned.ipa Payload)
+          ls -lh Rilling-unsigned.ipa
+          sleep 5
+
+      # Not packed into a zip: the download is the .ipa itself, as sideloading tools want it.
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: rilling-iphone-unsigned
+          path: Rilling-unsigned.ipa
+          archive: false
+          retention-days: 30
+          if-no-files-found: ignore
+
+  # Secrets cannot be read in a job's `if`, so "are they all there?" becomes an output.
+  signing-check:
+    name: TestFlight secrets present?
+    runs-on: ubuntu-latest
+    outputs:
+      enabled: ${{ steps.check.outputs.enabled }}
+    steps:
+      - id: check
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          APP_STORE_CONNECT_API_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
+          APP_STORE_CONNECT_API_KEY_BASE64: ${{ secrets.APP_STORE_CONNECT_API_KEY_BASE64 }}
+        run: |
+          missing=()
+          for v in APPLE_TEAM_ID APP_STORE_CONNECT_API_KEY_ID APP_STORE_CONNECT_API_ISSUER_ID \
+                   APP_STORE_CONNECT_API_KEY_BASE64; do
+            [ -z "${!v}" ] && missing+=("$v")
+          done
+          if [ ${#missing[@]} -eq 0 ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=TestFlight not set up::Missing secrets: ${missing[*]} (see \"iPhone app\" in the README)"
+          fi
+
+  # Signs with the App Store Connect key alone: Xcode makes the distribution certificate and
+  # the profile itself ("cloud signing"), so there is no certificate file to export from a Mac.
+  #
+  # NOT YET RUN FOR REAL: this job needs a paid Apple developer account, which the build check
+  # does not have. It follows Apple's documented flow, but expect to adjust it at the first run.
+  #
+  # A push to main uploads only a build that passed the simulator job. "Run workflow" uploads
+  # whatever that job says (it is the way to get a build out when no Mac was free for the
+  # check), but waits for it to end. An upload under way is never cancelled by a newer push.
+  testflight:
+    name: Signed build to TestFlight
+    needs: [signing-check, simulator]
+    if: >-
+      always() &&
+      needs.signing-check.outputs.enabled == 'true' &&
+      ((github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+        needs.simulator.result == 'success') ||
+       (github.event_name == 'workflow_dispatch' && inputs.testflight))
+    runs-on: macos-latest
+    timeout-minutes: 90
+    concurrency:
+      group: iphone-testflight
+      cancel-in-progress: false
+    env:
+      # Running the same run again must not upload the same build number twice: App Store
+      # Connect refuses a number it has seen.
+      BUILD_NUMBER: ${{ github.run_number }}.${{ github.run_attempt }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+      ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
+    steps:
+      - uses: actions/checkout@v7
+
+      # The newest released Xcode on this Mac, picked by hand: the job that holds the signing
+      # key runs no action from outside GitHub's own.
+      - name: Pick Xcode
+        run: |
+          newest=$(ls -d /Applications/Xcode_*.app | grep -viE 'beta|candidate|_rc' | sort -V | tail -n 1)
+          echo "Using $newest"
+          sudo xcode-select -s "$newest/Contents/Developer"
+          xcodebuild -version
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+
+      - run: npm ci
+      - run: npx vite build
+      - run: npx cap sync ios
+
+      - name: Put the App Store Connect key in place
+        env:
+          KEY_BASE64: ${{ secrets.APP_STORE_CONNECT_API_KEY_BASE64 }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/keys"
+          echo -n "$KEY_BASE64" | base64 --decode > "$RUNNER_TEMP/keys/AuthKey_${KEY_ID}.p8"
+          echo "KEY_PATH=$RUNNER_TEMP/keys/AuthKey_${KEY_ID}.p8" >> "$GITHUB_ENV"
+
+      # The archive gets a local ("ad hoc") signature only, the way Xcode Cloud builds one. A
+      # development signature would need an iPhone registered with the account and a private
+      # key that lives on this throw-away Mac; the real signature is made at the export below.
+      - name: Archive (Release)
+        run: |
+          xcodebuild archive \
+            -project ios/App/App.xcodeproj \
+            -scheme App \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/Rilling.xcarchive" \
+            CODE_SIGN_STYLE=Automatic \
+            DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
+            CODE_SIGN_IDENTITY=- \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES \
+            CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+            > "$RUNNER_TEMP/archive.log" 2>&1 || { grep -nE 'error:|fatal' "$RUNNER_TEMP/archive.log" | head -60; tail -n 60 "$RUNNER_TEMP/archive.log"; exit 1; }
+          grep -E 'ARCHIVE SUCCEEDED' "$RUNNER_TEMP/archive.log"
+          # The export signs with the permissions it finds in the archived app: without the
+          # Health one, the app on the iPhone could not read Apple Health at all.
+          APP="$RUNNER_TEMP/Rilling.xcarchive/Products/Applications/App.app"
+          codesign -d --entitlements - "$APP" 2> /dev/null | tee "$RUNNER_TEMP/entitlements.txt" | head -40
+          grep -q 'com.apple.developer.healthkit' "$RUNNER_TEMP/entitlements.txt" \
+            || { echo "::error::The archived app does not carry the Apple Health permission"; exit 1; }
+
+      - name: Sign for the App Store and upload to TestFlight
+        run: |
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>destination</key><string>upload</string>
+            <key>teamID</key><string>${APPLE_TEAM_ID}</string>
+            <key>signingStyle</key><string>automatic</string>
+            <key>manageAppVersionAndBuildNumber</key><false/>
+            <key>uploadSymbols</key><true/>
+          </dict>
+          </plist>
+          PLIST
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/Rilling.xcarchive" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+            -exportPath "$RUNNER_TEMP/export" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$KEY_PATH" \
+            -authenticationKeyID "$KEY_ID" \
+            -authenticationKeyIssuerID "$ISSUER_ID"
+          echo "Uploaded build $BUILD_NUMBER. It shows up in App Store Connect → TestFlight once Apple has processed it (5 to 15 minutes)." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove the key
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/keys"

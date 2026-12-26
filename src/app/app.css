@@ -1,0 +1,1880 @@
+/*
+ * Rilling: one dark, map-first look. The territory colour chosen in Settings is the accent
+ * everywhere (--accent, set from script); --chart is the same hue stepped down for chart marks.
+ */
+:root {
+  color-scheme: dark;
+  --bg: #0b0d10;
+  --surface: #14171c;
+  --surface-2: #1b1f26;
+  --surface-3: #262b34;
+  --line: rgba(255, 255, 255, 0.1);
+  --text: #f3f5f7;
+  --text-2: #a9b1bc;
+  --text-3: #79818d;
+  --accent: #c6ff3d;
+  --accent-ink: #0b0d10;
+  --chart: #83ac14;
+  --danger: #ff6b6b;
+  --strava: #fc5200;
+  --radius: 18px;
+  --edge: 10px;
+  --dock-h: 62px;
+  --mapctl-w: 46px;
+  /* How far down the map buttons reach from their top edge: two groups on a touch screen
+     (90 + 8 + 134). A run's card on a phone stops below them. Change it with the buttons. */
+  --mapctl-h: 232px;
+  --font:
+    'Archivo Variable', system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', sans-serif;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font);
+  font-size: 15px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+  -webkit-text-size-adjust: 100%;
+  -webkit-tap-highlight-color: transparent;
+  overscroll-behavior: none;
+}
+
+button,
+input,
+select {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+  border: 0;
+  background: none;
+  padding: 0;
+  touch-action: manipulation;
+}
+
+button:disabled,
+button[aria-disabled='true'] {
+  cursor: default;
+  opacity: 0.45;
+}
+
+a {
+  color: inherit;
+  text-underline-offset: 2px;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+h1,
+h2,
+h3,
+p,
+ol,
+ul,
+dl,
+dd,
+figure {
+  margin: 0;
+}
+
+ol,
+ul {
+  padding: 0;
+  list-style: none;
+}
+
+code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.9em;
+  overflow-wrap: anywhere;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* ------------------------------------------------------------------ frame */
+
+.app {
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+}
+
+/* Two classes on purpose: the map library's own stylesheet sets `position: relative` on its
+   container and loads after this file, which would collapse the map to zero height. */
+.app .map {
+  position: absolute;
+  inset: 0;
+  background: var(--bg);
+}
+
+/* The map could not be loaded. Said in the column, above the cards, where nothing covers it. */
+.map-failed {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 10px 10px 16px;
+  border-radius: 14px;
+  font-size: 14px;
+  color: var(--text-2);
+}
+
+.map-failed p {
+  flex: 1;
+}
+
+.map-failed .btn {
+  flex: none;
+}
+
+/* Without a map its buttons do nothing. They are left out: on a phone the message lies across the
+   screen, and with a banner below it on a low screen its Reload button lay under one of them. */
+.map-out .mapctl {
+  display: none;
+}
+
+/* On a phone the button goes below the message where there is no room for both side by side.
+   While it waits it says "Looking for a newer version…", and beside that the message was a
+   column one word wide. */
+@media (max-width: 699px) {
+  .map-failed {
+    flex-wrap: wrap;
+  }
+  .map-failed p {
+    flex: 1 1 13em;
+  }
+  .map-failed .btn {
+    margin-left: auto;
+  }
+}
+
+/* With room beside the column it stands in the middle of the empty map instead. The column's
+   width is the one set for it further down. */
+@media (min-width: 700px) {
+  .map-failed.glass {
+    position: fixed;
+    top: 50%;
+    left: calc(440px + (100vw - 440px) / 2);
+    transform: translate(-50%, -50%);
+    flex-direction: column;
+    gap: 12px;
+    width: max-content;
+    max-width: min(34ch, 100vw - 440px - 32px);
+    padding: 0;
+    text-align: center;
+    background: none;
+    border: 0;
+    box-shadow: none;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}
+
+.glass {
+  background: color-mix(in srgb, var(--surface) 90%, transparent);
+  -webkit-backdrop-filter: blur(18px) saturate(1.3);
+  backdrop-filter: blur(18px) saturate(1.3);
+  border: 1px solid var(--line);
+  box-shadow: 0 12px 34px rgba(0, 0, 0, 0.38);
+}
+
+/* Everything that floats over the map lives in one column: full width on phones, a side
+   column on wide screens. The column itself lets touches through to the map. */
+.column {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: calc(env(safe-area-inset-top) + var(--edge))
+    calc(env(safe-area-inset-right) + var(--edge)) calc(env(safe-area-inset-bottom) + var(--edge))
+    calc(env(safe-area-inset-left) + var(--edge));
+  pointer-events: none;
+}
+
+.column > *,
+.column-body > * {
+  pointer-events: auto;
+}
+
+.column-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  gap: 8px;
+  pointer-events: none;
+}
+
+/* On a phone a run's card (with any banner above it) never reaches up beside the map buttons:
+   the card's own buttons would end up underneath them, and the run the card is about needs some
+   map left to be seen on. What does not fit scrolls inside the card. */
+@media (max-width: 699px) {
+  .card-open .column-body {
+    margin-top: auto;
+    max-height: calc(
+      100vh - (env(safe-area-inset-top) + var(--edge) + var(--mapctl-h) + 8px) -
+        (env(safe-area-inset-bottom) + var(--edge) + var(--dock-h) + 8px)
+    );
+    max-height: calc(
+      100dvh - (env(safe-area-inset-top) + var(--edge) + var(--mapctl-h) + 8px) -
+        (env(safe-area-inset-bottom) + var(--edge) + var(--dock-h) + 8px)
+    );
+  }
+}
+
+/* From 700px (tablets, phones held sideways, computers) the column sits at the side of the map.
+   The same number is in src/data/platform.ts. */
+@media (min-width: 700px) {
+  :root {
+    --edge: 16px;
+  }
+  .column {
+    right: auto;
+    width: 440px;
+  }
+  .column-body {
+    justify-content: flex-start;
+  }
+}
+
+/* ------------------------------------------------------------------ headline card */
+
+.statcard {
+  align-self: flex-start;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  max-width: calc(100% - 58px);
+  padding: 10px 18px 10px 10px;
+  border-radius: var(--radius);
+  text-align: left;
+}
+
+@media (min-width: 700px) {
+  .statcard {
+    max-width: 100%;
+    min-width: 260px;
+  }
+}
+
+.statcard svg {
+  flex: none;
+}
+
+.statcard-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.eyebrow {
+  font-size: 10.5px;
+  font-weight: 650;
+  font-stretch: 112%;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--text-2);
+}
+
+.statcard-value {
+  font-size: 34px;
+  font-weight: 800;
+  font-stretch: 82%;
+  line-height: 1.05;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+}
+
+.statcard-unit {
+  font-size: 15px;
+  font-weight: 650;
+  font-stretch: 100%;
+  letter-spacing: 0;
+  color: var(--text-2);
+}
+
+.statcard-sub {
+  font-size: 12.5px;
+  color: var(--text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ------------------------------------------------------------------ progress */
+
+.jobbar {
+  align-self: flex-start;
+  width: min(100%, 340px);
+  padding: 9px 12px 10px;
+  border-radius: 14px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  font-size: 13px;
+}
+
+/* On a phone the map buttons stand beside it. Like the headline it stops short of them: at full
+   width its Stop button lay under one of them on a narrow phone. */
+@media (max-width: 699px) {
+  .jobbar {
+    width: min(100% - 58px, 340px);
+  }
+}
+
+.jobbar-text {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 7px;
+}
+
+.jobbar-text > span:first-child {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.jobbar-count {
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.progress {
+  height: 4px;
+  border-radius: 2px;
+  background: var(--surface-3);
+  overflow: hidden;
+}
+
+.progress-fill {
+  height: 100%;
+  border-radius: 2px;
+  background: var(--accent);
+  transition: width 0.2s ease;
+}
+
+.progress.indeterminate .progress-fill {
+  width: 35%;
+  animation: slide 1.2s ease-in-out infinite;
+}
+
+@keyframes slide {
+  from {
+    transform: translateX(-110%);
+  }
+  to {
+    transform: translateX(300%);
+  }
+}
+
+/* ------------------------------------------------------------------ dock */
+
+.dock {
+  flex: none;
+  display: flex;
+  height: var(--dock-h);
+  padding: 5px;
+  border-radius: 20px;
+}
+
+.dock-tab {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  border-radius: 15px;
+  color: var(--text-2);
+  transition:
+    color 0.15s,
+    background 0.15s;
+}
+
+.dock-tab:hover {
+  color: var(--text);
+}
+
+.dock-tab.active {
+  color: var(--text);
+  background: var(--surface-3);
+}
+
+.dock-icon {
+  position: relative;
+  display: grid;
+  place-items: center;
+  height: 26px;
+}
+
+.dock-add .dock-icon {
+  width: 34px;
+  border-radius: 10px;
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+
+.dock-dot {
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--text);
+  border: 2px solid var(--surface);
+  animation: pulse 1s ease-in-out infinite alternate;
+}
+
+@keyframes pulse {
+  to {
+    opacity: 0.3;
+  }
+}
+
+.dock-label {
+  font-size: 11px;
+  font-weight: 600;
+}
+
+/* ------------------------------------------------------------------ map buttons */
+
+.mapctl {
+  position: absolute;
+  z-index: 2;
+  top: calc(env(safe-area-inset-top) + var(--edge));
+  right: calc(env(safe-area-inset-right) + var(--edge));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mapctl-group {
+  display: flex;
+  flex-direction: column;
+  border-radius: 14px;
+  overflow: hidden;
+}
+
+.mapctl-group button {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  color: var(--text-2);
+}
+
+.mapctl-group button + button {
+  border-top: 1px solid var(--line);
+}
+
+.mapctl-group button:hover:not(:disabled),
+.mapctl-group button.on {
+  color: var(--text);
+}
+
+.mapctl-group button.on {
+  background: var(--surface-3);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+/* Pinch and scroll already zoom on touch screens. */
+.zoom-buttons {
+  display: none;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  :root {
+    /* With the zoom buttons: one more group of 90, and its gap. */
+    --mapctl-h: 330px;
+  }
+  .zoom-buttons {
+    display: flex;
+  }
+}
+
+/* The group of switches for what the map shows; the key to the shading hangs beside it. */
+.mapctl-layers {
+  position: relative;
+}
+
+.heat-key {
+  position: absolute;
+  top: 0;
+  right: calc(100% + 8px);
+  padding: 8px 12px 9px 10px;
+  border-radius: 12px;
+  font-size: 12.5px;
+  line-height: 1.2;
+  color: var(--text-2);
+  white-space: nowrap;
+}
+
+.heat-key-title {
+  display: block;
+  margin-bottom: 6px;
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.heat-key ul {
+  display: grid;
+  gap: 5px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.heat-key li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text);
+}
+
+.heat-swatch {
+  flex: none;
+  width: 18px;
+  height: 14px;
+  border-radius: 4px;
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+
+@media (max-width: 699px) {
+  /* On a phone an open sheet reaches up past the lower buttons, so they step aside while it is
+     open. */
+  .sheet-open .mapctl-layers,
+  .sheet-open .zoom-buttons {
+    display: none;
+  }
+
+  /* With a run's card open the little map that is left belongs to that run. */
+  .card-open .heat-key {
+    display: none;
+  }
+}
+
+/* A low screen (a phone held sideways, a small phone inside a browser's own bars) has no room for
+   a card below all the buttons: there the lower ones step aside for a card as they do for a
+   sheet, and the card stops below the two that stay. The strip of map beside those two is then
+   all the map there is for the run, and the headline lies in it: on a phone 320 px wide it left
+   45 px, too little to draw a run in, and the run ended up under its own card. So the headline
+   gives way to an open card as well. */
+@media (max-width: 699px) and (max-height: 520px) {
+  .card-open {
+    --mapctl-h: 90px;
+  }
+  .card-open .mapctl-layers,
+  .card-open .zoom-buttons,
+  .card-open .statcard {
+    display: none;
+  }
+  /* A progress bar stands where the headline stood for as long as it is up, in the run's strip.
+     The card then stops lower by the height of the bar, and the run is shown under the bar. */
+  .card-open.job-up {
+    --mapctl-h: 158px;
+  }
+}
+
+/* A small phone held sideways is too low even so for the dock with a run's card above it, or with
+   the headline and a sheet: some 60 px were left for everything the card or the sheet says. There
+   the headline gives way to a sheet too, and whatever is open stands beside the map rather than
+   across it, as high as the screen allows; the map, and the run a card is about, are seen beside
+   it. It is as wide as a phone held upright, and leaves at least 100 px of map.
+   Only where the screen is wide enough for both, which a phone on its side is: from 440 px, where
+   card and sheet come out 306 px wide. A run's three tiles are whole from 300 px, the card's
+   width on the narrowest phone held upright; the six colours in Settings need 346 px for one row,
+   and stand in two rows below that (`.swatches`, which names these numbers too). A low window
+   narrower than 440 px (half of a split screen) keeps the card across it: beside the map it was
+   some 200 px wide there, and the labels of its tiles were cut short. (The rule once began at
+   480 px. In a window just narrower and 320 px high, the card across the screen was a strip
+   132 px high with its tiles out of sight, and a sheet under the headline one of 131 px.) */
+@media (min-width: 440px) and (max-width: 699px) and (max-height: 440px) {
+  .sheet-open .statcard {
+    display: none;
+  }
+  .sheet-open .column-body,
+  .card-open .column-body {
+    width: min(100% - 114px, 360px);
+    max-height: none;
+  }
+  .sheet-open .column-body > .sheet,
+  .card-open .column-body > .sheet {
+    max-height: 100%;
+  }
+}
+
+/* A larger phone held sideways is wide enough for the side column, and as low: under the headline
+   a sheet or a card had 190 px of a screen 390 px high. There too the headline gives way to
+   whatever is open. */
+@media (min-width: 700px) and (max-height: 440px) {
+  .sheet-open .statcard,
+  .card-open .statcard {
+    display: none;
+  }
+}
+
+/* On a low screen the banner about new ground took most of what was left for an open sheet or
+   card (the sheet came out 26 px high on a screen of 320). It gives way to them and is back when
+   they are closed: its seconds do not run meanwhile (GainBanner.tsx, which names this condition
+   too).
+   Up to 440 px high that goes for any screen: it is the low layout, in which the headline gives
+   way as well. From there to 520 px it goes for touch screens only, which is a small phone held
+   upright. In a window that high on a computer the banner stays, above the panel: the panel is
+   left open there for as long as the user likes, also when runs have just been added through it,
+   and the banner would not be seen until it was closed. */
+@media (max-height: 440px),
+  (max-height: 520px) and (hover: none),
+  (max-height: 520px) and (pointer: coarse) {
+  .sheet-open .gain,
+  .card-open .gain {
+    display: none;
+  }
+}
+
+/* ------------------------------------------------------------------ sheets */
+
+.sheet {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  max-height: min(100%, 70dvh);
+  border-radius: var(--radius);
+  overflow: hidden;
+  animation: rise 0.22s ease-out;
+}
+
+@media (min-width: 700px) {
+  .sheet {
+    max-height: 100%;
+  }
+}
+
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translateY(12px);
+  }
+}
+
+.sheet-head {
+  flex: none;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 14px 10px 10px 18px;
+}
+
+.sheet-head h2 {
+  font-size: 19px;
+  font-weight: 750;
+  font-stretch: 96%;
+  line-height: 1.2;
+  padding-top: 5px;
+  overflow-wrap: anywhere;
+}
+
+/* The heading takes the keyboard when a sheet opens, so that reading starts there. It is not a
+   control, so it shows no ring. */
+.sheet-head h2:focus {
+  outline: none;
+}
+
+.sheet-actions {
+  flex: none;
+  display: flex;
+  gap: 2px;
+}
+
+.sheet-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  padding: 2px 14px 16px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--surface-3) transparent;
+}
+
+.icon-btn {
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  border-radius: 11px;
+  color: var(--text-2);
+}
+
+.icon-btn:hover:not(:disabled) {
+  background: var(--surface-3);
+  color: var(--text);
+}
+
+.icon-btn.small {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  flex: none;
+}
+
+/* ------------------------------------------------------------------ common pieces */
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 42px;
+  padding: 8px 15px;
+  border-radius: 12px;
+  background: var(--surface-3);
+  border: 1px solid var(--line);
+  font-weight: 620;
+  font-size: 14.5px;
+  line-height: 1.2;
+  text-decoration: none;
+  transition: filter 0.12s;
+}
+
+.btn:hover:not(:disabled):not([aria-disabled='true']) {
+  filter: brightness(1.15);
+}
+
+.btn.primary {
+  background: var(--accent);
+  border-color: transparent;
+  color: var(--accent-ink);
+}
+
+.btn.quiet {
+  background: transparent;
+  color: var(--text-2);
+}
+
+.btn.danger {
+  background: var(--danger);
+  border-color: transparent;
+  color: #240505;
+}
+
+.btn.strava {
+  background: var(--strava);
+  border-color: transparent;
+  color: #fff;
+}
+
+.btn.small {
+  min-height: 30px;
+  padding: 4px 10px;
+  border-radius: 9px;
+  font-size: 13px;
+}
+
+.btn.wide {
+  width: 100%;
+  margin-top: 10px;
+}
+
+.row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.card {
+  padding: 14px;
+  margin-bottom: 10px;
+  border-radius: 14px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+}
+
+.card h3,
+.chart-title {
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.card h3 {
+  margin-bottom: 8px;
+}
+
+.card p + p,
+.card p + .row,
+.card ol + p {
+  margin-top: 10px;
+}
+
+.fineprint {
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text-2);
+}
+
+.card .fineprint {
+  margin-top: 10px;
+}
+
+.note {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--surface-3);
+  font-size: 13.5px;
+}
+
+.error-text {
+  margin-top: 10px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--danger) 16%, transparent);
+  border: 1px solid color-mix(in srgb, var(--danger) 45%, transparent);
+  font-size: 13.5px;
+}
+
+.empty {
+  padding: 26px 10px 18px;
+  text-align: center;
+  color: var(--text-2);
+}
+
+.steps {
+  list-style: decimal;
+  padding-left: 20px;
+  display: grid;
+  gap: 10px;
+  font-size: 14.5px;
+}
+
+.steps li::marker {
+  color: var(--text-2);
+  font-weight: 700;
+}
+
+details.more {
+  margin-top: 12px;
+  font-size: 14px;
+}
+
+/* The how-to at the top of the Files card, above the button it leads to. */
+details.recipe {
+  margin: 0 0 12px;
+}
+
+details.more > summary {
+  cursor: pointer;
+  color: var(--text-2);
+  font-weight: 600;
+  font-size: 13.5px;
+}
+
+details.more[open] > summary {
+  margin-bottom: 10px;
+}
+
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 34px;
+  padding: 4px 13px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.chip.on {
+  background: color-mix(in srgb, var(--accent) 16%, var(--surface-2));
+  border-color: color-mix(in srgb, var(--accent) 60%, transparent);
+  color: var(--text);
+}
+
+.chip-count {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.75;
+}
+
+.swatch {
+  display: inline-block;
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+/* ------------------------------------------------------------------ runs */
+
+.run-month {
+  position: sticky;
+  top: -2px;
+  z-index: 1;
+  display: flex;
+  justify-content: space-between;
+  margin: 12px -14px 2px;
+  padding: 7px 22px 6px;
+  background: color-mix(in srgb, var(--surface) 94%, transparent);
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
+  font-size: 11.5px;
+  font-weight: 650;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-2);
+}
+
+.run-month-gain {
+  color: var(--text);
+  letter-spacing: 0;
+  text-transform: none;
+  font-size: 12.5px;
+}
+
+.run-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  padding: 9px 8px;
+  border-radius: 11px;
+  text-align: left;
+  /* When a row is scrolled into view it must clear the month heading that sticks to the top. */
+  scroll-margin-top: 40px;
+}
+
+.run-row:hover {
+  background: var(--surface-2);
+}
+
+.run-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.run-name {
+  font-weight: 620;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.run-meta {
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+
+.run-verdict {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13.5px;
+  color: var(--text-3);
+  white-space: nowrap;
+}
+
+.run-verdict.claimed {
+  color: var(--text);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.run-verdict.held {
+  color: var(--text-2);
+}
+
+.runcard-title {
+  min-width: 0;
+}
+
+/* A run's name can be a whole paragraph. Shown cut to a few lines, so it cannot push the verdict
+   and the buttons off the card; the full text is still there for screen readers. */
+.runcard-title h2 {
+  padding-top: 2px;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  line-clamp: 3;
+  overflow: hidden;
+}
+
+@media (max-height: 700px) {
+  .runcard-title h2 {
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+  }
+}
+
+/* A low window too narrow for the card to stand beside the map (half of a split screen) has some
+   130 px for the card across it, below the map buttons. There the name keeps to one line and the
+   head is set closer, so that the three tiles are in view under it: with a name of two lines 40 px
+   were left, and the tiles were out of sight. The rest is read by scrolling. */
+@media (max-width: 439px) and (max-height: 380px) {
+  .runcard .sheet-head {
+    padding-top: 8px;
+    padding-bottom: 4px;
+  }
+  .runcard-title h2 {
+    -webkit-line-clamp: 1;
+    line-clamp: 1;
+  }
+}
+
+.verdict {
+  margin: 12px 0 0;
+  padding: 2px 0 2px 12px;
+  border-left: 3px solid var(--text-3);
+  font-size: 14.5px;
+  color: var(--text-2);
+}
+
+.verdict.claimed {
+  border-left-color: var(--accent);
+  color: var(--text);
+}
+
+.verdict.held {
+  border-left-color: color-mix(in srgb, var(--accent) 45%, var(--surface-3));
+}
+
+.runcard-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 14px;
+}
+
+.select-btn select {
+  appearance: none;
+  -webkit-appearance: none;
+  min-height: 42px;
+  padding: 8px 34px 8px 15px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--surface-3)
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' fill='none' stroke='%23a9b1bc' stroke-width='1.8' stroke-linecap='round'%3E%3Cpath d='M1.5 1.5 6 6l4.500-4.500'/%3E%3C/svg%3E")
+    no-repeat right 12px center;
+  font-weight: 620;
+  font-size: 14.5px;
+}
+
+.strava-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 8px 6px;
+  color: var(--strava);
+  font-weight: 700;
+  font-size: 14.5px;
+}
+
+/* ------------------------------------------------------------------ figures */
+
+.tiles {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+/* A run's three tiles: two areas and a count. The count needs little room, so the areas get more
+   of it; and the figures are sized by the room the row has, so that "38.6 acres" still fits its
+   tile on a phone 320 px wide. (In three equal tiles at one fixed size it ran under the next
+   tile.) A figure longer than any we expect wraps at its space rather than spill. */
+.tiles.three {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 0.6fr);
+  container-type: inline-size;
+}
+
+.tiles.three .tile dd {
+  /* For browsers without container units: by the width of the screen instead. */
+  font-size: clamp(14px, 8vw - 11px, 21px);
+  font-size: clamp(14px, 8cqi - 7px, 21px);
+  white-space: normal;
+}
+
+.tile {
+  min-width: 0;
+  padding: 10px 12px 9px;
+  border-radius: 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+}
+
+.tile dt {
+  font-size: 11.5px;
+  color: var(--text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tile dd {
+  font-size: 21px;
+  font-weight: 750;
+  font-stretch: 88%;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.tile-note {
+  font-size: 12.5px;
+  font-weight: 500;
+  font-stretch: 100%;
+  color: var(--text-2);
+}
+
+.hero {
+  display: flex;
+  flex-direction: column;
+  padding: 4px 4px 16px;
+}
+
+.hero-value {
+  font-size: 58px;
+  font-weight: 800;
+  font-stretch: 80%;
+  line-height: 1.02;
+  letter-spacing: -0.015em;
+}
+
+.hero-unit {
+  margin-left: 8px;
+  font-size: 22px;
+  font-weight: 650;
+  font-stretch: 100%;
+  letter-spacing: 0;
+  color: var(--text-2);
+}
+
+.hero-sub {
+  margin-top: 2px;
+  color: var(--text-2);
+}
+
+.chart {
+  margin-top: 10px;
+  padding: 14px 14px 10px;
+  border-radius: 14px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+}
+
+.chart figcaption,
+.chart-head {
+  display: flex;
+  flex-direction: column;
+  margin-bottom: 10px;
+}
+
+.chart-sub {
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+
+.chart-plot {
+  position: relative;
+  min-height: 192px;
+}
+
+.chart-plot svg {
+  display: block;
+  overflow: visible;
+  cursor: crosshair;
+  border-radius: 6px;
+}
+
+/* A tap or click on a chart picks a point; that needs no ring around the whole chart. The ring
+   stays for the keyboard, where it says which chart the arrow keys will walk along. */
+.chart-plot svg:focus:not(:focus-visible) {
+  outline: none;
+}
+
+.chart .grid {
+  stroke: var(--line);
+  stroke-width: 1;
+}
+
+.chart .tick {
+  fill: var(--text-2);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.chart .line {
+  fill: none;
+  stroke: var(--chart);
+  stroke-width: 2;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+.chart .area {
+  fill: var(--chart);
+  opacity: 0.12;
+}
+
+.chart .dot {
+  fill: var(--chart);
+  stroke: var(--surface-2);
+  stroke-width: 2;
+}
+
+.chart .crosshair {
+  stroke: var(--text-3);
+  stroke-width: 1;
+}
+
+.chart .bar {
+  fill: var(--chart);
+}
+
+.chart .bar.active {
+  filter: brightness(1.3);
+}
+
+/* The bubble with a point's value: in a row as wide as the plot, after (or before) a gap that
+   puts it beside the pointer. The gap shrinks when the bubble needs the room, so the bubble is
+   never pushed out of the plot. */
+.chart-tip-row {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 2;
+  display: flex;
+  pointer-events: none;
+}
+
+.chart-tip-row.leftward {
+  justify-content: flex-end;
+}
+
+.chart-tip-gap {
+  flex: 0 1 auto;
+}
+
+.chart-tip {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  max-width: min(220px, 100%);
+  padding: 7px 10px;
+  border-radius: 9px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.4);
+  font-size: 12px;
+  color: var(--text-2);
+  pointer-events: none;
+}
+
+.chart-tip strong {
+  font-size: 14.5px;
+  color: var(--text);
+}
+
+.chart-tip span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Under the plot: the run a picked point stands for, and the way to open it. */
+.chart-pick {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 34px;
+  margin-top: 6px;
+  font-size: 13px;
+}
+
+.chart-pick-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 620;
+}
+
+.chart-pick-hint {
+  color: var(--text-2);
+}
+
+.chart-pick .btn {
+  flex: none;
+}
+
+.chart-table {
+  margin-top: 6px;
+}
+
+.chart-table table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.chart-table th,
+.chart-table td {
+  padding: 5px 6px 5px 0;
+  text-align: left;
+  border-bottom: 1px solid var(--line);
+}
+
+.chart-table th {
+  color: var(--text-2);
+  font-weight: 600;
+}
+
+.rank-row {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  column-gap: 12px;
+  width: 100%;
+  padding: 8px 6px;
+  border-radius: 10px;
+  text-align: left;
+}
+
+.rank-row:hover {
+  background: var(--surface-3);
+}
+
+.rank-name {
+  font-weight: 620;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rank-value {
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.rank-date {
+  grid-column: 1 / -1;
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.rank-track {
+  grid-column: 1 / -1;
+  height: 4px;
+  margin-top: 6px;
+  border-radius: 2px;
+  background: var(--surface-3);
+}
+
+.rank-bar {
+  display: block;
+  height: 100%;
+  border-radius: 2px;
+  background: var(--chart);
+}
+
+/* ------------------------------------------------------------------ add runs */
+
+.dropzone {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  padding: 22px 16px;
+  border-radius: 14px;
+  border: 1.5px dashed color-mix(in srgb, var(--accent) 55%, var(--line));
+  background: color-mix(in srgb, var(--accent) 5%, transparent);
+  text-align: center;
+}
+
+.dropzone:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+
+.dropzone-title {
+  font-weight: 700;
+  font-size: 15.5px;
+}
+
+.dropzone-sub {
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+
+.dropzone-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 20;
+  display: grid;
+  place-items: center;
+  background: rgba(11, 13, 16, 0.78);
+  pointer-events: none;
+}
+
+.dropzone-overlay div {
+  padding: 34px 56px;
+  border-radius: 24px;
+  border: 3px dashed var(--accent);
+  font-size: 30px;
+  font-weight: 800;
+  font-stretch: 88%;
+}
+
+.copyfield {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: center;
+  gap: 2px 10px;
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+}
+
+.copyfield-label {
+  grid-column: 1 / -1;
+  font-size: 11.5px;
+  color: var(--text-2);
+}
+
+.field {
+  display: grid;
+  gap: 4px;
+  margin-top: 8px;
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+
+.field input,
+.inline-form input {
+  width: 100%;
+  min-height: 42px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 16px; /* below 16px iOS zooms the page on focus */
+}
+
+.inline-form {
+  display: flex;
+  gap: 8px;
+}
+
+.setup .steps {
+  margin-top: 12px;
+}
+
+.powered {
+  margin-top: 14px;
+  font-size: 11.5px;
+  font-weight: 650;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-3);
+}
+
+.skipped {
+  display: grid;
+  gap: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+
+.skipped li {
+  display: grid;
+}
+
+.skipped-name {
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+/* ------------------------------------------------------------------ settings */
+
+.setting {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 46px;
+}
+
+.setting + .setting {
+  border-top: 1px solid var(--line);
+}
+
+.segmented {
+  display: inline-flex;
+  padding: 3px;
+  border-radius: 11px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+}
+
+.segmented button {
+  min-width: 62px;
+  min-height: 32px;
+  padding: 4px 12px;
+  border-radius: 8px;
+  font-size: 13.5px;
+  font-weight: 620;
+  color: var(--text-2);
+}
+
+.segmented button.on {
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+
+.swatches {
+  display: flex;
+  gap: 8px;
+}
+
+/* Six in a row do not fit beside their label in a sheet under 346 px wide (the sixth hung out of
+   the sheet): there they stand in two rows of three. That is on the narrowest phones, and in a
+   low window under 480 px wide, where the sheet stands beside the map (the rule for that, with
+   the same numbers, is under "map buttons" above). */
+@media (max-width: 365px), (min-width: 440px) and (max-width: 479px) and (max-height: 440px) {
+  .swatches {
+    display: grid;
+    grid-template-columns: repeat(3, 30px);
+    padding: 8px 0;
+  }
+}
+
+.swatch-btn {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  color: #0b0d10;
+}
+
+.swatch-btn.on {
+  box-shadow:
+    0 0 0 2px var(--surface-2),
+    0 0 0 4px var(--text);
+}
+
+.slider {
+  display: grid;
+  gap: 4px;
+  margin-bottom: 14px;
+}
+
+.slider-head {
+  display: flex;
+  justify-content: space-between;
+  font-weight: 620;
+}
+
+.slider output {
+  font-variant-numeric: tabular-nums;
+  color: var(--text-2);
+}
+
+.slider input {
+  width: 100%;
+  height: 28px;
+  accent-color: var(--accent);
+}
+
+/* ------------------------------------------------------------------ welcome, banners, toasts */
+
+.welcome {
+  padding: 24px 22px 20px;
+  border-radius: var(--radius);
+  animation: rise 0.3s ease-out;
+}
+
+.welcome h1 {
+  font-size: 38px;
+  font-weight: 800;
+  font-stretch: 84%;
+  line-height: 1;
+  letter-spacing: -0.015em;
+  margin-bottom: 12px;
+}
+
+.welcome p {
+  color: var(--text-2);
+  max-width: 46ch;
+}
+
+.welcome-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 18px 0 14px;
+}
+
+.gain {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 11px 10px 11px 16px;
+  border-radius: 14px;
+  background: var(--accent);
+  color: var(--accent-ink);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+  animation: rise 0.3s ease-out;
+}
+
+.gain strong {
+  font-weight: 800;
+}
+
+.gain-text {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  min-width: 0;
+}
+
+/* Full-strength ink on the territory colour: faded text on a bright colour is hard to read
+   outdoors. */
+.gain-show {
+  padding: 3px 0;
+  color: inherit;
+  font-weight: 750;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.gain .icon-btn {
+  color: inherit;
+}
+
+.gain .icon-btn:hover {
+  background: rgba(0, 0, 0, 0.12);
+  color: inherit;
+}
+
+.update {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 10px 10px 16px;
+  border-radius: 14px;
+  font-size: 14px;
+  animation: rise 0.3s ease-out;
+}
+
+.update > span {
+  flex: 1;
+}
+
+.storage-warning {
+  flex-wrap: wrap;
+  border: 1px solid var(--danger, #ff6b6b);
+}
+
+.storage-warning > span {
+  flex: 1 1 200px;
+}
+
+.install-hint {
+  margin-bottom: 10px;
+}
+
+/* The welcome card never grows past the space between the headline and the dock: it scrolls. */
+.column-body > .welcome {
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.row + .note {
+  margin-top: 10px;
+}
+
+.inline-form .btn {
+  flex: none;
+  white-space: nowrap;
+}
+
+.welcome .install-hint {
+  margin: 14px 0 0;
+  font-size: 13.5px;
+}
+
+.note .inline-form {
+  margin-top: 8px;
+}
+
+/* On a phone a message drops in over the top of the screen like a notification, beside the map
+   buttons, so it never hides them or the sheet. */
+.toasts {
+  position: absolute;
+  z-index: 10;
+  top: calc(env(safe-area-inset-top) + var(--edge));
+  left: calc(env(safe-area-inset-left) + var(--edge));
+  right: calc(env(safe-area-inset-right) + var(--edge) + var(--mapctl-w) + 8px);
+  display: grid;
+  gap: 8px;
+  pointer-events: none;
+}
+
+/* Beside the column: centred over what is left of the map. */
+@media (min-width: 700px) {
+  .toasts {
+    left: calc(440px + 8px);
+    right: calc(env(safe-area-inset-right) + var(--edge) + var(--mapctl-w) + 16px);
+    justify-items: center;
+  }
+  .toast {
+    width: min(100%, 430px);
+  }
+}
+
+.toast {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 11px 10px 11px 15px;
+  border-radius: 13px;
+  font-size: 14px;
+  pointer-events: auto;
+  animation: rise 0.2s ease-out;
+}
+
+.toast.success {
+  border-left: 3px solid var(--accent);
+}
+
+.toast.error {
+  border-left: 3px solid var(--danger);
+}
+
+.stranded {
+  position: fixed;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  overflow-y: auto;
+}
+
+.stranded-card {
+  display: grid;
+  gap: 12px;
+  max-width: 460px;
+  padding: 26px 22px;
+  border-radius: var(--radius);
+}
+
+.stranded-card h1 {
+  font-size: 30px;
+  font-weight: 800;
+  font-stretch: 86%;
+}
+
+.stranded-code {
+  padding: 12px;
+  border-radius: 10px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  user-select: all;
+}
+
+/* ------------------------------------------------------------------ the map library's own bits */
+
+/* The map's built-in "find me" button is pressed for it by our own; only its blue dot is wanted. */
+.maplibregl-ctrl-top-right {
+  display: none;
+}
+
+.maplibregl-ctrl-bottom-right,
+.maplibregl-ctrl-bottom-left {
+  z-index: 1;
+}
+
+@media (max-width: 699px) {
+  .maplibregl-ctrl-bottom-right {
+    bottom: calc(env(safe-area-inset-bottom) + var(--edge) + var(--dock-h) + 4px);
+  }
+}
+
+.maplibregl-ctrl.maplibregl-ctrl-attrib {
+  background: rgba(11, 13, 16, 0.72);
+  color: var(--text-2);
+  font: 11px/1.5 var(--font);
+}
+
+.maplibregl-ctrl-attrib a {
+  color: var(--text-2);
+}
+
+.maplibregl-ctrl-attrib-button {
+  filter: invert(1);
+  opacity: 0.75;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}
